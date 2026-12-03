@@ -13,16 +13,17 @@ It answers today:
 
 ## Install
 
-`comlink` goes onto your `PATH` with bay, which builds it (ReleaseSafe) into `~/.local/bin`:
+`comlink` goes onto your `PATH` with bay, which fetches it over SSH and builds it (ReleaseSafe)
+into `~/.local/bin`:
 
 ```
-bay install git+https://github.com/pedronaugusto/comlink
+bay install git+ssh://git@github.com/pedronaugusto/comlink
 ```
 
 ## Editors
 
-- **Claude Code:** this repository is a plugin marketplace. Add it and install the plugin:
-  `claude plugin marketplace add pedronaugusto/comlink && claude plugin install comlink@comlink`.
+- **Claude Code:** this repository is a plugin marketplace. Add it over SSH and install the plugin:
+  `claude plugin marketplace add git@github.com:pedronaugusto/comlink.git && claude plugin install comlink@comlink`.
   The plugin (`.lsp.json`) runs `comlink` for `.zig` and `.zon` files.
 - **Neovim (0.11+):** `vim.lsp.config('comlink', { cmd = { 'comlink' }, filetypes = { 'zig', 'zon' }, root_markers = { 'build.zig' } })`
   and `vim.lsp.enable('comlink')`.

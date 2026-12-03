@@ -6,8 +6,8 @@
     .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", "CHANGELOG.md", "LICENSE" },
     .dependencies = .{
         .aegis = .{
-            .url = "git+https://github.com/pedronaugusto/aegis?ref=v0.5.0#a5e31b494b9a1eda241e9c9dc2b2920a486fe0fe",
-            .hash = "aegis-0.5.0-rsxourRYDgBBm4yeSU1kWElAmUuEXC6qoeZPs_FVLRUs",
+            .url = "git+https://github.com/pedronaugusto/aegis#5cc1bf5b0a5fb476e71b11c482fb36ea9e47803f",
+            .hash = "aegis-0.5.0-rsxoup5oDgAy7dw6wNknT653dY4Gze9_ZTHEwhaI4QnL",
         },
         .glint = .{
             .url = "git+https://github.com/pedronaugusto/glint#56ef6e087cb14a3ba642530d72e3540edd0270d2",

@@ -4,6 +4,5 @@
   "description": "Zig code intelligence from comlink, a language server for Zig: definition, references and diagnostics as you type",
   "author": {
     "name": "Pedro Augusto"
-  },
-  "repository": "https://github.com/pedronaugusto/comlink"
+  }
 }
