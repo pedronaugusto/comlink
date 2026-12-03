@@ -233,7 +233,7 @@ older generation isn't offered.
 ## Where it runs
 
 There is one binary, and a client per editor that only launches it:
-- **Claude Code:** a plugin in the repo (`.lsp.json` and a marketplace entry).
+- **Claude Code:** a plugin in the repo (`.lsp.json`), listed in the gusto-plugins marketplace.
 - **VS Code:** an extension in `editors/vscode`. It is a launcher on
   `vscode-languageclient`, the JavaScript VS Code requires and nothing more. It is published
   to the Marketplace and Open VSX only on the owner's word.
