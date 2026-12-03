@@ -11,7 +11,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(program(b, b, module, target, optimize));
 }
 
-const dependencies = [_][]const u8{ "aegis", "glint", "strand", "gantry" };
+const dependencies = [_][]const u8{ "aegis", "glint", "strand", "gantry", "conduit" };
 
 fn comlinkModule(b: *std.Build, p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
     const module = b.addModule(name, .{ .root_source_file = p.path("src/comlink.zig"), .target = target, .optimize = optimize });

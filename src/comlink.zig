@@ -15,6 +15,8 @@ pub const uri = @import("uri.zig");
 pub const Names = @import("Names.zig");
 /// The files, their generations and the queries over them.
 pub const Workspace = @import("Workspace.zig");
+/// The configured build's modules.
+pub const configured = @import("configured.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");
 

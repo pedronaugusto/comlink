@@ -36,8 +36,9 @@ pub const Generation = struct {
     region: aegis.Region,
     /// The parse, held in the store until the generation ends.
     parse: *const Parse,
-    /// Each `@import` the text spells, once per spelling, and the file it resolves to.
-    imports: []const Import,
+    /// Each `@import` the text spells, once per spelling, and the file it resolves to, resolved
+    /// again when the build's modules change.
+    imports: []Import,
 };
 
 /// An `@import` and where it leads: null for a spelling no file answers (`builtin`, a module the
@@ -224,7 +225,7 @@ pub fn ensureRead(self: *Workspace, id: FileId) UpdateError!bool {
 }
 
 /// Each `@import` spelling of `source` once, resolved from the file `id`.
-fn importsOf(self: *Workspace, a: std.mem.Allocator, id: FileId, source: []const u8) UpdateError![]const Import {
+fn importsOf(self: *Workspace, a: std.mem.Allocator, id: FileId, source: []const u8) UpdateError![]Import {
     var found = gantry.imports(self.gpa, source, .{ .frontend = gantry_zig.frontend }) catch |err| switch (err) {
         // A literal recovery cannot decode resolves to nothing; the parse reports it.
         error.InvalidEscape, error.InvalidLiteral, error.SourceTooLarge => return &.{},
@@ -289,6 +290,48 @@ pub fn configure(self: *Workspace, modules: []const Module) (std.mem.Allocator.E
     self.modules_arena.deinit();
     self.modules_arena = arena;
     self.modules = copied;
+}
+
+/// Reads the project's own files, from each module root under `project_root` through their
+/// imports, so each knows its module; then every file read before resolves its imports again
+/// with the modules known. A dependency's files are read only as a query reaches them.
+pub fn indexProject(self: *Workspace, project_root: []const u8) UpdateError!void {
+    var pending: std.ArrayList(FileId) = .empty;
+    defer pending.deinit(self.gpa);
+    var seen: std.AutoHashMapUnmanaged(FileId, void) = .empty;
+    defer seen.deinit(self.gpa);
+    for (self.modules) |module| {
+        const root = module.root orelse continue;
+        const id = try self.file(self.names.get(root));
+        if (!within(project_root, self.path(id)) or (try seen.getOrPut(self.gpa, id)).found_existing) continue;
+        try pending.append(self.gpa, id);
+    }
+    while (pending.pop()) |id| {
+        if (!try self.ensureRead(id)) continue;
+        try self.resolveAgain(id);
+        for (self.current(id).?.imports) |import| {
+            const target = import.target orelse continue;
+            if (!within(project_root, self.path(target)) or (try seen.getOrPut(self.gpa, target)).found_existing) continue;
+            try pending.append(self.gpa, target);
+        }
+    }
+    var each = self.paths.valueIterator();
+    while (each.next()) |id| if (!seen.contains(id.*)) try self.resolveAgain(id.*);
+}
+
+/// Whether `file_path` is the project's own: under its root, outside the copies of its
+/// dependencies (`zig-pkg`) and its caches.
+fn within(project_root: []const u8, file_path: []const u8) bool {
+    if (!std.mem.startsWith(u8, file_path, project_root)) return false;
+    const rest = file_path[project_root.len..];
+    if (rest.len == 0 or !std.fs.path.isSep(rest[0])) return false;
+    return std.mem.find(u8, rest, "/zig-pkg/") == null and std.mem.find(u8, rest, "/.zig-cache/") == null;
+}
+
+/// Each import of the file's current generation resolved as the modules now say.
+fn resolveAgain(self: *Workspace, id: FileId) (Names.InternError || Files.InsertError)!void {
+    const generation = self.current(id) orelse return;
+    for (generation.imports) |*import| import.target = try self.resolve(id, import.spelling);
 }
 
 /// A file's parse and where it sits in the project a query made: the project's id for each

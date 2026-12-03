@@ -1,0 +1,73 @@
+//! The configured build's module table, from the build itself: `zig build --listen=-` configures
+//! the project, names its `std.Build.Configuration` over the build protocol, and gantry's reader
+//! turns that into modules, each a root file and the module each import name reaches.
+const std = @import("std");
+const conduit = @import("conduit");
+const build = @import("gantry.zig").build;
+
+/// The modules of one configuration, on `arena`, each root an absolute path.
+pub const Configured = struct {
+    arena: std.heap.ArenaAllocator,
+    modules: []const build.Module,
+
+    pub fn deinit(self: *Configured) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
+/// Where generated roots (an options step's file) are named, under the project: no file is
+/// written there, the text is the module's `contents`.
+pub const generated = ".comlink-generated";
+
+/// The longest frame the build sends before its configuration: its handshake and the path.
+const max_frame = 64 * 1024;
+
+/// Configures the build at `root` with `argv` (`zig build --listen=-`, or bay's) and reads its
+/// modules; `zig_lib` names Zig's own library, where `std` and test runners are.
+pub fn read(gpa: std.mem.Allocator, io: std.Io, root: []const u8, argv: []const []const u8, zig_lib: ?[]const u8) !Configured {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    errdefer arena.deinit();
+    const a = arena.allocator();
+    var child = try conduit.Child.spawn(a, io, .{ .argv = argv, .cwd = root, .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } } });
+    // The build and what it started end with the read, however it ends.
+    defer child.deinit(io);
+    var stdin = child.takeStdin() orelse return error.BuildProtocolPipe;
+    defer stdin.deinit(io);
+    var stdout = child.takeStdout() orelse return error.BuildProtocolPipe;
+    defer stdout.deinit(io);
+    var buffer: [4096]u8 = undefined;
+    var from = stdout.borrow().readerStreaming(io, &buffer);
+    var protocol: std.Io.Writer.Allocating = .init(a);
+    while (true) {
+        const header = try from.interface.takeStruct(std.zig.Server.Message.Header, .little);
+        if (header.bytes_len > max_frame) return error.ProtocolFrameTooLong;
+        try protocol.writer.writeStruct(header, .little);
+        try from.interface.streamExact(&protocol.writer, header.bytes_len);
+        switch (header.tag) {
+            .bsp_handshake => continue,
+            .bsp_configuration_failed => return error.BuildConfigurationFailed,
+            .bsp_configuration => break,
+            else => return error.UnexpectedBuildProtocolMessage,
+        }
+    }
+    var frames = std.Io.Reader.fixed(protocol.written());
+    const path = try build.notification(a, &frames);
+    // A poisoned configuration is deleted when the build exits: it is read while the build waits.
+    const resolved = try std.fs.path.resolveAlloc(a, &.{ root, path });
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, resolved, a, .limited(256 * 1024 * 1024));
+    const configuration = try build.load(a, bytes);
+    var out_buffer: [16]u8 = undefined;
+    var to = stdin.borrow().writerStreaming(io, &out_buffer);
+    try to.interface.writeStruct(std.zig.Client.Message.Header{ .tag = .exit, .bytes_len = 0 }, .little);
+    try to.interface.flush();
+    _ = try child.wait(io);
+    const read_modules = try build.modules(a, &configuration, .{ .zig_lib = zig_lib, .generated = generated });
+    // Each root absolute: the checked package's are the project's, another package's its own.
+    const modules = try a.alloc(build.Module, read_modules.len);
+    for (modules, read_modules) |*module, given| {
+        module.* = given;
+        if (given.root) |relative| module.root = try std.fs.path.resolveAlloc(a, &.{ root, relative });
+    }
+    return .{ .arena = arena, .modules = modules };
+}

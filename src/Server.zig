@@ -9,10 +9,28 @@ const position = @import("position.zig");
 const uri = @import("uri.zig");
 const name = @import("name.zig").name;
 const Workspace = @import("Workspace.zig");
+const configured = @import("configured.zig");
 const Server = @This();
 
-/// The version `initialize` reports, as the build stamps it.
-pub const Options = struct { version: []const u8 = "0.0.0", std_root: ?[]const u8 = null };
+/// What the program tells the server: the version `initialize` reports, as the build stamps it,
+/// and the Zig it reads `std` and configures builds with.
+pub const Options = struct {
+    version: []const u8 = "0.0.0",
+    /// Zig's library directory (`zig env`'s `lib_dir`): `std` and the test runners are there.
+    zig_lib: ?[]const u8 = null,
+    /// The program that configures a project's build (`zig build --listen=-`).
+    zig: []const u8 = "zig",
+};
+
+/// What the dispatcher takes, in the order it arrived: the editor's messages from the reader
+/// task, and the build's modules from the configuring task.
+const Event = union(enum) {
+    /// A message's body, on the server's allocator.
+    message: []u8,
+    /// The stream ended, or its framing was lost (the error).
+    ended: ?anyerror,
+    configured: anyerror!configured.Configured,
+};
 
 gpa: std.mem.Allocator,
 io: std.Io,
@@ -21,36 +39,118 @@ options: Options,
 workspace: Workspace,
 state: enum { waiting, running, shut_down } = .waiting,
 encoding: position.Encoding = .@"utf-16",
+/// The project's root directory, from `initialize`, on `gpa`.
+root: ?[]const u8 = null,
+events: std.Io.Queue(Event) = undefined,
+/// The build's configuration being read, while it is.
+configuring: ?std.Io.Future(void) = null,
 
 pub fn init(self: *Server, gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options: Options) (Workspace.InitError || @import("Names.zig").InternError)!void {
     self.* = .{ .gpa = gpa, .io = io, .out = out, .options = options, .workspace = undefined };
     try self.workspace.init(gpa, io);
-    if (options.std_root) |root| self.workspace.std_root = try self.workspace.names.intern(root);
+    if (options.zig_lib) |lib| {
+        const root = try std.fs.path.join(gpa, &.{ lib, "std", "std.zig" });
+        defer gpa.free(root);
+        self.workspace.std_root = try self.workspace.names.intern(root);
+    }
 }
 
 pub fn deinit(self: *Server) void {
     self.workspace.deinit();
+    if (self.root) |root| self.gpa.free(root);
     self.* = undefined;
 }
 
 /// Reads and answers messages until `exit`, and returns the status the process ends with: 0
 /// after a `shutdown`, else 1. A stream that ends without `exit` ends as an `exit` would.
-pub fn run(self: *Server, reader: *std.Io.Reader) !u8 {
+pub fn run(self: *Server, input: *std.Io.Reader) !u8 {
+    var storage: [64]Event = undefined;
+    self.events = .init(&storage);
+    var reading = try self.io.concurrent(readMessages, .{ self, input });
+    defer self.drain();
+    defer reading.cancel(self.io);
+    defer if (self.configuring) |*task| task.cancel(self.io);
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
     while (true) {
         _ = arena.reset(.retain_capacity);
-        const body = rpc.read(reader, arena.allocator()) catch |err| switch (err) {
-            error.EndOfStream, error.Truncated => return self.exitStatus(),
-            error.MissingContentLength, error.InvalidHeader, error.MessageTooLarge => {
+        const event = self.events.getOne(self.io) catch return self.exitStatus();
+        switch (event) {
+            .message => |body| {
+                defer self.gpa.free(body);
+                if (try self.handle(arena.allocator(), body)) |status| return status;
+            },
+            .ended => |why| {
                 // The stream's framing is lost: nothing after it can be read as a message.
-                try self.fail(arena.allocator(), .null, .parse_error, @errorName(err));
+                if (why) |err| try self.fail(arena.allocator(), .null, .parse_error, @errorName(err));
                 return self.exitStatus();
             },
-            else => |other| return other,
-        };
-        if (try self.handle(arena.allocator(), body)) |status| return status;
+            .configured => |result| {
+                self.configuring.?.await(self.io);
+                self.configuring = null;
+                try self.takeConfiguration(arena.allocator(), result);
+            },
+        }
     }
+}
+
+/// The reader task: each message from `input`, framed and bounded, to the dispatcher.
+fn readMessages(self: *Server, input: *std.Io.Reader) void {
+    while (true) {
+        const body = rpc.read(input, self.gpa) catch |err| {
+            const why: ?anyerror = switch (err) {
+                error.EndOfStream, error.Truncated, error.ReadFailed => null,
+                else => err,
+            };
+            self.events.putOne(self.io, .{ .ended = why }) catch {};
+            return;
+        };
+        self.events.putOne(self.io, .{ .message = body }) catch {
+            self.gpa.free(body);
+            return;
+        };
+    }
+}
+
+/// Frees what the tasks put that the dispatcher never took.
+fn drain(self: *Server) void {
+    self.events.close(self.io);
+    while (self.events.getOneUncancelable(self.io)) |event| switch (event) {
+        .message => |body| self.gpa.free(body),
+        .ended => {},
+        .configured => |result| if (result) |taken| {
+            var owned = taken;
+            owned.deinit();
+        } else |_| {},
+    } else |_| {}
+}
+
+/// The configuring task: the build at the project's root configured and its modules read.
+fn configure(self: *Server, root: []const u8) void {
+    const result = configured.read(self.gpa, self.io, root, &.{ self.options.zig, "build", "--listen=-" }, self.options.zig_lib);
+    self.events.putOne(self.io, .{ .configured = result }) catch if (result) |taken| {
+        var owned = taken;
+        owned.deinit();
+    } else |_| {};
+}
+
+/// Takes the build's modules: each import name resolves through them from here on, and the
+/// project's own files are read so each knows its module.
+fn takeConfiguration(self: *Server, a: std.mem.Allocator, result: anyerror!configured.Configured) !void {
+    var taken = result catch return; // A build that does not configure leaves module names unresolved.
+    defer taken.deinit();
+    const modules = try a.alloc(Workspace.Module, taken.modules.len);
+    for (modules, taken.modules) |*module, given| {
+        const bindings = try a.alloc(Workspace.Module.Binding, given.imports.len);
+        for (bindings, given.imports) |*binding, import| binding.* = .{ .name = import.name, .module = @intCast(import.module) };
+        module.* = .{ .root = if (given.root) |root| try self.workspace.names.intern(root) else null, .imports = bindings };
+    }
+    try self.workspace.configure(modules);
+    // A generated root (an options step's file) is its text, never read from disk.
+    for (taken.modules) |given| if (given.contents) |contents| {
+        try self.workspace.update(try self.workspace.file(given.root.?), contents);
+    };
+    try self.workspace.indexProject(self.root orelse return);
 }
 
 fn exitStatus(self: *const Server) u8 {
@@ -86,6 +186,8 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         const offered: []const []const u8 = if (given.capabilities.general) |general| general.positionEncodings orelse &.{} else &.{};
         self.encoding = .chosen(offered);
         self.state = .running;
+        const root_uri = given.rootUri orelse if (given.workspaceFolders) |folders| (if (folders.len > 0) folders[0].uri else null) else null;
+        if (root_uri) |given_uri| self.root = try uri.toPath(self.gpa, given_uri);
         return self.reply(a, id, protocol.InitializeResult{
             .capabilities = .{ .positionEncoding = @tagName(self.encoding) },
             .serverInfo = .{ .name = name, .version = self.options.version },
@@ -113,6 +215,13 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
 }
 
 fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params: strand.json.Raw) !void {
+    if (std.mem.eql(u8, method, "initialized")) {
+        const root = self.root orelse return;
+        const script = try std.fs.path.join(a, &.{ root, "build.zig" });
+        std.Io.Dir.cwd().access(self.io, script, .{}) catch return; // No build: no modules.
+        self.configuring = try self.io.concurrent(configure, .{ self, root });
+        return;
+    }
     if (std.mem.eql(u8, method, "textDocument/didOpen")) {
         const given = try strand.json.parseLeaky(protocol.DidOpenParams, a, params.bytes, protocol.parse_options);
         const id = try self.document(a, given.textDocument.uri) orelse return;
