@@ -60,8 +60,8 @@ It is laid out with aegis's types, as if aegis's `.replaces` were already enforc
 - **Side tables** live off the `FileId`s as `aegis.handle.SecondaryMap`s:
   - each file's importers (the reverse import graph);
   - each file's last diagnostics, and the document version they were made for;
-  - each file's resolved member bindings, which an edit to the file or to anything it imports
-    clears.
+  - each file's resolved member bindings, each keyed on the generations of every file the
+    binding read (below).
 - **Open documents** are an `aegis.handle.DenseSlotMap(Document)`. A document holds its
   `FileId`, its version, and the position encoding agreed for the session.
 - **Compiled types** are one `glint.Compiled` per compiled root, replaced whole when a newer
@@ -71,8 +71,13 @@ It is laid out with aegis's types, as if aegis's `.replaces` were already enforc
 
 An edit re-parses one file. The binder is a set of queries over the parses, not a pass over
 the project, so rebinding is lazy. A request binds what it asks about, through the files it
-reaches. The cached member bindings of the edited file, and of every file that imports it
-(through the reverse import graph), are cleared, and nothing else is.
+reaches. Nothing is cleared on an edit. A cached member binding records the generation of every file
+it read, the re-export chain included (`pub const x = @import("c.zig").y` read through
+`b.zig`). On use, those generations are checked against the current ones, and a binding that
+read an old one is computed again. That is transitive by construction: an edit to `c.zig`
+changes what `a.zig` sees through `b.zig`, and `a.zig`'s cached binding read `c.zig`'s
+generation, so it is computed again. It costs a check per use instead of a walk of the
+importers' closure on every edit.
 
 Each query builds a `glint.Project` over the parses it needs. That is a view, not a re-parse:
 building one from N parsed files costs N lookups. glint's `Project.Store` is how comlink hands
@@ -138,7 +143,10 @@ which the reverse import graph above is kept.
 
 comlink compiles the open file's module root in the background, with Zig's self-hosted
 x86_64 backend (`-fno-llvm -fno-lld`, target x86_64-linux), as preflight's lint does. The
-compile runs as a child process through conduit, with a deadline. glint reads the binary's
+compile runs as a child process through conduit, with a deadline, in a cache directory of its
+own under the user's cache (`comlink/zig-cache`) held under a cap (1 GiB by default,
+`--cache-cap`): past the cap it is cleared whole between compiles, never during one, so
+comlink never grows a Zig cache without bound. glint reads the binary's
 DWARF (`glint.Compiled.load`). Hover then names the type of the declaration under the cursor,
 as the last compile established it. Code no compiled root holds says so ("not reached").
 
@@ -194,7 +202,9 @@ There is one binary, and a client per editor that only launches it:
   replays fixed transcripts: initialize, open, edit, definition, references, hover,
   diagnostics, cancel, shutdown. Each reply is compared byte for byte.
 - **Properties on the index** (shakedown): any sequence of edits gives the same answers
-  (definition, references, diagnostics) as a fresh index of the final texts.
+  (definition, references, diagnostics) as a fresh index of the final texts. The cases
+  include a re-export chain (`a` reads `b`'s `pub const x = @import("c.zig").y`, and `c` is
+  the one edited).
 - **Fuzzing the request path** (shakedown): arbitrary bytes into the reader, and arbitrary
   well-framed bodies into the dispatcher. No crash, every reply well-formed, and memory
   bounded.
@@ -208,9 +218,9 @@ Each change lands in its own package, on its own branch, through its owner:
 1. **glint:** `binding` is exported as the query surface, and `glint.Symbol` and
    `glint.Unknown` are removed (one name each: `binding.Decl`, `binding.Unknown`). Approved by
    main 12-03. The branch goes to glint-c.
-2. **glint:** `Project.Store` takes the caller's allocator per entry and lets the caller remove
+2. **glint** (approved 12-03): `Project.Store` takes the caller's allocator per entry and lets the caller remove
    an entry. That way a generation's Region holds its parse, and an edit frees it whole.
-3. **gantry:** the configured-build reader (modules, roots, import tables, from
+3. **gantry, inside preflight 0.20.0's fold** (approved 12-03): the configured-build reader (modules, roots, import tables, from
    `std.Build.Configuration`) moves out of preflight's `facts.zig` into gantry. preflight then
    reads it from gantry, so one reader serves both.
 
