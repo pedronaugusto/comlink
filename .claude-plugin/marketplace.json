@@ -1,0 +1,11 @@
+{
+  "name": "comlink",
+  "owner": { "name": "Pedro Augusto" },
+  "plugins": [
+    {
+      "name": "comlink",
+      "source": "./",
+      "description": "Zig code intelligence from comlink, a language server for Zig"
+    }
+  ]
+}

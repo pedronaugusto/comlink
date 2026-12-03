@@ -39,13 +39,20 @@ pub const Generation = struct {
     /// Each `@import` the text spells, once per spelling, and the file it resolves to, resolved
     /// again when the build's modules change.
     imports: []Import,
+    /// Each name the text spells (its identifiers), once: the runs of the reference index that
+    /// hold this generation's spots.
+    spelled: []const Name = &.{},
 };
 
 /// An `@import` and where it leads: null for a spelling no file answers (`builtin`, a module the
 /// build does not name).
 pub const Import = struct { spelling: []const u8, target: ?FileId };
 
+/// A place a name is spelled: a file, by its path, and the token.
+pub const Spot = struct { path: Name, token: u32 };
+
 const Files = aegis.handle.SlotPool(File, File, .{ .generation = u32 });
+const Spots = aegis.handle.RunPool(Spot, Spot);
 const Generations = aegis.handle.SlotPool(Generation, Generation, .{ .generation = u32 });
 pub const FileId = Files.Key;
 pub const GenerationId = Generations.Key;
@@ -74,6 +81,9 @@ generations: Generations,
 paths: std.AutoHashMapUnmanaged(Name, FileId) = .empty,
 /// Every parse a generation holds, found by its bytes when a project is made.
 store: glint.Project.Store,
+/// The reference index: one run of spots per name, each a place a current generation spells it.
+spots: Spots,
+runs: std.AutoHashMapUnmanaged(Name, Spots.Run) = .empty,
 /// The file Zig's standard library starts at, `std`'s root.
 std_root: ?Name = null,
 /// The configured build's modules, replaced whole when the build is read again.
@@ -93,6 +103,7 @@ pub fn init(self: *Workspace, gpa: std.mem.Allocator, io: std.Io) InitError!void
         .names = undefined,
         .files = undefined,
         .generations = undefined,
+        .spots = undefined,
         .store = .init(gpa),
         .modules_arena = .init(gpa),
     };
@@ -102,6 +113,8 @@ pub fn init(self: *Workspace, gpa: std.mem.Allocator, io: std.Io) InitError!void
     self.files = try Files.init(try aegis.Region.reserve(.init(1 << 30)), try domain.issue());
     errdefer self.files.deinit(noCleanup(File));
     self.generations = try Generations.init(try aegis.Region.reserve(.init(1 << 30)), try domain.issue());
+    errdefer self.generations.deinit(noCleanup(Generation));
+    self.spots = .init(try aegis.Region.reserve(.init(1 << 34)), try aegis.Region.reserve(.init(1 << 30)));
 }
 
 fn noCleanup(comptime T: type) fn (*T) void {
@@ -115,6 +128,8 @@ pub fn deinit(self: *Workspace) void {
     var each = self.paths.valueIterator();
     while (each.next()) |id| self.retire(self.files.get(id.*) catch unreachable);
     self.store.deinit();
+    self.runs.deinit(self.gpa);
+    self.spots.deinit();
     self.paths.deinit(self.gpa);
     self.generations.deinit(noCleanup(Generation));
     self.files.deinit(noCleanup(File));
@@ -177,13 +192,93 @@ pub fn update(self: *Workspace, id: FileId, text: []const u8) UpdateError!void {
     // The region stays in its slot from here on: the parse's allocator points at it.
     const kept = self.generations.get(key) catch unreachable;
     const a = kept.region.allocator();
-    kept.parse = try self.store.hold(a, text, .zig, project_options);
+    kept.parse = try self.store.hold(a, text, kindOf(self.path(id)), project_options);
     errdefer self.store.remove(kept.parse);
     kept.imports = try self.importsOf(a, id, kept.parse.source);
+    kept.spelled = try self.spell(a, &kept.parse.tree);
     const owner = self.record(id);
     self.retire(owner);
+    // A spot added before a failure is taken back: the index never names a generation that is
+    // not current.
+    errdefer self.unindex(owner.path, kept.spelled);
+    try self.addSpots(owner.path, &kept.parse.tree);
     owner.current = key;
     owner.unreadable = false;
+}
+
+/// Each name `tree`'s identifiers spell, once, interned.
+fn spell(self: *Workspace, a: std.mem.Allocator, tree: *const std.zig.Ast) UpdateError![]const Name {
+    var seen: std.AutoHashMapUnmanaged(Name, void) = .empty;
+    defer seen.deinit(self.gpa);
+    for (tree.tokens.items(.tag), 0..) |tag, token| {
+        if (tag != .identifier) continue;
+        try seen.put(self.gpa, try self.names.intern(tree.tokenSlice(@intCast(token))), {});
+    }
+    const out = try a.alloc(Name, seen.count());
+    var each = seen.keyIterator();
+    var at: usize = 0;
+    while (each.next()) |spelling| : (at += 1) out[at] = spelling.*;
+    return out;
+}
+
+/// Adds a spot for each identifier of `tree`, the file at `file_path`'s, to its name's run: the
+/// spots grouped by name first, so each run grows once.
+fn addSpots(self: *Workspace, file_path: Name, tree: *const std.zig.Ast) UpdateError!void {
+    const Pair = struct { name: u32, token: u32 };
+    var pairs: std.ArrayList(Pair) = .empty;
+    defer pairs.deinit(self.gpa);
+    for (tree.tokens.items(.tag), 0..) |tag, token| {
+        if (tag != .identifier) continue;
+        try pairs.append(self.gpa, .{ .name = self.names.find(tree.tokenSlice(@intCast(token))).?.raw(), .token = @intCast(token) });
+    }
+    std.mem.sortUnstable(Pair, pairs.items, {}, struct {
+        fn less(_: void, left: Pair, right: Pair) bool {
+            return left.name < right.name or (left.name == right.name and left.token < right.token);
+        }
+    }.less);
+    var start: usize = 0;
+    while (start < pairs.items.len) {
+        var end = start + 1;
+        while (end < pairs.items.len and pairs.items[end].name == pairs.items[start].name) end += 1;
+        const found = try self.runs.getOrPut(self.gpa, .fromRaw(pairs.items[start].name));
+        if (!found.found_existing) found.value_ptr.* = .{ .start = @fromBackingInt(0), .len = 0 };
+        const before = found.value_ptr.len;
+        const run = self.spots.realloc(found.value_ptr.*, before + @as(u32, @intCast(end - start))) catch |err| {
+            if (!found.found_existing) self.runs.removeByPtr(found.key_ptr);
+            return err;
+        };
+        found.value_ptr.* = run;
+        for (self.spots.slice(run)[before..], pairs.items[start..end]) |*spot, pair| spot.* = .{ .path = file_path, .token = pair.token };
+        start = end;
+    }
+}
+
+/// Takes the spots of the file at `file_path` out of the runs of the names in `spelled`.
+fn unindex(self: *Workspace, file_path: Name, spelled: []const Name) void {
+    for (spelled) |spelling| {
+        const run = self.runs.getPtr(spelling) orelse continue;
+        const items = self.spots.slice(run.*);
+        var kept: u32 = 0;
+        for (items) |spot| {
+            if (spot.path.eql(file_path)) continue;
+            items[kept] = spot;
+            kept += 1;
+        }
+        // Shrinking a run is in place and never fails.
+        run.* = self.spots.realloc(run.*, kept) catch unreachable;
+        if (kept == 0) _ = self.runs.remove(spelling);
+    }
+}
+
+/// The spots of every current generation that spell `spelling`.
+pub fn spotsOf(self: *Workspace, spelling: []const u8) []const Spot {
+    const run = self.runs.get(self.names.find(spelling) orelse return &.{}) orelse return &.{};
+    return self.spots.slice(run);
+}
+
+/// A `.zon` file is read as ZON, every other as Zig.
+fn kindOf(file_path: []const u8) Parse.Kind {
+    return if (std.mem.endsWith(u8, file_path, ".zon")) .zon else .zig;
 }
 
 /// Frees the file's current generation, if it has one.
@@ -192,7 +287,9 @@ fn retire(self: *Workspace, owner: *File) void {
     owner.current = null;
     // The parse goes back to the region while the region is still in its slot, where its
     // allocator points; then the region leaves the slot and ends.
-    self.store.remove((self.generations.get(old) catch unreachable).parse);
+    const leaving = self.generations.get(old) catch unreachable;
+    self.unindex(owner.path, leaving.spelled);
+    self.store.remove(leaving.parse);
     var gone: Generation = undefined;
     self.generations.remove(old, &gone) catch unreachable;
     gone.region.deinit();
@@ -361,15 +458,19 @@ pub const View = struct {
 
 pub const ViewError = UpdateError || glint.Project.InitError || error{FileNotRead};
 
-/// A project over `root` and every file its imports reach, each read as it is reached.
-pub fn view(self: *Workspace, root: FileId) ViewError!View {
+/// A project over `roots` and every file their imports reach, each read as it is reached.
+pub fn view(self: *Workspace, roots: []const FileId) ViewError!View {
     var order: std.ArrayList(FileId) = .empty;
     errdefer order.deinit(self.gpa);
     var seen: std.AutoHashMapUnmanaged(FileId, u32) = .empty;
     defer seen.deinit(self.gpa);
-    if (!try self.ensureRead(root)) return error.FileNotRead;
-    try order.append(self.gpa, root);
-    try seen.put(self.gpa, root, 0);
+    for (roots) |root| {
+        if (!try self.ensureRead(root)) return error.FileNotRead;
+        const found = try seen.getOrPut(self.gpa, root);
+        if (found.found_existing) continue;
+        found.value_ptr.* = @intCast(order.items.len);
+        try order.append(self.gpa, root);
+    }
     var inputs: std.ArrayList(glint.Project.Input) = .empty;
     defer inputs.deinit(self.gpa);
     var edges: std.ArrayList(glint.Project.Import) = .empty;
@@ -378,7 +479,7 @@ pub fn view(self: *Workspace, root: FileId) ViewError!View {
     while (next < order.items.len) : (next += 1) {
         const id = order.items[next];
         const generation = self.current(id).?;
-        try inputs.append(self.gpa, .{ .name = self.path(id), .bytes = generation.parse.source, .kind = .zig });
+        try inputs.append(self.gpa, .{ .name = self.path(id), .bytes = generation.parse.source, .kind = kindOf(self.path(id)) });
         for (generation.imports) |import| {
             const target = import.target orelse continue;
             const found = try seen.getOrPut(self.gpa, target);
@@ -439,7 +540,7 @@ fn tokenSpan(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) struct { u
 /// The declaration the name at byte `at` of `id` names, as binding alone finds it: an identifier,
 /// a member access, a declaration's own name, or an `@import` string's file.
 pub fn definition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (ViewError || glint.binding.Error)!?Location {
-    var projected = try self.view(id);
+    var projected = try self.view(&.{id});
     defer projected.deinit(self.gpa);
     const project = &projected.project;
     const here = projected.idOf(id).?;
@@ -480,13 +581,75 @@ pub fn definition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize)
     return .{ .file = projected.fileOf(found.file), .start = span[0], .end = span[1] };
 }
 
+/// Every place that names the declaration the name at byte `at` of `id` names, the declaration
+/// itself first when `declaration` says so. The reference index gives the places that spell its
+/// name; the binder keeps those that bind to it, so a name that only matches costs one binding.
+pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, declaration: bool) (ViewError || glint.binding.Error)![]const Location {
+    const target = try self.definition(a, id, at) orelse return &.{};
+    if (target.start == target.end) return &.{}; // A file, not a declaration.
+    const spelling = self.current(target.file).?.parse.source[target.start..target.end];
+    // The files that spell the name, each once, and the declaration's own.
+    var candidates: std.ArrayList(FileId) = .empty;
+    defer candidates.deinit(self.gpa);
+    try candidates.append(self.gpa, target.file);
+    const spots = try a.dupe(Spot, self.spotsOf(spelling));
+    for (spots) |spot| {
+        const candidate = self.paths.get(spot.path).?;
+        for (candidates.items) |known| {
+            if (std.meta.eql(known, candidate)) break;
+        } else try candidates.append(self.gpa, candidate);
+    }
+    var projected = try self.view(candidates.items);
+    defer projected.deinit(self.gpa);
+    const project = &projected.project;
+    var out: std.ArrayList(Location) = .empty;
+    if (declaration) try out.append(a, target);
+    // Each file's member accesses by the token they end at, made once per file.
+    var members: std.AutoHashMapUnmanaged(u32, std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, std.zig.Ast.Node.Index)) = .empty;
+    for (spots) |spot| {
+        const file_id = self.paths.get(spot.path).?;
+        const here = projected.idOf(file_id) orelse continue;
+        const source = project.at(here);
+        const tree = &source.file.tree;
+        const span = tokenSpan(tree, spot.token);
+        if (std.meta.eql(file_id, target.file) and span[0] == target.start) continue;
+        const node = node: {
+            for (source.model.references) |reference| if (reference.token == spot.token) break :node reference.node;
+            const found = try members.getOrPut(a, @backingInt(here));
+            if (!found.found_existing) found.value_ptr.* = try memberAccesses(a, tree);
+            break :node found.value_ptr.get(spot.token) orelse continue;
+        };
+        const bound = try glint.binding.definition(a, project, here, node);
+        const decl = switch (bound) {
+            .decl => |each| each,
+            else => continue,
+        };
+        const owner = project.at(decl.file);
+        const declared = tokenSpan(&owner.file.tree, owner.model.declarations[@backingInt(decl.index)].token);
+        if (!std.meta.eql(projected.fileOf(decl.file), target.file) or declared[0] != target.start) continue;
+        try out.append(a, .{ .file = file_id, .start = span[0], .end = span[1] });
+    }
+    return out.items;
+}
+
+/// Each member access of `tree` by the member token it ends at.
+fn memberAccesses(a: std.mem.Allocator, tree: *const std.zig.Ast) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, std.zig.Ast.Node.Index) {
+    var out: std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, std.zig.Ast.Node.Index) = .empty;
+    for (tree.nodes.items(.tag), 0..) |tag, position| {
+        if (tag != .field_access) continue;
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(position));
+        try out.put(a, tree.nodeData(node).node_and_token[1], node);
+    }
+    return out;
+}
+
 /// The node a name token is: a reference the model keeps, else the member access it ends.
 fn nodeOf(tree: *const std.zig.Ast, model: *const @FieldType(glint.Project.Source, "model"), token: std.zig.Ast.TokenIndex) ?std.zig.Ast.Node.Index {
     for (model.references) |reference| if (reference.token == token) return reference.node;
     const node_tags = tree.nodes.items(.tag);
-    for (node_tags, 0..) |tag, index| {
+    for (node_tags, 0..) |tag, position| {
         if (tag != .field_access) continue;
-        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(index));
+        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(position));
         if (tree.nodeData(node).node_and_token[1] == token) return node;
     }
     return null;
@@ -534,4 +697,32 @@ test "a name, a member access through an import and a declaration's own name eac
     try std.testing.expect(std.meta.eql(import.file, b));
     // A keyword names nothing.
     try std.testing.expect(try workspace.definition(arena.allocator(), a, 1) == null);
+}
+
+test "references are the names and member accesses that bind to the declaration, across files, and no other that spells it" {
+    var workspace: Workspace = undefined;
+    try workspace.init(std.testing.allocator, std.testing.io);
+    defer workspace.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = try workspace.file("/w/a.zig");
+    const b = try workspace.file("/w/b.zig");
+    const b_text = "pub const y = 2;\nconst z = y;\n";
+    const a_text = "const b = @import(\"b.zig\");\nconst y = 1;\npub const x = b.y + y;\n";
+    try workspace.update(b, b_text);
+    try workspace.update(a, a_text);
+    const found = try workspace.references(arena.allocator(), b, std.mem.find(u8, b_text, "y").?, true);
+    try std.testing.expectEqual(@as(usize, 3), found.len);
+    // The declaration, `z = y` in b.zig, and `b.y` in a.zig; a.zig's own `y` binds elsewhere.
+    try std.testing.expect(std.meta.eql(found[0].file, b));
+    var in_a: usize = 0;
+    for (found) |each| if (std.meta.eql(each.file, a)) {
+        in_a += 1;
+        try std.testing.expectEqual(std.mem.find(u8, a_text, "b.y").? + 2, each.start);
+    };
+    try std.testing.expectEqual(@as(usize, 1), in_a);
+    // An edit that drops the use takes it out of the index.
+    try workspace.update(a, "pub const x = 1;\n");
+    try std.testing.expectEqual(@as(usize, 2), (try workspace.references(arena.allocator(), b, 10, true)).len);
+    try std.testing.expectEqual(@as(usize, 1), (try workspace.references(arena.allocator(), b, 10, false)).len);
 }

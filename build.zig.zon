@@ -10,8 +10,8 @@
             .hash = "aegis-0.5.0-rsxourRYDgBBm4yeSU1kWElAmUuEXC6qoeZPs_FVLRUs",
         },
         .glint = .{
-            .url = "git+https://github.com/pedronaugusto/glint#4fad44817f442053da88957efd5101d7fab9fa65",
-            .hash = "glint-0.9.0-3jcpoW-tFwBMiyCthlPm0tP6dGD3ppUMSXOua4w_ucf5",
+            .url = "git+https://github.com/pedronaugusto/glint#56ef6e087cb14a3ba642530d72e3540edd0270d2",
+            .hash = "glint-0.9.0-3jcpod5WGACoDRQZzU-qhLw11mzqEY9MtAMPZBy-DQos",
         },
         .strand = .{
             .url = "git+https://github.com/pedronaugusto/strand#4506032b5c09468bc1eb89214eece1a59beb57dc",

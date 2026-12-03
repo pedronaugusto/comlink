@@ -1,0 +1,11 @@
+{
+  "zig": {
+    "command": "comlink",
+    "args": [],
+    "transport": "stdio",
+    "extensionToLanguage": {
+      ".zig": "zig",
+      ".zon": "zig"
+    }
+  }
+}

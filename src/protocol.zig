@@ -56,6 +56,7 @@ pub const InitializeResult = struct {
         /// Open and close, and incremental changes (2).
         textDocumentSync: struct { openClose: bool = true, change: u8 = 2 } = .{},
         definitionProvider: bool = true,
+        referencesProvider: bool = true,
     },
     serverInfo: struct { name: []const u8, version: []const u8 },
 };
@@ -78,6 +79,12 @@ pub const DidCloseParams = struct { textDocument: TextDocumentIdentifier };
 pub const TextDocumentPositionParams = struct {
     textDocument: TextDocumentIdentifier,
     position: Position,
+};
+
+pub const ReferenceParams = struct {
+    textDocument: TextDocumentIdentifier,
+    position: Position,
+    context: struct { includeDeclaration: bool = false } = .{},
 };
 
 pub const Location = struct { uri: []const u8, range: Range };

@@ -211,7 +211,27 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         };
         return self.reply(a, id, found);
     }
+    if (std.mem.eql(u8, method, "textDocument/references")) {
+        const given = strand.json.parseLeaky(protocol.ReferenceParams, a, params.bytes, protocol.parse_options) catch
+            return self.fail(a, id, .invalid_params, "the params are no reference params");
+        const found = self.references(a, given) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return self.fail(a, id, .internal_error, @errorName(err)),
+        };
+        return self.reply(a, id, found);
+    }
     return self.fail(a, id, .method_not_found, method);
+}
+
+fn references(self: *Server, a: std.mem.Allocator, given: protocol.ReferenceParams) ![]const protocol.Location {
+    const id = try self.document(a, given.textDocument.uri) orelse return &.{};
+    if (!try self.workspace.ensureRead(id)) return &.{};
+    const text = self.workspace.current(id).?.parse.source;
+    const at = position.offset(text, given.position, self.encoding);
+    const found = try self.workspace.references(a, id, at, given.context.includeDeclaration);
+    const out = try a.alloc(protocol.Location, found.len);
+    for (out, found) |*each, place| each.* = try self.location(a, place);
+    return out;
 }
 
 fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params: strand.json.Raw) !void {
