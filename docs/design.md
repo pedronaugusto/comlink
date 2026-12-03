@@ -14,11 +14,12 @@ own.
 | `textDocument/definition` | The declaration a name or a member access names | glint's binder (`glint.binding.definition`), with no compile |
 | `textDocument/references` | Every name and member access that binds to that declaration | the reference index (below), checked by the binder |
 | `textDocument/publishDiagnostics` | Parse and AstGen errors as you type, then glint's findings | `std.zig.Ast` and `std.zig.AstGen` in-process, then `glint.run` |
-| `textDocument/hover` | The declaration's type from the last compile | `glint.Compiled` (the compiled root's DWARF) |
+| `textDocument/hover` | The declaration's type from the open module's incremental compile | `glint.Compiled` (the compiled root's DWARF), refreshed after each update |
+| `textDocument/formatting` | The document as `zig fmt` writes it | `std.zig.Ast.render` in-process |
+| `textDocument/codeAction` | Each glint finding's fix as a quick fix | glint's fixes (`Report.Edit`, `glint.Fix`) |
 | `$/cancelRequest` | The request's task is cancelled | `std.Io` cancellation |
 
-Completion, rename and live types come after v1. Live types (in "Next" below) rest on Zig's
-incremental compilation.
+Completion and rename come after v1 (in "Next" below).
 
 ## Data layout
 
@@ -141,16 +142,59 @@ which the reverse import graph above is kept.
 
 ## Types (hover)
 
-comlink compiles the open file's module root in the background, with Zig's self-hosted
-x86_64 backend (`-fno-llvm -fno-lld`, target x86_64-linux), as preflight's lint does. The
-compile runs as a child process through conduit, with a deadline, in a cache directory of its
-own under the user's cache (`comlink/zig-cache`) held under a cap (1 GiB by default,
-`--cache-cap`): past the cap it is cleared whole between compiles, never during one, so
-comlink never grows a Zig cache without bound. glint reads the binary's
-DWARF (`glint.Compiled.load`). Hover then names the type of the declaration under the cursor,
-as the last compile established it. Code no compiled root holds says so ("not reached").
+comlink holds one incremental compile of the open file's module root: the Zig compiler run as a
+server (`zig build-exe <root> -fincremental -fno-llvm -fno-lld -target x86_64-linux --listen=-`,
+with the module's imports and options taken from the configured build's compile step). The
+compiler keeps its state between updates, so an update recompiles only what changed. This is the
+same compiler server `zig build --watch -fincremental` drives.
 
-v1's types are as fresh as the last compile, which runs on save and on idle.
+- **Updates.** comlink sends the compiler an `update` on save and when typing pauses. The reply is
+  the files the compile read (`file_system_inputs`), then an `emit_digest` when it emitted a
+  binary, then an `error_bundle`: empty on success, else the compile errors.
+- **Types.** After each emitting update, glint reloads the binary's DWARF (`glint.Compiled.load`).
+  Hover names the type of the declaration under the cursor as that update established it. Code
+  no compiled root holds says so ("not reached").
+- **Compile errors.** A non-empty error bundle becomes diagnostics, with semantic errors (types,
+  comptime) next to `ast-check`'s. The last good DWARF is kept, so hover still answers while the
+  file doesn't compile.
+- **The process.** The compile is a child through conduit, in a cache directory of its own under
+  the user's cache (`comlink/zig-cache`), held under a cap (1 GiB by default, `--cache-cap`).
+  Past the cap the compile is restarted on a cleared cache, between updates and never during one.
+  A child that dies is restarted cold. When the open module changes, the old compile ends and a
+  new one starts.
+
+**What 0.17 can and can't do** (measured 12-03 on Zig 0.17.0, aarch64-macos host, compiling a
+small x86_64-linux program, by a driver speaking the compiler protocol):
+- A cold update took 0.24 s. Then a struct field added, a function body edited, and an
+  undefined name added each took 0.01 s.
+- After the field was added, the emitted binary's DWARF held the new field (`z`), so types follow
+  edits update by update.
+- The undefined name came back as a 155-byte error bundle with no emit.
+- The compiler protocol has no message that asks for the type at a position (`std.zig.Server`'s
+  tags are versions, error bundles, emit digests, tests, file inputs and fuzzing). So types come
+  from what was emitted. A function never called, a generic never instantiated, and a value only
+  known at comptime have no DWARF, and hover says "not reached" for them.
+- The compiler reads files from disk, so the types are the saved text's. An unsaved buffer
+  changes them only once saved (see "Next").
+- `--listen` refuses an explicit output path. The binary is found from the emit digest
+  (`<cache>/o/<digest>/<name>`).
+
+## Formatting
+
+`textDocument/formatting` renders the document's current generation with `std.zig.Ast.render`,
+the renderer `zig fmt` runs, over the parse glint's `File` already holds. No child process runs.
+The reply is the edits between the document and the rendered text (a line diff, so the cursor
+and folds outside the changes stay put). A document with parse errors isn't formatted, as
+`zig fmt` refuses it too. Tests hold the output to `zig fmt`'s byte for byte, over std's sources
+and relic's.
+
+## Code actions
+
+A glint finding with a fix (`Report.Edit`: a span and its replacement, Z034's two parentheses
+being two edits) is offered as a quick fix on its range, with its edits as a `WorkspaceEdit`.
+Overlapping edits keep the first, as `glint.Fix.apply` does. A finding without a fix offers
+nothing. Each action is tied to the generation the finding was made for, and an action for an
+older generation isn't offered.
 
 ## The protocol
 
@@ -178,7 +222,7 @@ v1's types are as fresh as the last compile, which runs on save and on idle.
 | gantry | The build's modules (the configured-build reader) and the import graph |
 | strand | Every JSON body, both ways |
 | reactor | The evented `std.Io`: stdin, timers, cancellation |
-| conduit | The background compile, as a child with a deadline |
+| conduit | The incremental compile, as a child it restarts when it dies |
 | ensign | The command line (`comlink`, `comlink --log <file>`, `comlink --version`) |
 | blackbox | Logs |
 | shakedown | Simulated `Io` for the protocol tests, properties on the index, fuzzing the request path, the benchmarks |
@@ -222,15 +266,14 @@ Each change lands in its own package, on its own branch, through its owner:
    an entry. That way a generation's Region holds its parse, and an edit frees it whole.
 3. **gantry, inside preflight 0.20.0's fold** (approved 12-03): the configured-build reader (modules, roots, import tables, from
    `std.Build.Configuration`) moves out of preflight's `facts.zig` into gantry. preflight then
-   reads it from gantry, so one reader serves both.
+   reads it from gantry, so one reader serves both. Done 12-03: `gantry.zig`'s `build` (`notification`,
+   `load`, `modules`) on gantry wip/gantry-configured-build-reader, and preflight reading it on
+   wip/preflight-configured-reader-x.
 
-## Next: live types
+## Next
 
-v1's types come from the last compile. Exact, live types, and with them exact completion,
-come from Zig's incremental compilation:
-- `zig build --watch -fincremental` keeps the compiler's state between edits and recompiles
-  only what changed;
-- comlink would hold such a compile of the open module and read its types after each update.
-
-The design note for this, covering what the compiler exposes, how often, and how glint reads
-it, comes after v1.
+- **Unsaved buffers in types.** comlink would point the incremental compile's module roots at a
+  mirror of the package in its own cache, writing each open document's buffer there before an
+  update, so types follow typing and not only saving.
+- **Completion and rename.** Completion from the binder's scopes and the last types; rename from
+  the reference index, with each site confirmed by the binder.
