@@ -1,0 +1,23 @@
+//! comlink, a language server for Zig: the server and the parts it is made of, for the program
+//! (`main.zig`) and for tests that drive it.
+const std = @import("std");
+
+pub const name = @import("name.zig").name;
+/// The base protocol's framing.
+pub const rpc = @import("rpc.zig");
+/// The protocol's messages.
+pub const protocol = @import("protocol.zig");
+/// Positions and byte offsets.
+pub const position = @import("position.zig");
+/// `file:` URIs and paths.
+pub const uri = @import("uri.zig");
+/// Interned names.
+pub const Names = @import("Names.zig");
+/// The files, their generations and the queries over them.
+pub const Workspace = @import("Workspace.zig");
+/// The dispatcher.
+pub const Server = @import("Server.zig");
+
+test {
+    std.testing.refAllDecls(@This());
+}

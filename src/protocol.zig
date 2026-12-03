@@ -1,0 +1,115 @@
+//! The Language Server Protocol's messages comlink reads and writes, as Zig structs strand reads
+//! (unknown members ignored) and writes. Only the members comlink reads are declared.
+const std = @import("std");
+const strand = @import("strand");
+const position = @import("position.zig");
+
+pub const Position = position.Position;
+pub const Range = position.Range;
+
+/// Any message's envelope: a request has an id and a method, a notification a method alone, a
+/// reply an id alone. The params stay raw until the method says what they are.
+pub const Envelope = struct {
+    id: ?strand.json.Raw = null,
+    method: ?[]const u8 = null,
+    params: strand.json.Raw = .null,
+};
+
+/// The errors a reply carries (JSON-RPC's and the protocol's codes).
+pub const Code = enum(i32) {
+    parse_error = -32700,
+    invalid_request = -32600,
+    method_not_found = -32601,
+    invalid_params = -32602,
+    internal_error = -32603,
+    server_not_initialized = -32002,
+    request_cancelled = -32800,
+};
+
+pub fn Reply(comptime Result: type) type {
+    return struct { jsonrpc: []const u8 = "2.0", id: strand.json.Raw, result: Result };
+}
+
+pub const Failure = struct {
+    jsonrpc: []const u8 = "2.0",
+    id: strand.json.Raw,
+    @"error": struct { code: i32, message: []const u8 },
+};
+
+pub fn Notification(comptime Params: type) type {
+    return struct { jsonrpc: []const u8 = "2.0", method: []const u8, params: Params };
+}
+
+pub const InitializeParams = struct {
+    rootUri: ?[]const u8 = null,
+    workspaceFolders: ?[]const WorkspaceFolder = null,
+    capabilities: struct {
+        general: ?struct { positionEncodings: ?[]const []const u8 = null } = null,
+    } = .{},
+};
+
+pub const WorkspaceFolder = struct { uri: []const u8 };
+
+pub const InitializeResult = struct {
+    capabilities: struct {
+        positionEncoding: []const u8,
+        /// Open and close, and incremental changes (2).
+        textDocumentSync: struct { openClose: bool = true, change: u8 = 2 } = .{},
+        definitionProvider: bool = true,
+    },
+    serverInfo: struct { name: []const u8, version: []const u8 },
+};
+
+pub const TextDocumentIdentifier = struct { uri: []const u8 };
+
+pub const DidOpenParams = struct {
+    textDocument: struct { uri: []const u8, version: i32 = 0, text: []const u8 },
+};
+
+pub const DidChangeParams = struct {
+    textDocument: struct { uri: []const u8, version: i32 = 0 },
+    contentChanges: []const Change,
+    /// A range's text replaces it; a change without one is the whole document.
+    pub const Change = struct { range: ?Range = null, text: []const u8 };
+};
+
+pub const DidCloseParams = struct { textDocument: TextDocumentIdentifier };
+
+pub const TextDocumentPositionParams = struct {
+    textDocument: TextDocumentIdentifier,
+    position: Position,
+};
+
+pub const Location = struct { uri: []const u8, range: Range };
+
+pub const Diagnostic = struct {
+    range: Range,
+    /// 1 error, 2 warning, 3 information, 4 hint.
+    severity: u8 = 1,
+    source: []const u8 = "zig",
+    message: []const u8,
+};
+
+pub const PublishDiagnosticsParams = struct {
+    uri: []const u8,
+    version: ?i32 = null,
+    diagnostics: []const Diagnostic,
+};
+
+/// How strand reads every body: an editor sends members comlink never reads.
+pub const parse_options: strand.json.ParseOptions = .{ .ignore_unknown_fields = true };
+
+test "an envelope reads a request, a notification and a reply, each member it lacks at its default" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const request = try strand.json.parseLeaky(Envelope, a, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\"}", parse_options);
+    try std.testing.expectEqualStrings("7", request.id.?.bytes);
+    try std.testing.expectEqualStrings("shutdown", request.method.?);
+    try std.testing.expectEqualStrings("null", request.params.bytes);
+    const notification = try strand.json.parseLeaky(Envelope, a, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{\"x\":[1]}}", parse_options);
+    try std.testing.expect(notification.id == null);
+    try std.testing.expectEqualStrings("{\"x\":[1]}", notification.params.bytes);
+    const reply = try strand.json.parseLeaky(Envelope, a, "{\"id\":\"a\",\"result\":null}", parse_options);
+    try std.testing.expect(reply.method == null);
+}
