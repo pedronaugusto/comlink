@@ -24,7 +24,11 @@ pub const Code = enum(i32) {
     internal_error = -32603,
     server_not_initialized = -32002,
     request_cancelled = -32800,
+    content_modified = -32801,
 };
+
+/// `$/cancelRequest`'s params: the id of the request to cancel, a number or a string.
+pub const CancelParams = struct { id: strand.json.Raw };
 
 pub fn Reply(comptime Result: type) type {
     return struct { jsonrpc: []const u8 = "2.0", id: strand.json.Raw, result: Result };

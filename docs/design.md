@@ -95,13 +95,20 @@ is the same kind of wait, and so is a cancel.
   is length-bounded and parsed by strand under limits. The reader hands each message to the
   dispatcher.
 - **The dispatcher** applies document changes in order: `didOpen`, `didChange`, `didClose`
-  and `didSave` mutate state, so they run on its task alone. It starts each request as an
-  `Io` task, keyed by the request's id in a table, so `$/cancelRequest` cancels it.
-- **Generations are read under an epoch.** A request takes the current epoch and reads the
-  generations live at it. An edit publishes a new generation and retires the old one. A
-  retired generation's Region is freed once every request that took an earlier epoch has
-  ended or been cancelled. No request ever reads a freed byte, and no lock is held while a
-  request runs.
+  and `didSave` mutate state, so they run on its task alone. It answers each query
+  (definition, references, then hover and completion) from an `Io` task, kept with the
+  request's id, so `$/cancelRequest` cancels it.
+- **A query holds the workspace alone.** A query reads files from disk as it reaches them and
+  grows the reference index, so it runs beside neither an edit nor another query: one query
+  task runs at a time, the rest wait in the order they came. An edit first cancels the running
+  query and refuses the waiting ones with ContentModified (-32801), since their positions were
+  counted in text the edit replaces. `$/cancelRequest` answers RequestCancelled (-32800); a
+  query that finished first is answered as usual. A query stops at its next cancellation point:
+  a file read, each file a view adds, each spot references binds. The build's modules, read
+  while a query runs, are taken when it ends. A shutdown cancels what is still asked. This is
+  rust-analyzer's rule (a write cancels the reads in flight). Snapshots read under an epoch, as
+  gopls reads, would need the lazy reads, the names and the index made safe to share; that is
+  measured against this rule if typing is ever seen waiting on a query.
 - **Stale work is dropped.** A diagnostics pass is tied to the document version it ran
   for. It stops at its next cancellation point when a newer version arrives, and a result
   for an old version is never published.

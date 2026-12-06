@@ -303,14 +303,18 @@ pub fn close(self: *Workspace, id: FileId) void {
     self.retire(owner);
 }
 
+pub const ReadError = UpdateError || std.Io.Cancelable;
+
 /// The file's text from disk, read when it has no current generation; false for a file that
-/// could not be read (missing, a directory, past `max_file`).
-pub fn ensureRead(self: *Workspace, id: FileId) UpdateError!bool {
+/// could not be read (missing, a directory, past `max_file`). A read the caller's task cancels
+/// leaves the file as it was, never unreadable.
+pub fn ensureRead(self: *Workspace, id: FileId) ReadError!bool {
     const owner = self.record(id);
     if (owner.current != null) return true;
     if (owner.unreadable) return false;
     const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, self.names.get(owner.path), self.gpa, .limited(max_file)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
         else => {
             owner.unreadable = true;
             return false;
@@ -392,7 +396,7 @@ pub fn configure(self: *Workspace, modules: []const Module) (std.mem.Allocator.E
 /// Reads the project's own files, from each module root under `project_root` through their
 /// imports, so each knows its module; then every file read before resolves its imports again
 /// with the modules known. A dependency's files are read only as a query reaches them.
-pub fn indexProject(self: *Workspace, project_root: []const u8) UpdateError!void {
+pub fn indexProject(self: *Workspace, project_root: []const u8) ReadError!void {
     var pending: std.ArrayList(FileId) = .empty;
     defer pending.deinit(self.gpa);
     var seen: std.AutoHashMapUnmanaged(FileId, void) = .empty;
@@ -456,7 +460,7 @@ pub const View = struct {
     }
 };
 
-pub const ViewError = UpdateError || glint.Project.InitError || error{FileNotRead};
+pub const ViewError = ReadError || glint.Project.InitError || error{FileNotRead};
 
 /// A project over `roots` and every file their imports reach, each read as it is reached.
 pub fn view(self: *Workspace, roots: []const FileId) ViewError!View {
@@ -477,6 +481,8 @@ pub fn view(self: *Workspace, roots: []const FileId) ViewError!View {
     defer edges.deinit(self.gpa);
     var next: usize = 0;
     while (next < order.items.len) : (next += 1) {
+        // A cancellation point per file: a request cancelled mid-view stops here.
+        try self.io.checkCancel();
         const id = order.items[next];
         const generation = self.current(id).?;
         try inputs.append(self.gpa, .{ .name = self.path(id), .bytes = generation.parse.source, .kind = kindOf(self.path(id)) });
@@ -623,6 +629,8 @@ pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize,
     // Each file's member accesses by the token they end at, made once per file.
     var members: std.AutoHashMapUnmanaged(u32, std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, std.zig.Ast.Node.Index)) = .empty;
     for (spots) |spot| {
+        // A cancellation point per spot: a name spelled in thousands of places is many bindings.
+        try self.io.checkCancel();
         const file_id = self.paths.get(spot.path).?;
         const here = projected.idOf(file_id) orelse continue;
         const source = project.at(here);

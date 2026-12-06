@@ -13,7 +13,10 @@ It answers today:
   field's or a variable's container type, where no compile has typed it yet. Such an answer
   carries `"writtenType": true` beside its `uri` and `range` (an `anytype` or generic
   parameter writes no type, and gets no answer);
-- diagnostics as you type: parse and AstGen errors, as `zig ast-check` reports them.
+- diagnostics as you type: parse and AstGen errors, as `zig ast-check` reports them;
+- `$/cancelRequest`: a query is cancelled at its next cancellation point and answered
+  RequestCancelled; an edit cancels the queries asked before it (ContentModified), whose
+  positions it moved.
 
 ## Install
 

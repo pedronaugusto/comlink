@@ -1,7 +1,9 @@
 //! The dispatcher: each message from the editor in order, the lifecycle held to the protocol,
-//! document changes applied to new generations, and each request answered from the workspace.
-//! Before `initialize` every request is refused; after `shutdown` every one but `exit`.
+//! document changes applied to new generations, and each query (definition, references) answered
+//! from the workspace by a task of its own, one at a time, which `$/cancelRequest` or an edit
+//! cancels. Before `initialize` every request is refused; after `shutdown` every one but `exit`.
 const std = @import("std");
+const aegis = @import("aegis");
 const strand = @import("strand");
 const protocol = @import("protocol.zig");
 const rpc = @import("rpc.zig");
@@ -30,7 +32,32 @@ const Event = union(enum) {
     /// The stream ended, or its framing was lost (the error).
     ended: ?anyerror,
     configured: anyerror!configured.Configured,
+    /// The query task with this ticket has its answer.
+    answered: u64,
 };
+
+/// A request answered from the workspace by a task.
+const Query = enum { definition, references };
+
+/// A query asked and not yet answered: its id, kind and params, on the server's allocator.
+const Pending = struct {
+    id: []u8,
+    query: Query,
+    params: []u8,
+
+    fn deinit(self: *Pending, gpa: std.mem.Allocator) void {
+        gpa.free(self.id);
+        gpa.free(self.params);
+        self.* = undefined;
+    }
+};
+
+/// What a query task gives back: the whole reply's body on the server's allocator, or why there
+/// is none (`error.Canceled` for a cancelled task).
+const Answer = anyerror![]u8;
+
+/// The query whose task is running, and the ticket its `answered` event carries.
+const Running = struct { pending: Pending, ticket: u64, task: std.Io.Future(Answer) };
 
 gpa: std.mem.Allocator,
 io: std.Io,
@@ -44,6 +71,17 @@ root: ?[]const u8 = null,
 events: std.Io.Queue(Event) = undefined,
 /// The build's configuration being read, while it is.
 configuring: ?std.Io.Future(void) = null,
+/// The query running, if one is. One runs at a time, and never beside an edit: a query reads
+/// files from disk and grows the index as it goes, so it holds the workspace alone.
+running: ?Running = null,
+/// Queries waiting their turn, in the order they came.
+waiting: std.ArrayList(Pending) = .empty,
+/// Tickets given so far: an `answered` event for a query already cancelled names an old one.
+tickets: u64 = 0,
+/// The build's modules, read while a query ran: taken once it ends, so no query sees them change.
+held: ?(anyerror!configured.Configured) = null,
+/// For tests: a query task waits on it before it answers, so a test finds it still running.
+gate: ?*aegis.Signal(void) = null,
 
 pub fn init(self: *Server, gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options: Options) (Workspace.InitError || @import("Names.zig").InternError)!void {
     self.* = .{ .gpa = gpa, .io = io, .out = out, .options = options, .workspace = undefined };
@@ -70,28 +108,60 @@ pub fn run(self: *Server, input: *std.Io.Reader) !u8 {
     defer self.drain();
     defer reading.cancel(self.io);
     defer if (self.configuring) |*task| task.cancel(self.io);
+    defer self.abandon();
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
     while (true) {
         _ = arena.reset(.retain_capacity);
         const event = self.events.getOne(self.io) catch return self.exitStatus();
-        switch (event) {
-            .message => |body| {
-                defer self.gpa.free(body);
-                if (try self.handle(arena.allocator(), body)) |status| return status;
-            },
-            .ended => |why| {
-                // The stream's framing is lost: nothing after it can be read as a message.
-                if (why) |err| try self.fail(arena.allocator(), .null, .parse_error, @errorName(err));
-                return self.exitStatus();
-            },
-            .configured => |result| {
-                self.configuring.?.await(self.io);
-                self.configuring = null;
-                try self.takeConfiguration(arena.allocator(), result);
-            },
-        }
+        if (try self.step(arena.allocator(), event)) |status| return status;
     }
+}
+
+/// Takes one event; the process's status once the session ends.
+pub fn step(self: *Server, a: std.mem.Allocator, event: Event) !?u8 {
+    switch (event) {
+        .message => |body| {
+            defer self.gpa.free(body);
+            return self.handle(a, body);
+        },
+        .ended => |why| {
+            // The stream's framing is lost: nothing after it can be read as a message.
+            if (why) |err| try self.fail(a, .null, .parse_error, @errorName(err));
+            return self.exitStatus();
+        },
+        .configured => |result| {
+            self.configuring.?.await(self.io);
+            self.configuring = null;
+            if (self.running != null) self.held = result else try self.takeConfiguration(a, result);
+        },
+        .answered => |ticket| {
+            const running = self.running orelse return null;
+            if (running.ticket != ticket) return null; // Cancelled before this event was taken.
+            self.running = null;
+            var done = running;
+            defer done.pending.deinit(self.gpa);
+            try self.deliver(a, done.pending.id, done.task.await(self.io), .request_cancelled);
+            try self.next(a);
+        },
+    }
+    return null;
+}
+
+/// Ends the running query and frees every query and configuration still held: the session is over.
+fn abandon(self: *Server) void {
+    if (self.running) |*running| {
+        if (running.task.cancel(self.io)) |body| self.gpa.free(body) else |_| {}
+        running.pending.deinit(self.gpa);
+        self.running = null;
+    }
+    for (self.waiting.items) |*pending| pending.deinit(self.gpa);
+    self.waiting.deinit(self.gpa);
+    if (self.held) |result| if (result) |taken| {
+        var owned = taken;
+        owned.deinit();
+    } else |_| {};
+    self.held = null;
 }
 
 /// The reader task: each message from `input`, framed and bounded, to the dispatcher.
@@ -117,7 +187,7 @@ fn drain(self: *Server) void {
     self.events.close(self.io);
     while (self.events.getOneUncancelable(self.io)) |event| switch (event) {
         .message => |body| self.gpa.free(body),
-        .ended => {},
+        .ended, .answered => {},
         .configured => |result| if (result) |taken| {
             var owned = taken;
             owned.deinit();
@@ -199,28 +269,132 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .running => {},
     }
     if (std.mem.eql(u8, method, "shutdown")) {
+        // Nothing is answered after a shutdown: what is still asked is cancelled.
+        try self.settle(a, .request_cancelled);
         self.state = .shut_down;
         return self.reply(a, id, @as(?u8, null));
     }
-    if (std.mem.eql(u8, method, "textDocument/definition")) {
-        const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, params.bytes, protocol.parse_options) catch
-            return self.fail(a, id, .invalid_params, "the params are no text document position");
-        const found = self.definition(a, given) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return self.fail(a, id, .internal_error, @errorName(err)),
-        };
-        return self.reply(a, id, found);
+    const query: Query = if (std.mem.eql(u8, method, "textDocument/definition"))
+        .definition
+    else if (std.mem.eql(u8, method, "textDocument/references"))
+        .references
+    else
+        return self.fail(a, id, .method_not_found, method);
+    var pending: Pending = .{ .id = try self.gpa.dupe(u8, id.bytes), .query = query, .params = undefined };
+    errdefer self.gpa.free(pending.id);
+    pending.params = try self.gpa.dupe(u8, params.bytes);
+    errdefer self.gpa.free(pending.params);
+    try self.waiting.append(self.gpa, pending);
+    return self.next(a);
+}
+
+/// Starts the first waiting query when none runs, and takes the build's modules first if they
+/// came while one ran.
+fn next(self: *Server, a: std.mem.Allocator) !void {
+    if (self.running != null) return;
+    if (self.held) |result| {
+        self.held = null;
+        try self.takeConfiguration(a, result);
     }
-    if (std.mem.eql(u8, method, "textDocument/references")) {
-        const given = strand.json.parseLeaky(protocol.ReferenceParams, a, params.bytes, protocol.parse_options) catch
-            return self.fail(a, id, .invalid_params, "the params are no reference params");
-        const found = self.references(a, given) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => return self.fail(a, id, .internal_error, @errorName(err)),
-        };
-        return self.reply(a, id, found);
+    if (self.waiting.items.len == 0) return;
+    var pending = self.waiting.orderedRemove(0);
+    self.tickets += 1;
+    const task = self.io.concurrent(answer, .{ self, pending, self.tickets }) catch |err| {
+        defer pending.deinit(self.gpa);
+        return self.fail(a, .{ .bytes = pending.id }, .internal_error, @errorName(err));
+    };
+    self.running = .{ .pending = pending, .ticket = self.tickets, .task = task };
+}
+
+/// The query task: the reply's body, then word to the dispatcher that it is ready. A task
+/// cancelled before it tells is not waited for: its canceller takes the answer.
+fn answer(self: *Server, pending: Pending, ticket: u64) Answer {
+    const body = self.compose(pending);
+    if (body) |_| {} else |err| if (err == error.Canceled) return body;
+    self.events.putOne(self.io, .{ .answered = ticket }) catch {};
+    return body;
+}
+
+fn compose(self: *Server, pending: Pending) Answer {
+    if (self.gate) |gate| _ = try gate.wait(self.io);
+    var arena: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id: strand.json.Raw = .{ .bytes = pending.id };
+    switch (pending.query) {
+        .definition => {
+            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.parse_options) catch
+                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
+            const found = self.definition(a, given) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |halt| return halt,
+                else => return self.encode(failure(id, .internal_error, @errorName(err))),
+            };
+            return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
+        },
+        .references => {
+            const given = strand.json.parseLeaky(protocol.ReferenceParams, a, pending.params, protocol.parse_options) catch
+                return self.encode(failure(id, .invalid_params, "the params are no reference params"));
+            const found = self.references(a, given) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |halt| return halt,
+                else => return self.encode(failure(id, .internal_error, @errorName(err))),
+            };
+            return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
+        },
     }
-    return self.fail(a, id, .method_not_found, method);
+}
+
+/// Writes a query's answer, or why it has none: `cancelled` for a task cancelled before it
+/// answered.
+fn deliver(self: *Server, a: std.mem.Allocator, id: []const u8, given: Answer, cancelled: protocol.Code) !void {
+    const body = given catch |err| switch (err) {
+        error.Canceled => return self.fail(a, .{ .bytes = id }, cancelled, switch (cancelled) {
+            .content_modified => "the document changed before the answer",
+            else => "the request was cancelled",
+        }),
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return self.fail(a, .{ .bytes = id }, .internal_error, @errorName(err)),
+    };
+    defer self.gpa.free(body);
+    try rpc.write(self.out, body);
+}
+
+/// `$/cancelRequest`: a waiting query is refused at once; the running one is cancelled at its
+/// next cancellation point, and its answer is written if it had one by then. An id already
+/// answered, or never asked, changes nothing.
+fn cancel(self: *Server, a: std.mem.Allocator, id: []const u8) !void {
+    for (self.waiting.items, 0..) |pending, at| if (std.mem.eql(u8, pending.id, id)) {
+        var gone = self.waiting.orderedRemove(at);
+        defer gone.deinit(self.gpa);
+        return self.deliver(a, gone.id, error.Canceled, .request_cancelled);
+    };
+    const running = self.running orelse return;
+    if (!std.mem.eql(u8, running.pending.id, id)) return;
+    try self.stop(a, .request_cancelled);
+    return self.next(a);
+}
+
+/// Cancels the running query and refuses every waiting one, each answered with `why`, before an
+/// edit or a shutdown: a query never reads the workspace while an edit writes it, and a waiting
+/// one's position was counted in text the edit replaces (`content_modified`).
+fn settle(self: *Server, a: std.mem.Allocator, why: protocol.Code) !void {
+    try self.stop(a, why);
+    while (self.waiting.items.len > 0) {
+        var gone = self.waiting.orderedRemove(0);
+        defer gone.deinit(self.gpa);
+        try self.deliver(a, gone.id, error.Canceled, why);
+    }
+    if (self.held) |result| {
+        self.held = null;
+        try self.takeConfiguration(a, result);
+    }
+}
+
+/// Cancels the running query, if one is, and writes what it gave: its answer, or `why`.
+fn stop(self: *Server, a: std.mem.Allocator, why: protocol.Code) !void {
+    var done = self.running orelse return;
+    self.running = null;
+    defer done.pending.deinit(self.gpa);
+    try self.deliver(a, done.pending.id, done.task.cancel(self.io), why);
 }
 
 fn references(self: *Server, a: std.mem.Allocator, given: protocol.ReferenceParams) ![]const protocol.Location {
@@ -235,6 +409,13 @@ fn references(self: *Server, a: std.mem.Allocator, given: protocol.ReferencePara
 }
 
 fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params: strand.json.Raw) !void {
+    if (std.mem.eql(u8, method, "$/cancelRequest")) {
+        const given = try strand.json.parseLeaky(protocol.CancelParams, a, params.bytes, protocol.parse_options);
+        return self.cancel(a, given.id.bytes);
+    }
+    const edit = std.mem.eql(u8, method, "textDocument/didOpen") or std.mem.eql(u8, method, "textDocument/didChange") or
+        std.mem.eql(u8, method, "textDocument/didClose");
+    if (edit) try self.settle(a, .content_modified);
     if (std.mem.eql(u8, method, "initialized")) {
         const root = self.root orelse return;
         const script = try std.fs.path.join(a, &.{ root, "build.zig" });
@@ -356,7 +537,20 @@ fn reply(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, result: anyty
 }
 
 fn fail(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, code: protocol.Code, message: []const u8) !void {
-    try self.send(a, protocol.Failure{ .id = id, .@"error" = .{ .code = @intFromEnum(code), .message = message } });
+    try self.send(a, failure(id, code, message));
+}
+
+fn failure(id: strand.json.Raw, code: protocol.Code, message: []const u8) protocol.Failure {
+    return .{ .id = id, .@"error" = .{ .code = @backingInt(code), .message = message } };
+}
+
+/// A message's body on the server's allocator, for a task to hand the dispatcher.
+fn encode(self: *Server, message: anytype) ![]u8 {
+    var body: std.Io.Writer.Allocating = .init(self.gpa);
+    errdefer body.deinit();
+    var scratch: [4096]u8 = undefined;
+    try strand.json.write(&body.writer, message, .{ .scratch = &scratch });
+    return body.toOwnedSlice();
 }
 
 fn notify(self: *Server, a: std.mem.Allocator, method: []const u8, params: anytype) !void {
@@ -380,4 +574,135 @@ test "changes apply in order, a range in the session's units, a change without o
     }, .@"utf-16");
     try std.testing.expectEqualStrings("const a = 1; // one\nconst c = 2;\n", text);
     try std.testing.expectEqualStrings("x", try applyChanges(a, "abc", &.{.{ .text = "x" }}, .@"utf-8"));
+}
+
+/// A server driven one message and one event at a time, its output kept: no reader task, so a
+/// test decides when a query's answer is taken.
+const Harness = struct {
+    server: Server,
+    out: std.Io.Writer.Allocating,
+    storage: [64]Event,
+    arena: std.heap.ArenaAllocator,
+    gate: aegis.Signal(void),
+
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    const text = "const x = 1;\nconst y = x;\n";
+
+    /// Initialized, with a.zig open; `gated`: every query waits on the gate, which no test opens.
+    fn init(self: *Harness, gated: bool) !void {
+        self.out = .init(gpa);
+        self.arena = .init(gpa);
+        self.gate = .init();
+        try self.server.init(gpa, io, &self.out.writer, .{});
+        self.server.events = .init(&self.storage);
+        if (gated) self.server.gate = &self.gate;
+        try self.send("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}");
+        try self.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\",\"languageId\":\"zig\",\"version\":1,\"text\":\"const x = 1;\\nconst y = x;\\n\"}}}");
+        self.out.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *Harness) void {
+        self.server.abandon();
+        self.server.drain();
+        self.server.deinit();
+        self.out.deinit();
+        self.arena.deinit();
+    }
+
+    fn send(self: *Harness, body: []const u8) !void {
+        _ = try self.server.step(self.arena.allocator(), .{ .message = try gpa.dupe(u8, body) });
+    }
+
+    /// `y`'s use of `x`: line 1, character 10.
+    fn define(self: *Harness, comptime id: []const u8) !void {
+        try self.send("{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ ",\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"},\"position\":{\"line\":1,\"character\":10}}}");
+    }
+
+    fn cancel(self: *Harness, comptime id: []const u8) !void {
+        try self.send("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":" ++ id ++ "}}");
+    }
+
+    /// Takes the next event, as the dispatcher's loop does.
+    fn take(self: *Harness) !void {
+        _ = try self.server.step(self.arena.allocator(), try self.server.events.getOne(io));
+    }
+
+    /// Every message written since the last check is `expected`'s, in order; a `*` ending one
+    /// matches any rest.
+    fn expect(self: *Harness, expected: []const []const u8) !void {
+        var input: std.Io.Reader = .fixed(self.out.written());
+        for (expected) |want| {
+            const body = try rpc.read(&input, gpa);
+            defer gpa.free(body);
+            if (std.mem.endsWith(u8, want, "*")) {
+                try std.testing.expectStringStartsWith(body, want[0 .. want.len - 1]);
+            } else try std.testing.expectEqualStrings(want, body);
+        }
+        try std.testing.expectEqual(@as(usize, 0), input.bufferedLen());
+        self.out.clearRetainingCapacity();
+    }
+};
+
+const answer_1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"uri\":\"file:///w/a.zig\",\"range\":{\"start\":{\"line\":0,\"character\":6},\"end\":{\"line\":0,\"character\":7}}}}";
+
+test "queries are answered in the order asked, each once its task ends; a cancel after the answer changes nothing" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    try harness.define("1");
+    try harness.define("2");
+    try harness.take();
+    try harness.take();
+    try harness.cancel("1");
+    try harness.expect(&.{ answer_1, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":*" });
+}
+
+test "a cancelled query is answered RequestCancelled: a waiting one at once, the running one at its next cancellation point" {
+    var harness: Harness = undefined;
+    try harness.init(true);
+    defer harness.deinit();
+    try harness.define("1");
+    try harness.define("\"two\"");
+    try harness.cancel("\"two\"");
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":\"two\",\"error\":{\"code\":-32800,\"message\":\"the request was cancelled\"}}"});
+    // An id never asked, and one spelled as another type (`"1"` is not `1`), cancel nothing.
+    try harness.cancel("9");
+    try harness.cancel("\"1\"");
+    try harness.expect(&.{});
+    try harness.cancel("1");
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32800,\"message\":\"the request was cancelled\"}}"});
+    try std.testing.expect(harness.server.running == null);
+}
+
+test "an edit cancels the running query and refuses the waiting ones as ContentModified, then applies" {
+    var harness: Harness = undefined;
+    try harness.init(true);
+    defer harness.deinit();
+    try harness.define("1");
+    try harness.define("2");
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\",\"version\":2},\"contentChanges\":[{\"text\":\"const z = 1;\\n\"}]}}");
+    try harness.expect(&.{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32801,\"message\":\"the document changed before the answer\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32801,\"message\":\"the document changed before the answer\"}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///w/a.zig\",\"version\":2,*",
+    });
+    try std.testing.expectEqualStrings("const z = 1;\n", harness.server.workspace.current(harness.server.workspace.find("/w/a.zig").?).?.parse.source);
+    // A query asked after the edit runs on the new text.
+    harness.server.gate = null;
+    try harness.define("3");
+    try harness.take();
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}"});
+}
+
+test "a shutdown cancels what is still asked, then answers" {
+    var harness: Harness = undefined;
+    try harness.init(true);
+    defer harness.deinit();
+    try harness.define("1");
+    try harness.send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}");
+    try harness.expect(&.{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32800,\"message\":\"the request was cancelled\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}",
+    });
 }
