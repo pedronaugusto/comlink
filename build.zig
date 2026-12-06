@@ -59,6 +59,10 @@ pub fn dev(b: *std.Build, _: type) void {
     addImports(tests_module, p, target, optimize);
     // The dispatcher's schedules are explored on shakedown's simulated `Io`.
     tests_module.addImport("shakedown", b.dependency("shakedown", .{ .target = target, .optimize = optimize }).module("shakedown"));
+    // The compiled roots' test builds a package with this Zig.
+    const test_paths = b.addOptions();
+    test_paths.addOption([]const u8, "zig", b.graph.zig_exe);
+    tests_module.addOptions("test_paths", test_paths);
     const tests = b.addTest(.{
         .name = name ++ "-tests",
         .filters = if (test_filter) |filter| &.{filter} else &.{},

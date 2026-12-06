@@ -13,6 +13,11 @@ It answers today:
   field's or a variable's container type, where no compile has typed it yet. Such an answer
   carries `"writtenType": true` beside its `uri` and `range` (an `anytype` or generic
   parameter writes no type, and gets no answer);
+- `textDocument/hover`: the declaration's first line, the type of a value and its doc comment;
+- compiled types: where the package's build has preflight's `preflight-compiled-roots` step,
+  comlink keeps it building as files are saved (`bay dev`, or `zig build`, `--listen=-`) and
+  reads types from the objects the gate lints, so a member reached through a generic instance
+  is found; a file with unsaved edits reads the types its source writes until saved and built;
 - diagnostics as you type: parse and AstGen errors, as `zig ast-check` reports them;
 - `$/cancelRequest`: a query is cancelled at its next cancellation point and answered
   RequestCancelled; an edit cancels the queries asked before it (ContentModified), whose

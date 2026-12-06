@@ -7,12 +7,14 @@ const options = @import("comlink_options");
 
 const Cli = struct {
     zig: []const u8 = "zig",
+    bay: []const u8 = "bay",
     pub const spec: ensign.Spec(@This()) = .{
         .name = comlink.name,
         .version = options.version,
         .about = "A language server for Zig, on stdin and stdout",
         .options = .{
             .zig = .{ .value_name = "PROGRAM", .help = "The Zig whose standard library `std` names" },
+            .bay = .{ .value_name = "PROGRAM", .help = "The bay that builds a package with development dependencies, for its compiled roots" },
         },
     };
 };
@@ -35,7 +37,7 @@ pub fn main(init: std.process.Init) !void {
     var output_buffer: [64 * 1024]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(io, &output_buffer);
     var server: comlink.Server = undefined;
-    try server.init(gpa, io, &output.interface, .{ .version = options.version, .zig_lib = zig_lib, .zig = cli.zig });
+    try server.init(gpa, io, &output.interface, .{ .version = options.version, .zig_lib = zig_lib, .zig = cli.zig, .bay = cli.bay });
     defer server.deinit();
     const status = try server.run(&input.interface);
     std.process.exit(status);

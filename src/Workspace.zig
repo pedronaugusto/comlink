@@ -90,6 +90,13 @@ std_root: ?Name = null,
 /// The configured build's modules, replaced whole when the build is read again.
 modules: []const Module = &.{},
 modules_arena: std.heap.ArenaAllocator,
+/// The package's compiled roots (`compiling`), the caller's: a query reads its types from them
+/// first. Empty: the types are the ones the source writes.
+compiled: []const *const glint.Compiled = &.{},
+/// The files whose text the compiled roots do not hold: an unsaved edit, or a save no completed
+/// build has compiled yet. A query whose project holds one reads no compiled type, as the
+/// compilation's lines and names are not that text's.
+stale: std.AutoHashMapUnmanaged(FileId, void) = .empty,
 
 pub const InitError = Names.InitError || error{ OutOfMemory, InvalidInstance, InstanceExhausted };
 
@@ -137,6 +144,7 @@ pub fn deinit(self: *Workspace) void {
     self.names.deinit();
     self.names_region.deinit();
     self.modules_arena.deinit();
+    self.stale.deinit(self.gpa);
     self.* = undefined;
 }
 
@@ -538,11 +546,15 @@ pub fn viewWith(self: *Workspace, roots: []const FileId, describe: anytype) !Vie
 /// compilation gave none; an editor says so beside the answer.
 pub const Location = struct { file: FileId, start: u32, end: u32, written: bool = false };
 
-/// The project's reader of types for a query: the compilation's first, else the type a
-/// parameter, field or variable writes (`Typed.Types.compiled_or_written`), so a member of
-/// `self` is found in code no compile has reached. Ended with `deinit`.
-fn reader(project: *const glint.Project, a: std.mem.Allocator) glint.Typed {
-    return .{ .project = project, .gpa = a, .types = .compiled_or_written };
+/// The view's reader of types for a query: the compilation's first, else the type a parameter,
+/// field or variable writes (`Typed.Types.compiled_or_written`), so a member of `self` is found
+/// in code no compile has reached. A view holding a file the compilation does not hold as it
+/// is (`stale`) reads written types alone. Ended with `deinit`.
+fn reader(self: *const Workspace, projected: *const View, a: std.mem.Allocator) glint.Typed {
+    const compiled: []const *const glint.Compiled = for (projected.files) |each| {
+        if (self.stale.contains(each)) break &.{};
+    } else self.compiled;
+    return .{ .project = &projected.project, .gpa = a, .compiled = compiled, .types = .compiled_or_written };
 }
 
 /// The token of `tree` the byte offset `at` is in or ends, a name before anything else: a
@@ -611,7 +623,7 @@ pub fn definition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize)
         return .{ .file = id, .start = span[0], .end = span[1] };
     };
     const node = nodeOf(tree, model, token) orelse return null;
-    var types = reader(project, a);
+    var types = self.reader(&projected, a);
     defer types.deinit();
     const sourced = try types.definitionSourced(here, node);
     const found = switch (sourced.named) {
@@ -622,6 +634,144 @@ pub fn definition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize)
     const declared = owner.model.declarations[@backingInt(found.index)];
     const span = tokenSpan(&owner.file.tree, declared.token);
     return .{ .file = projected.fileOf(found.file), .start = span[0], .end = span[1], .written = sourced.written };
+}
+
+/// What `hover` shows for a name: its span, and markdown of the declaration it names (its first
+/// line, then what the types give the name where it is a value, then its doc comment).
+/// `written`: a type came from what the source writes, where the compilation gave none.
+pub const Hover = struct { start: u32, end: u32, text: []const u8, written: bool };
+
+/// What the name at byte `at` of `id` is: the declaration it names, and the type the compiled
+/// roots give it (else the one the source writes, said so).
+pub fn hover(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (ViewError || glint.Typed.Error)!?Hover {
+    var projected = try self.view(&.{id});
+    defer projected.deinit(self.gpa);
+    const project = &projected.project;
+    const here = projected.idOf(id).?;
+    const source = project.at(here);
+    const tree = &source.file.tree;
+    const token = tokenAt(tree, at) orelse return null;
+    if (tree.tokens.items(.tag)[token] != .identifier) return null;
+    const span = tokenSpan(tree, token);
+    var types = self.reader(&projected, a);
+    defer types.deinit();
+    const before = types.written_reads;
+    const decl: glint.binding.Decl = found: {
+        for (source.model.declarations, 0..) |declaration, index| if (declaration.token == token)
+            break :found .{ .file = here, .index = @fromBackingInt(@intCast(index)) };
+        const node = nodeOf(tree, &source.model, token) orelse return null;
+        switch ((try types.definitionSourced(here, node)).named) {
+            .decl => |each| break :found each,
+            else => return null,
+        }
+    };
+    const value = try types.declaration(decl);
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "```zig\n");
+    try out.appendSlice(a, signature(project, decl));
+    try out.appendSlice(a, "\n```");
+    if (try typeText(a, project, value)) |text| switch (value) {
+        // A type or a function is its own declaration: its name says nothing more.
+        .container, .function => {},
+        else => for ([_][]const u8{ "\n\n`", text, "`" }) |part| try out.appendSlice(a, part),
+    };
+    if (try docComment(a, project, decl)) |doc| for ([_][]const u8{ "\n\n", doc }) |part| try out.appendSlice(a, part);
+    return .{ .start = span[0], .end = span[1], .text = out.items, .written = types.written_reads != before };
+}
+
+/// The first line of `decl`'s source, and `…` where it goes on; a parameter's or a capture's is
+/// its name.
+fn signature(project: *const glint.Project, decl: glint.binding.Decl) []const u8 {
+    const owner = project.at(decl.file);
+    const tree = &owner.file.tree;
+    const declared = owner.model.declarations[@backingInt(decl.index)];
+    switch (declared.kind) {
+        .parameter, .capture => return declared.name,
+        .variable, .function, .field => {},
+    }
+    const starts = tree.tokens.items(.start);
+    const first = starts[tree.firstToken(declared.node)];
+    const last = tree.lastToken(declared.node);
+    const end = starts[last] + tree.tokenSlice(last).len;
+    const text = tree.source[first..end];
+    return text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
+}
+
+/// The doc comment above `decl`, its lines without `///`.
+fn docComment(a: std.mem.Allocator, project: *const glint.Project, decl: glint.binding.Decl) !?[]const u8 {
+    const owner = project.at(decl.file);
+    const tree = &owner.file.tree;
+    const declared = owner.model.declarations[@backingInt(decl.index)];
+    switch (declared.kind) {
+        .parameter, .capture => return null,
+        .variable, .function, .field => {},
+    }
+    const tags = tree.tokens.items(.tag);
+    const first = tree.firstToken(declared.node);
+    var top = first;
+    while (top > 0 and tags[top - 1] == .doc_comment) top -= 1;
+    if (top == first) return null;
+    var out: std.ArrayList(u8) = .empty;
+    for (top..first) |each| {
+        const line = tree.tokenSlice(@intCast(each))["///".len..];
+        if (each != top) try out.append(a, '\n');
+        try out.appendSlice(a, if (std.mem.startsWith(u8, line, " ")) line[1..] else line);
+    }
+    return out.items;
+}
+
+/// How Zig spells the type of `value`; null where it is unknown. A type function's instance is
+/// named as the compilation names it (`Box(root.Point)`).
+fn typeText(a: std.mem.Allocator, project: *const glint.Project, value: glint.Typed.Value) error{OutOfMemory}!?[]const u8 {
+    return switch (value) {
+        .unknown => null,
+        .primitive => |spelled| spelled,
+        .container, .instance => |container| try containerName(a, project, container),
+        .function => |function| try std.mem.concat(a, u8, &.{ "fn ", project.at(function.file).model.declarations[@backingInt(function.index)].name }),
+        .pointer => |pointer| try wrapped(a, project, switch (pointer.size) {
+            .one => "*",
+            .many => "[*]",
+            .slice => "[]",
+            .c => "[*c]",
+        }, pointer.child.*),
+        .array => |element| try wrapped(a, project, "[_]", element.*),
+        .optional => |payload| try wrapped(a, project, "?", payload.*),
+        .error_union => |payload| try wrapped(a, project, "!", payload.*),
+        .error_set => |set| set,
+        .alternatives => |each| {
+            var out: std.ArrayList(u8) = .empty;
+            for (each, 0..) |alternative, index| {
+                if (index != 0) try out.appendSlice(a, " or ");
+                try out.appendSlice(a, try typeText(a, project, alternative) orelse "?");
+            }
+            return out.items;
+        },
+    };
+}
+
+fn wrapped(a: std.mem.Allocator, project: *const glint.Project, prefix: []const u8, inner: glint.Typed.Value) error{OutOfMemory}!?[]const u8 {
+    const text = try typeText(a, project, inner) orelse return null;
+    return try std.mem.concat(a, u8, &.{ prefix, text });
+}
+
+/// A container's name: the compilation's for a type function's instance, else the name of the
+/// declaration whose value it is, else its file's (a file is a struct).
+fn containerName(a: std.mem.Allocator, project: *const glint.Project, container: glint.Typed.Container) error{OutOfMemory}![]const u8 {
+    if (container.made) |made| {
+        const spelled = made.compiled.dwarf.entries.items(.name)[made.entry];
+        if (spelled.len != 0) return spelled;
+    }
+    const owner = project.at(container.file);
+    const model = &owner.model;
+    const tree = &owner.file.tree;
+    const scope = model.scopes[@backingInt(container.scope)];
+    for (model.declarations) |declared| {
+        if (declared.kind != .variable) continue;
+        const variable = tree.fullVarDecl(declared.node) orelse continue;
+        if (variable.ast.init_node.unwrap() == scope.node) return declared.name;
+    }
+    const stem = std.Io.Dir.path.stem(owner.input.name);
+    return a.dupe(u8, stem);
 }
 
 /// Every place that names the declaration the name at byte `at` of `id` names, the declaration
@@ -647,7 +797,7 @@ pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize,
     defer projected.deinit(self.gpa);
     const project = &projected.project;
     // One reader for every spot: what it learns of one file's types serves the next.
-    var types = reader(project, a);
+    var types = self.reader(&projected, a);
     defer types.deinit();
     var out: std.ArrayList(Location) = .empty;
     if (declaration) try out.append(a, target);

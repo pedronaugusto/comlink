@@ -14,6 +14,7 @@ const uri = @import("uri.zig");
 const name = @import("name.zig").name;
 const Workspace = @import("Workspace.zig");
 const configured = @import("configured.zig");
+const compiling = @import("compiling.zig");
 const seam = @import("input.zig");
 const Server = @This();
 const log = std.log.scoped(.comlink);
@@ -26,6 +27,9 @@ pub const Options = struct {
     zig_lib: ?[]const u8 = null,
     /// The program that configures a project's build (`zig build --listen=-`).
     zig: []const u8 = "zig",
+    /// bay, which builds a package that declares development dependencies (`bay dev`): the
+    /// compiled roots' step is its development build's.
+    bay: []const u8 = "bay",
     /// How long the editor stays quiet before an open document is linted: an edit or a request
     /// before then cancels the lint, which waits its turn again.
     pause: aegis.units.Duration(.millisecond, u32) = .fromRaw(300),
@@ -39,13 +43,15 @@ pub const Event = union(enum) {
     /// The stream ended, or its framing was lost (the error).
     ended: ?anyerror,
     configured: anyerror!configured.Configured,
+    /// The compiled roots' build began or ended (`compiling`).
+    compile: compiling.Update,
     /// The query task with this ticket has its answer.
     answered: u64,
 };
 
 /// A request answered from the workspace by a task, or an open document's lint, which no one
 /// asked and which runs only when no request waits.
-pub const Query = enum { definition, references, lint };
+pub const Query = enum { definition, references, hover, lint };
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
 /// lint's id and params empty, its document `file`.
@@ -95,6 +101,18 @@ package: bool = false,
 tickets: u64 = 0,
 /// The build's modules, read while a query ran: taken once it ends, so no query sees them change.
 held: ?(anyerror!configured.Configured) = null,
+/// The build that keeps the package's compiled roots current, while it runs.
+watching: ?std.Io.Future(void) = null,
+/// The compiled roots the workspace reads, and the newer ones a query was running when they came:
+/// taken, as the build's modules are, once it ends.
+compilation: ?*compiling.Compilation = null,
+fresh: ?*compiling.Compilation = null,
+/// The open documents edited since they were saved or opened.
+unsaved: std.AutoHashMapUnmanaged(Workspace.FileId, void) = .empty,
+/// The files saved since the last build began, which no build has compiled yet.
+uncompiled: std.AutoHashMapUnmanaged(Workspace.FileId, void) = .empty,
+/// The files saved before the running build began, compiled once it ends well.
+building: std.AutoHashMapUnmanaged(Workspace.FileId, void) = .empty,
 /// For tests: a query task waits on it before it answers, so a test finds it still running.
 gate: ?*aegis.Signal(void) = null,
 
@@ -109,6 +127,11 @@ pub fn init(self: *Server, gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writ
 }
 
 pub fn deinit(self: *Server) void {
+    if (self.compilation) |compilation| compilation.destroy();
+    if (self.fresh) |compilation| compilation.destroy();
+    self.unsaved.deinit(self.gpa);
+    self.uncompiled.deinit(self.gpa);
+    self.building.deinit(self.gpa);
     self.workspace.deinit();
     if (self.root) |root| self.gpa.free(root);
     self.* = undefined;
@@ -156,6 +179,10 @@ pub fn step(self: *Server, a: std.mem.Allocator, event: Event) !?u8 {
             self.configuring = null;
             if (self.running != null) self.held = result else try self.takeConfiguration(a, result);
         },
+        .compile => |update| {
+            try self.compiled(update);
+            if (self.running == null) try self.next(a);
+        },
         .answered => |ticket| {
             const running = self.running orelse return null;
             if (running.ticket != ticket) return null; // Cancelled before this event was taken.
@@ -171,6 +198,8 @@ pub fn step(self: *Server, a: std.mem.Allocator, event: Event) !?u8 {
 
 /// Ends the running query and frees every query and configuration still held: the session is over.
 fn abandon(self: *Server) void {
+    if (self.watching) |*task| task.cancel(self.io);
+    self.watching = null;
     if (self.running) |*running| {
         if (running.task.cancel(self.io)) |body| self.gpa.free(body) else |err| log.debug("query {s} ended with the session: {s}", .{ running.pending.id, @errorName(err) });
         running.pending.deinit(self.gpa);
@@ -216,6 +245,10 @@ pub fn drain(self: *Server) void {
             .message => |body| self.gpa.free(body),
             .ended, .answered => {},
             .configured => |result| release(result),
+            .compile => |update| switch (update) {
+                .built => |compilation| compilation.destroy(),
+                .started, .failed => {},
+            },
         };
     }
     self.events.close(self.io);
@@ -234,6 +267,86 @@ fn configure(self: *Server, root: []const u8) void {
         log.debug("the build's configuration came after the session ended: {s}", .{@errorName(err)});
         release(result);
     };
+}
+
+/// The compiled roots' task: the package's build, watched, until the session ends. A package
+/// whose build has no `preflight-compiled-roots` reads the types its source writes.
+fn watchBuild(self: *Server, root: []const u8) void {
+    var arena: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    self.compiledRoots(a, root) catch |err| switch (err) {
+        error.Canceled => {},
+        error.NoCompiledRootsStep => log.info("the build has no {s} step: types are the ones the source writes", .{compiling.step_name}),
+        else => log.warn("the compiled roots' build ended ({s}): types stay as it last left them", .{@errorName(err)}),
+    };
+}
+
+fn compiledRoots(self: *Server, a: std.mem.Allocator, root: []const u8) !void {
+    const manifest_path = try std.Io.Dir.path.join(a, &.{ root, lint_policy.manifest_path });
+    const manifest = seam.file(self.io, manifest_path, a, .fromRaw(Workspace.max_file)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => |e| return e,
+    };
+    const argv = try compiling.command(a, manifest, self.options.zig, self.options.bay);
+    const prefix = try std.Io.Dir.path.join(a, &.{ root, ".zig-cache", "comlink", "compiled-roots" });
+    try compiling.watch(self.gpa, self.io, .{ .argv = argv, .root = root, .prefix = prefix }, Sink{ .server = self });
+}
+
+/// Where the compiled roots' build reports: the dispatcher's queue.
+const Sink = struct {
+    server: *Server,
+
+    pub fn update(sink: Sink, given: compiling.Update) void {
+        sink.server.events.putOne(sink.server.io, .{ .compile = given }) catch |err| {
+            log.debug("the compiled roots came after the session ended: {s}", .{@errorName(err)});
+            switch (given) {
+                .built => |compilation| compilation.destroy(),
+                .started, .failed => {},
+            }
+        };
+    }
+};
+
+/// Takes word of the compiled roots' build: the files each build compiles, and its roots,
+/// held until no query runs (`refresh`). The sets describe the newest roots; the workspace
+/// takes both together.
+fn compiled(self: *Server, update: compiling.Update) !void {
+    switch (update) {
+        .started => {
+            var saved = self.uncompiled.keyIterator();
+            while (saved.next()) |file| try self.building.put(self.gpa, file.*, {});
+            self.uncompiled.clearRetainingCapacity();
+        },
+        .built => |compilation| {
+            if (self.fresh) |older| older.destroy();
+            self.fresh = compilation;
+            self.building.clearRetainingCapacity();
+        },
+        .failed => {
+            // What the build compiled is not compiled: it waits for the next.
+            var saved = self.building.keyIterator();
+            while (saved.next()) |file| try self.uncompiled.put(self.gpa, file.*, {});
+            self.building.clearRetainingCapacity();
+        },
+    }
+}
+
+/// Gives the workspace the newest compiled roots and the files they do not hold as they are:
+/// only while no query runs, so none sees them change.
+fn refresh(self: *Server) !void {
+    if (self.fresh) |compilation| {
+        if (self.compilation) |older| older.destroy();
+        self.compilation = compilation;
+        self.fresh = null;
+        self.workspace.compiled = compilation.roots;
+    }
+    const stale = &self.workspace.stale;
+    stale.clearRetainingCapacity();
+    inline for (.{ &self.unsaved, &self.uncompiled, &self.building }) |set| {
+        var each = set.keyIterator();
+        while (each.next()) |file| try stale.put(self.gpa, file.*, {});
+    }
 }
 
 /// Takes the build's modules: each import name resolves through them from here on, and the
@@ -312,6 +425,8 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .definition
     else if (std.mem.eql(u8, method, "textDocument/references"))
         .references
+    else if (std.mem.eql(u8, method, "textDocument/hover"))
+        .hover
     else
         return self.fail(a, id, .method_not_found, method);
     var pending: Pending = .{ .id = try self.gpa.dupe(u8, id.bytes), .query = query, .params = undefined };
@@ -332,6 +447,7 @@ fn next(self: *Server, a: std.mem.Allocator) !void {
         self.held = null;
         try self.takeConfiguration(a, result);
     }
+    try self.refresh();
     if (self.waiting.items.len == 0) return self.nextLint();
     var pending = self.waiting.orderedRemove(0);
     self.tickets += 1;
@@ -407,6 +523,15 @@ fn compose(self: *Server, pending: Pending) Answer {
             const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.parse_options) catch
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
             const found = self.definition(a, given) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |halt| return halt,
+                else => return self.encode(failure(id, .internal_error, @errorName(err))),
+            };
+            return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
+        },
+        .hover => {
+            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.parse_options) catch
+                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
+            const found = self.hover(a, given) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
                 else => return self.encode(failure(id, .internal_error, @errorName(err))),
             };
@@ -694,6 +819,7 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
             else => return log.warn("{s} cannot be read ({s}): no modules", .{ script, @errorName(err) }),
         };
         self.configuring = try self.io.concurrent(configure, .{ self, root });
+        self.watching = try self.io.concurrent(watchBuild, .{ self, root });
         return;
     }
     if (std.mem.eql(u8, method, "textDocument/didOpen")) {
@@ -711,12 +837,23 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         const text = try applyChanges(a, before, given.contentChanges, self.encoding);
         try self.workspace.update(id, text);
         self.workspace.record(id).version = given.textDocument.version;
+        try self.unsaved.put(self.gpa, id, {});
         return self.publish(a, id, given.textDocument.uri);
+    }
+    if (std.mem.eql(u8, method, "textDocument/didSave")) {
+        // The file on disk is the document's text now: the next build compiles it.
+        const given = try strand.json.parseLeaky(protocol.DidSaveParams, a, params.bytes, protocol.parse_options);
+        const id = try self.document(a, given.textDocument.uri) orelse return;
+        _ = self.unsaved.remove(id);
+        try self.uncompiled.put(self.gpa, id, {});
+        return;
     }
     if (std.mem.eql(u8, method, "textDocument/didClose")) {
         const given = try strand.json.parseLeaky(protocol.DidCloseParams, a, params.bytes, protocol.parse_options);
         const id = try self.document(a, given.textDocument.uri) orelse return;
         self.workspace.close(id);
+        // What is read of it from now on is the file on disk.
+        _ = self.unsaved.remove(id);
         for (self.linting.items, 0..) |queued, at| if (std.meta.eql(queued, id)) {
             _ = self.linting.orderedRemove(at);
             break;
@@ -756,6 +893,18 @@ fn definition(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentP
     const at = position.offset(text, given.position, self.encoding);
     const found = try self.workspace.definition(a, id, at) orelse return null;
     return try self.location(a, found);
+}
+
+fn hover(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !?protocol.Hover {
+    const id = try self.document(a, given.textDocument.uri) orelse return null;
+    if (!try self.workspace.ensureRead(id)) return null;
+    const text = self.workspace.current(id).?.parse.source;
+    const at = position.offset(text, given.position, self.encoding);
+    const found = try self.workspace.hover(a, id, at) orelse return null;
+    return .{ .contents = .{ .value = found.text }, .range = .{
+        .start = position.position(text, found.start, self.encoding),
+        .end = position.position(text, found.end, self.encoding),
+    }, .writtenType = found.written };
 }
 
 fn location(self: *Server, a: std.mem.Allocator, found: Workspace.Location) !protocol.Location {
@@ -1051,4 +1200,39 @@ test "a lint gives way to a request and runs again after it; an edit cancels it;
         try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":2,*", .{file_uri}),
     });
     try std.testing.expect(harness.server.running == null and harness.server.linting.items.len == 0);
+}
+
+test "the compiled roots reach the workspace with the files they do not hold as they are: unsaved, saved since a build began, or in a build that failed" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const a_file = (try harness.server.workspace.find("/w/a.zig")).?;
+    const stale = &harness.server.workspace.stale;
+    const a = harness.arena.allocator();
+    // An edit: unsaved, so no query of it reads a compiled type.
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\",\"version\":2},\"contentChanges\":[{\"text\":\"const z = 1;\\n\"}]}}");
+    try std.testing.expect(stale.contains(a_file));
+    // Saved: still not compiled.
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"}}}");
+    _ = try harness.server.step(a, .{ .compile = .started });
+    try std.testing.expect(stale.contains(a_file));
+    // The build that began after the save ends: its roots hold the file as it is.
+    const first = try Harness.gpa.create(compiling.Compilation);
+    first.* = .{ .gpa = Harness.gpa, .loaded = try Harness.gpa.alloc(glint.Compiled, 0), .roots = try Harness.gpa.alloc(*const glint.Compiled, 0) };
+    _ = try harness.server.step(a, .{ .compile = .{ .built = first } });
+    try std.testing.expect(!stale.contains(a_file));
+    try std.testing.expectEqual(first.roots.ptr, harness.server.workspace.compiled.ptr);
+    // Saved again, and that build fails: the last roots stay, without the file.
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"}}}");
+    _ = try harness.server.step(a, .{ .compile = .started });
+    _ = try harness.server.step(a, .{ .compile = .failed });
+    try std.testing.expect(stale.contains(a_file));
+    try std.testing.expectEqual(first.roots.ptr, harness.server.workspace.compiled.ptr);
+    // The next build holds it.
+    _ = try harness.server.step(a, .{ .compile = .started });
+    const second = try Harness.gpa.create(compiling.Compilation);
+    second.* = .{ .gpa = Harness.gpa, .loaded = try Harness.gpa.alloc(glint.Compiled, 0), .roots = try Harness.gpa.alloc(*const glint.Compiled, 0) };
+    _ = try harness.server.step(a, .{ .compile = .{ .built = second } });
+    try std.testing.expect(!stale.contains(a_file));
+    harness.out.clearRetainingCapacity();
 }

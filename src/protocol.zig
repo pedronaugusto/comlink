@@ -57,10 +57,11 @@ pub const WorkspaceFolder = struct { uri: []const u8 };
 pub const InitializeResult = struct {
     capabilities: struct {
         positionEncoding: []const u8,
-        /// Open and close, and incremental changes (2).
-        textDocumentSync: struct { openClose: bool = true, change: u8 = 2 } = .{},
+        /// Open and close, incremental changes (2), and saves (the compiled roots build what is saved).
+        textDocumentSync: struct { openClose: bool = true, change: u8 = 2, save: bool = true } = .{},
         definitionProvider: bool = true,
         referencesProvider: bool = true,
+        hoverProvider: bool = true,
     },
     serverInfo: struct { name: []const u8, version: []const u8 },
 };
@@ -79,6 +80,7 @@ pub const DidChangeParams = struct {
 };
 
 pub const DidCloseParams = struct { textDocument: TextDocumentIdentifier };
+pub const DidSaveParams = struct { textDocument: TextDocumentIdentifier };
 
 pub const TextDocumentPositionParams = struct {
     textDocument: TextDocumentIdentifier,
@@ -96,6 +98,15 @@ pub const ReferenceParams = struct {
 /// `self` in code no compile reached), which an editor may show beside it.
 pub const Location = struct {
     uri: []const u8,
+    range: Range,
+    writtenType: bool = false,
+    pub const strand = .{ .fields = .{ .writtenType = .{ .omit = .default_value } } };
+};
+
+/// `textDocument/hover`'s answer: markdown, over the name's range. `writtenType` as a
+/// `Location`'s: a type shown came from what the source writes, not the compilation.
+pub const Hover = struct {
+    contents: struct { kind: []const u8 = "markdown", value: []const u8 },
     range: Range,
     writtenType: bool = false,
     pub const strand = .{ .fields = .{ .writtenType = .{ .omit = .default_value } } };
@@ -126,7 +137,7 @@ pub const PublishDiagnosticsParams = struct {
 };
 
 /// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
-const outgoing = .{ Location, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
+const outgoing = .{ Location, Hover, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
 
 /// How strand reads every body: an editor sends members comlink never reads.
 pub const parse_options: strand.json.ParseOptions = .{ .ignore_unknown_fields = true };

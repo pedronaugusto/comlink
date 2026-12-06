@@ -17,6 +17,8 @@ pub const Names = @import("Names.zig");
 pub const Workspace = @import("Workspace.zig");
 /// The configured build's modules.
 pub const configured = @import("configured.zig");
+/// The build that keeps the package's compiled roots current.
+pub const compiling = @import("compiling.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");
 /// The Zig comlink reads `std` from.
@@ -29,4 +31,5 @@ test {
     _ = @import("dispatch_test.zig");
     _ = @import("index_test.zig");
     _ = @import("request_fuzz_test.zig");
+    _ = @import("compiling_test.zig");
 }

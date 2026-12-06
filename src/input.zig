@@ -22,3 +22,25 @@ pub fn editor(io: std.Io, buffer: []u8) std.Io.File.Reader {
 pub fn build(io: std.Io, stdout: std.Io.File, buffer: []u8) std.Io.File.Reader {
     return stdout.readerStreaming(io, buffer);
 }
+
+/// The files of the directory at `path` whose names end in `suffix`, each joined to `path`, in
+/// name order: a build's installed outputs (`compiling`). A directory not there has none.
+pub fn directoryFiles(io: std.Io, path: []const u8, a: std.mem.Allocator, suffix: []const u8) ![]const []const u8 {
+    var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return &.{},
+        else => return err,
+    };
+    defer dir.close(io);
+    var paths: std.ArrayList([]const u8) = .empty;
+    var entries = dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, suffix)) continue;
+        try paths.append(a, try std.Io.Dir.path.join(a, &.{ path, entry.name }));
+    }
+    std.mem.sort([]const u8, paths.items, {}, struct {
+        fn lessThan(_: void, left: []const u8, right: []const u8) bool {
+            return std.mem.order(u8, left, right) == .lt;
+        }
+    }.lessThan);
+    return paths.items;
+}

@@ -14,7 +14,7 @@ own.
 | `textDocument/definition` | The declaration a name or a member access names | glint's binder (`glint.binding.definition`), with no compile; a member of a value by `glint.Typed` (`.types = .compiled_or_written`): the compilation's type first, else the container type the source writes, marked `writtenType` |
 | `textDocument/references` | Every name and member access that binds to that declaration | the reference index (below), checked by the binder |
 | `textDocument/publishDiagnostics` | Parse and AstGen errors as you type, then glint's findings | `std.zig.Ast` and `std.zig.AstGen` in-process, then `glint.run` |
-| `textDocument/hover` | The declaration's type from the open module's incremental compile | `glint.Compiled` (the compiled root's DWARF), refreshed after each update |
+| `textDocument/hover` | The declaration's first line, the type the compiled roots give a value, its doc comment | `glint.Typed` over the package's compiled roots (`glint.Compiled`, the DWARF of the gate's `preflight-compiled-roots` objects), reloaded after each build |
 | `textDocument/formatting` | The document as `zig fmt` writes it | `std.zig.Ast.render` in-process |
 | `textDocument/codeAction` | Each glint finding's fix as a quick fix | glint's fixes (`Report.Edit`, `glint.Fix`) |
 | `$/cancelRequest` | The request's task is cancelled | `std.Io` cancellation |
@@ -66,7 +66,7 @@ It is laid out with aegis's types, as if aegis's `.replaces` were already enforc
 - **Open documents** are an `aegis.handle.DenseSlotMap(Document)`. A document holds its
   `FileId`, its version, and the position encoding agreed for the session.
 - **Compiled types** are one `glint.Compiled` per compiled root, replaced whole when a newer
-  compile lands.
+  build completes, and taken by the workspace only while no query runs.
 
 ## Incrementality
 
@@ -149,42 +149,39 @@ which the reverse import graph above is kept.
 
 ## Types (hover)
 
-comlink holds one incremental compile of the open file's module root: the Zig compiler run as a
-server (`zig build-exe <root> -fincremental -fno-llvm -fno-lld -target x86_64-linux --listen=-`,
-with the module's imports and options taken from the configured build's compile step). The
-compiler keeps its state between updates, so an update recompiles only what changed. This is the
-same compiler server `zig build --watch -fincremental` drives.
+comlink keeps the package's build open: `bay dev --listen=-` for a package that declares
+development dependencies, `zig build --listen=-` for another, configured for x86_64 Linux
+(`-Dtarget=x86_64-linux`, the target glint reads) with an install prefix of its own
+(`.zig-cache/comlink/compiled-roots`). Over the build protocol it asks once for preflight's
+`preflight-compiled-roots` step, with files watched (`bsp_build_steps`, `watch`). The step is the
+gate's own: each test, each exported module's API root, each program and the build scripts as
+objects by Zig's self-hosted backend, so the types the editor shows are the ones the lint decides
+with, and generic code nothing instantiates is the only code without them.
 
-- **Updates.** comlink sends the compiler an `update` on save and when typing pauses. The reply is
-  the files the compile read (`file_system_inputs`), then an `emit_digest` when it emitted a
-  binary, then an `error_bundle`: empty on success, else the compile errors.
-- **Types.** After each emitting update, glint reloads the binary's DWARF (`glint.Compiled.load`).
-  Hover names the type of the declaration under the cursor as that update established it. Code
-  no compiled root holds says so ("not reached").
-- **Compile errors.** A non-empty error bundle becomes diagnostics, with semantic errors (types,
-  comptime) next to `ast-check`'s. The last good DWARF is kept, so hover still answers while the
-  file doesn't compile.
-- **The process.** The compile is a child through conduit, in a cache directory of its own under
-  the user's cache (`comlink/zig-cache`), held under a cap (1 GiB by default, `--cache-cap`).
-  Past the cap the compile is restarted on a cleared cache, between updates and never during one.
-  A child that dies is restarted cold. When the open module changes, the old compile ends and a
-  new one starts.
+- **Builds.** The build runner rebuilds when a file it read changes, and says so
+  (`bsp_build_started`, `bsp_step_completed`, `bsp_build_completed`). A changed build.zig makes it
+  configure again (`bsp_configuration`), and comlink asks for the step again.
+- **Types.** After a build whose step succeeded, every installed root is read
+  (`glint.Compiled.load`) and the set replaces the last. A failed build keeps the last set.
+  Definition, references and hover read types from it first (`Typed.Types.compiled_or_written`).
+- **Saved text only.** The build reads files from disk. A query whose project holds a file with
+  unsaved edits, or saved since the running build began, or in a build that failed, reads no
+  compiled type at all and falls back to written types: the compilation's lines are not that
+  text's. Unsaved buffers are "Next".
+- **The process.** The build is a conduit child whose descendants end with it (`.contain`). It
+  ends with the session.
 
-**What 0.17 can and can't do** (measured 12-03 on Zig 0.17.0, aarch64-macos host, compiling a
-small x86_64-linux program, by a driver speaking the compiler protocol):
-- A cold update took 0.24 s. Then a struct field added, a function body edited, and an
-  undefined name added each took 0.01 s.
-- After the field was added, the emitted binary's DWARF held the new field (`z`), so types follow
-  edits update by update.
-- The undefined name came back as a 155-byte error bundle with no emit.
-- The compiler protocol has no message that asks for the type at a position (`std.zig.Server`'s
-  tags are versions, error bundles, emit digests, tests, file inputs and fuzzing). So types come
-  from what was emitted. A function never called, a generic never instantiated, and a value only
-  known at comptime have no DWARF, and hover says "not reached" for them.
-- The compiler reads files from disk, so the types are the saved text's. An unsaved buffer
-  changes them only once saved (see "Next").
-- `--listen` refuses an explicit output path. The binary is found from the emit digest
-  (`<cache>/o/<digest>/<name>`).
+**Measured** (12-06, aarch64-macos host, warp with preflight 20bfc53's step: 36 roots, 1.1 GiB of
+objects): with the build cache warm, a build took 0.8 s and reading the roots 1.4 s, and the
+program held 1.8 GiB. Twelve locals of `inflate.zig` hovered each in 2 ms (the first 36 ms), every
+one typed by the compilation (`usize`, `[]u8`, `Phase`). A saved edit to `inflate.zig` rebuilt in
+22.5 s and read in 1.4 s: one file touches most roots, and each compiles whole.
+
+**Not incremental.** `-fincremental` would make a save's build milliseconds (measured 12-03 on a
+small program: 0.01 s per update), but Zig 0.17's incremental linker lays DWARF out apart: units
+with zero-filled gaps between them, names through `.debug_str_offsets` (`strx`), addresses through
+`.debug_addr`. glint's reader refuses it (`InvalidDebugInfo`), and `llvm-dwarfdump` warns at the
+first gap. Reading that layout is glint's to add; then comlink passes `-fincremental`.
 
 ## Formatting
 
@@ -229,7 +226,7 @@ older generation isn't offered.
 | gantry | The build's modules (the configured-build reader) and the import graph |
 | strand | Every JSON body, both ways |
 | reactor | The evented `std.Io`: stdin, timers, cancellation |
-| conduit | The incremental compile, as a child it restarts when it dies |
+| conduit | The configuring build and the watched build of the compiled roots, as children whose descendants end with them |
 | ensign | The command line (`comlink`, `comlink --log <file>`, `comlink --version`) |
 | blackbox | Logs |
 | shakedown | Simulated `Io` for the protocol tests, properties on the index, fuzzing the request path, the benchmarks |
@@ -293,8 +290,9 @@ Each change lands in its own package, on its own branch, through its owner:
 
 ## Next
 
-- **Unsaved buffers in types.** comlink would point the incremental compile's module roots at a
-  mirror of the package in its own cache, writing each open document's buffer there before an
-  update, so types follow typing and not only saving.
+- **Unsaved buffers in types.** comlink would point the compiled roots' build at a mirror of the
+  package in its own cache, writing each open document's buffer there, so types follow typing and
+  not only saving.
+- **Incremental builds** once glint reads the incremental linker's DWARF (above).
 - **Completion and rename.** Completion from the binder's scopes and the last types; rename from
   the reference index, with each site confirmed by the binder.

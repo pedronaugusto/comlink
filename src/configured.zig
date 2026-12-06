@@ -40,11 +40,13 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, root: []const u8, argv: []const 
     var buffer: [4096]u8 = undefined;
     var from = seam.build(io, stdout.borrow().*, &buffer);
     var protocol: std.Io.Writer.Allocating = .init(a);
+    // A read that fails says why on the reader (`error.Canceled` as the session ends), not in
+    // the error it returns.
     while (true) {
-        const header = try from.interface.takeStruct(std.zig.Server.Message.Header, .little);
+        const header = from.interface.takeStruct(std.zig.Server.Message.Header, .little) catch |err| return from.err orelse err;
         if (header.bytes_len > max_frame) return error.ProtocolFrameTooLong;
         try protocol.writer.writeStruct(header, .little);
-        try from.interface.streamExact(&protocol.writer, header.bytes_len);
+        from.interface.streamExact(&protocol.writer, header.bytes_len) catch |err| return from.err orelse err;
         switch (header.tag) {
             .bsp_handshake => continue,
             .bsp_configuration_failed => return error.BuildConfigurationFailed,

@@ -31,6 +31,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `relatedInformation`.
 - `src/input.zig`, the input seam (`glint.json`): the editor's messages, the workspace's and a
   package's files, and the build's protocol and configuration are read there, each to a limit.
+- Compiled types: the package's build stays open over the build protocol (`bay dev --listen=-`
+  for a package with development dependencies, `zig build --listen=-` otherwise; `--bay`
+  names bay), configured for x86_64 Linux and asked for preflight's `preflight-compiled-roots`
+  step with its files watched. Each build's roots, the objects the gate's lint reads, are what
+  definition, references and hover read types from first. A query over a file with unsaved
+  edits, or saved since the last build began, reads the types its source writes; a build that
+  fails keeps the last roots. A package without the step reads written types only.
+- `textDocument/hover`: the declaration's first line, the type the compiled roots give a value
+  (else the one its source writes, said with `"writtenType": true`), and its doc comment.
+- `textDocument/didSave` (`textDocumentSync.save`): a save is what the next build compiles.
 
 ### Fixed
 
