@@ -11,9 +11,8 @@ const std = @import("std");
 const comlink = @import("comlink");
 const conduit = @import("conduit");
 
-/// How long one transcript may take before the program is taken as stuck: the build's, longer
-/// for a Debug program.
-const deadline: std.Io.Duration = .fromSeconds(@import("transcript_options").deadline_seconds);
+/// How long one transcript may take before the program is taken as stuck.
+const deadline: std.Io.Duration = .fromSeconds(20);
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;

@@ -80,12 +80,6 @@ pub fn dev(b: *std.Build, _: type) void {
             .{ .name = "conduit", .module = p.dependency("conduit", .{ .target = target, .optimize = optimize }).module("conduit") },
         },
     }) });
-    // How long one transcript may take: a Debug program lints about five times slower than an
-    // optimized one (lint.lsp: 8.6 s against 1.8 s on an M-series Mac), past 20 s on a hosted
-    // Linux runner, where only a stuck program should be.
-    const transcript_options = b.addOptions();
-    transcript_options.addOption(u64, "deadline_seconds", if (optimize == .debug) 120 else 20);
-    transcripts.root_module.addOptions("transcript_options", transcript_options);
     const replay = b.addRunArtifact(transcripts);
     replay.addArtifactArg2(server, .{});
     replay.addArg(b.graph.zig_exe);
