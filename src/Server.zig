@@ -153,7 +153,9 @@ pub fn deinit(self: *Server) void {
 pub fn run(self: *Server, input: *std.Io.Reader) !u8 {
     var storage: [64]Event = undefined;
     self.events = .init(&storage);
+    log.info("probe: starting the reader", .{});
     var reading = try self.io.concurrent(readMessages, .{ self, input });
+    log.info("probe: reader started", .{});
     defer self.drain();
     defer reading.cancel(self.io);
     return self.serve();
@@ -169,6 +171,7 @@ pub fn serve(self: *Server) !u8 {
     while (true) {
         _ = arena.reset(.retain_capacity);
         const event = self.events.getOne(self.io) catch return self.exitStatus();
+        log.info("probe: event {t} taken", .{event});
         if (try self.step(arena.allocator(), event)) |status| return status;
     }
 }
@@ -225,6 +228,12 @@ fn abandon(self: *Server) void {
 
 /// The reader task: each message from `input`, framed and bounded, to the dispatcher.
 fn readMessages(self: *Server, input: *std.Io.Reader) void {
+    log.info("probe: reader runs", .{});
+    const first = input.peek(1) catch |err| {
+        log.info("probe: first peek failed: {t}", .{err});
+        return;
+    };
+    log.info("probe: first byte read: {x}", .{first[0]});
     while (true) {
         const body = rpc.read(input, self.gpa) catch |err| {
             const why: ?anyerror = switch (err) {
@@ -235,6 +244,7 @@ fn readMessages(self: *Server, input: *std.Io.Reader) void {
                 log.debug("the input ended after the session did: {s}", .{@errorName(closed)});
             return;
         };
+        log.info("probe: message of {d} bytes read", .{body.len});
         self.events.putOne(self.io, .{ .message = body }) catch {
             self.gpa.free(body);
             return;

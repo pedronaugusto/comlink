@@ -49,6 +49,7 @@ pub fn main(init: std.process.Init) !void {
         break :blk null;
     };
     if (zig_lib) |lib| log.info("std from {s}", .{lib});
+    log.info("probe: stdin handle {any}, stdout {any}", .{ std.Io.File.stdin().handle, std.Io.File.stdout().handle });
     var input_buffer: [64 * 1024]u8 = undefined;
     var input = comlink.input.editor(io, &input_buffer);
     var output_buffer: [64 * 1024]u8 = undefined;
@@ -56,6 +57,7 @@ pub fn main(init: std.process.Init) !void {
     var server: comlink.Server = undefined;
     try server.init(gpa, io, &output.interface, .{ .version = options.version, .zig_lib = zig_lib, .zig = cli.zig, .bay = cli.bay, .answer_stack = answer_stack });
     defer server.deinit();
+    log.info("probe: server initialized", .{});
     const status = try server.run(&input.interface);
     std.process.exit(status);
 }
