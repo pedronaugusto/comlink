@@ -50,11 +50,14 @@ bay install git+ssh://git@github.com/pedronaugusto/comlink
 
 ## Editors
 
-- **Claude Code:** the plugin is listed in the gusto-plugins marketplace:
+Each editor only starts `comlink`, installed as above. [editors/README.md](editors/README.md) has
+the configuration for each, and which were checked against comlink:
+
+- **VS Code:** the extension in [editors/vscode](editors/vscode), which bundles no server.
+- **Neovim** (0.11+, or nvim-lspconfig), **Helix**, **Zed** and **Emacs** (eglot): a few lines of
+  configuration.
+- **Claude Code:** the plugin in the gusto-plugins marketplace,
   `claude plugin install comlink@gusto-plugins`.
-  The plugin (`.lsp.json`) runs `comlink` for `.zig` and `.zon` files.
-- **Neovim (0.11+):** `vim.lsp.config('comlink', { cmd = { 'comlink' }, filetypes = { 'zig', 'zon' }, root_markers = { 'build.zig' } })`
-  and `vim.lsp.enable('comlink')`.
 
 ## Testing
 
