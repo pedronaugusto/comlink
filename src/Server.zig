@@ -62,7 +62,7 @@ pub const Event = union(enum) {
 
 /// A request answered from the workspace by a task, or an open document's lint, which no one
 /// asked and which runs only when no request waits.
-pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, lint };
+pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, lint };
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
 /// lint's id and params empty, its document `file`.
@@ -451,6 +451,8 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .prepare_rename
     else if (std.mem.eql(u8, method, "textDocument/rename"))
         .rename
+    else if (std.mem.eql(u8, method, "textDocument/formatting"))
+        .formatting
     else
         return self.fail(a, id, .method_not_found, method);
     var pending: Pending = .{ .id = try self.gpa.dupe(u8, id.bytes), .query = query, .params = undefined };
@@ -572,6 +574,15 @@ fn compose(self: *Server, pending: Pending) Answer {
             const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.parse_options) catch
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
             const found = self.completion(a, given) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |halt| return halt,
+                else => return self.encode(failure(id, .internal_error, @errorName(err))),
+            };
+            return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
+        },
+        .formatting => {
+            const given = strand.json.parseLeaky(protocol.DocumentFormattingParams, a, pending.params, protocol.parse_options) catch
+                return self.encode(failure(id, .invalid_params, "the params are no formatting params"));
+            const found = self.formatting(a, given) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
                 else => return self.encode(failure(id, .internal_error, @errorName(err))),
             };
@@ -1001,6 +1012,20 @@ fn completion(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentP
         .textEdit = .{ .range = range, .newText = offered.label },
     };
     return .{ .items = items, .writtenType = found.written };
+}
+
+/// The edits that make the document what `zig fmt` writes; null for one that does not parse.
+fn formatting(self: *Server, a: std.mem.Allocator, given: protocol.DocumentFormattingParams) !?[]const protocol.TextEdit {
+    const id = try self.document(a, given.textDocument.uri) orelse return null;
+    if (!try self.workspace.ensureRead(id)) return null;
+    const text = self.workspace.current(id).?.parse.source;
+    const made = try self.workspace.format(a, id) orelse return null;
+    const edits = try a.alloc(protocol.TextEdit, made.len);
+    for (edits, made) |*edit, each| edit.* = .{ .range = .{
+        .start = position.position(text, each.start, self.encoding),
+        .end = position.position(text, each.end, self.encoding),
+    }, .newText = each.text };
+    return edits;
 }
 
 /// An answer, or why the request is refused (`RequestFailed`, the reason shown to whoever asked).

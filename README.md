@@ -11,6 +11,9 @@ It answers today:
   through `std`, relative imports and the build's modules (`zig build --listen=-`);
 - `textDocument/references`: every name, member access, enum literal and struct literal's field
   that names that declaration;
+- `textDocument/formatting`: the document as `zig fmt` writes it, byte for byte, by the
+  renderer `zig fmt` runs, in-process; only the lines that differ are replaced. A document that
+  does not parse is left as it is;
 - `textDocument/rename` (and `prepareRename`): the declaration and every place `references`
   finds, across the project's files. A rename is refused, with why, where it could leave a use
   behind or write code Zig refuses: a declaration outside the project, a file spelling the name
