@@ -3,7 +3,7 @@
 # the import. std's AstGen and glint recurse once per level and per operator, and a Debug build's
 # frames are large (x86_64 Linux: about 13 KiB each, so a 1 MiB task stack overflowed lowering std).
 > {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"rootUri":"$ROOT/linted","capabilities":{"general":{"positionEncodings":["utf-8"]}}}}
-< {"jsonrpc":"2.0","id":0,"result":{"capabilities":{"positionEncoding":"utf-8","textDocumentSync":{"openClose":true,"change":2,"save":true},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".","\"","/"]},"renameProvider":{"prepareProvider":true}},"serverInfo":{"name":"comlink","version":"$VERSION"}}}
+< {"jsonrpc":"2.0","id":0,"result":{"capabilities":{"positionEncoding":"utf-8","textDocumentSync":{"openClose":true,"change":2,"save":true},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".","\"","/"]},"renameProvider":{"prepareProvider":true},"documentFormattingProvider":true},"serverInfo":{"name":"comlink","version":"$VERSION"}}}
 > {"jsonrpc":"2.0","method":"initialized","params":{}}
 > {"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"$ROOT/linted/src/uses_deep.zig","languageId":"zig","version":1,"text":"const deep = @import(\"deep.zig\");\n\npub const doubled = deep.value * 2;\n"}}}
 < {"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"$ROOT/linted/src/uses_deep.zig","version":1,"diagnostics":[]}}

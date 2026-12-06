@@ -4,6 +4,7 @@
 //! Queries (definition, references) build a `glint.Project` over the parses they reach: a view
 //! made of lookups in the store, never a re-parse.
 const std = @import("std");
+const diff = @import("diff.zig");
 const aegis = @import("aegis");
 const glint = @import("glint");
 const gantry = @import("gantry");
@@ -640,6 +641,17 @@ pub fn definition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize)
     const declared = owner.model.declarations[@backingInt(found.index)];
     const span = tokenSpan(&owner.file.tree, declared.token);
     return .{ .file = projected.fileOf(found.file), .start = span[0], .end = span[1], .written = types.written_reads != before };
+}
+
+/// The replacements that make `id`'s text what `zig fmt` writes, by the renderer it runs
+/// (`std.zig.Ast.render`) over the parse the generation holds: whole lines, those that differ, so
+/// a cursor and folds outside them stay put. None for a formatted text; null for one that does not
+/// parse, which `zig fmt` refuses too.
+pub fn format(self: *Workspace, a: std.mem.Allocator, id: FileId) std.mem.Allocator.Error!?[]const diff.Replacement {
+    const generation = self.current(id) orelse return null;
+    const tree = &generation.parse.tree;
+    if (tree.errors.len != 0) return null;
+    return try diff.lines(a, generation.parse.source, try tree.renderAlloc(a));
 }
 
 /// What `hover` shows for a name: its span, and markdown of the declaration it names (its first
