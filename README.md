@@ -14,6 +14,9 @@ It answers today:
   carries `"writtenType": true` beside its `uri` and `range` (an `anytype` or generic
   parameter writes no type, and gets no answer);
 - `textDocument/hover`: the declaration's first line, the type of a value and its doc comment;
+- `textDocument/completion`: a value's or type's members after `.`, an enum literal's tags, the
+  declarations in scope, and the files and modules an `@import` string may name, each with its
+  declaration's first line and doc comment (`"writtenType": true` as above);
 - compiled types: where the package's build has preflight's `preflight-compiled-roots` step,
   comlink builds it as the session starts and after each save (`bay dev`, or `zig build`) and
   reads types from the objects the gate lints, so a member reached through a generic instance

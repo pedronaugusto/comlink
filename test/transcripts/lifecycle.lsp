@@ -2,7 +2,7 @@
 > {"jsonrpc":"2.0","id":1,"method":"textDocument/definition","params":{}}
 < {"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"initialize comes first"}}
 > {"jsonrpc":"2.0","id":2,"method":"initialize","params":{"capabilities":{"general":{"positionEncodings":["utf-8","utf-16"]}}}}
-< {"jsonrpc":"2.0","id":2,"result":{"capabilities":{"positionEncoding":"utf-8","textDocumentSync":{"openClose":true,"change":2,"save":true},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true},"serverInfo":{"name":"comlink","version":"$VERSION"}}}
+< {"jsonrpc":"2.0","id":2,"result":{"capabilities":{"positionEncoding":"utf-8","textDocumentSync":{"openClose":true,"change":2,"save":true},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".","\"","/"]}},"serverInfo":{"name":"comlink","version":"$VERSION"}}}
 > {"jsonrpc":"2.0","id":3,"method":"initialize","params":{"capabilities":{}}}
 < {"jsonrpc":"2.0","id":3,"error":{"code":-32600,"message":"initialize was already received"}}
 > {"jsonrpc":"2.0","method":"initialized","params":{}}

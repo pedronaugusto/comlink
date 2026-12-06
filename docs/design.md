@@ -15,11 +15,12 @@ own.
 | `textDocument/references` | Every name and member access that binds to that declaration | the reference index (below), checked by the binder |
 | `textDocument/publishDiagnostics` | Parse and AstGen errors as you type, then glint's findings | `std.zig.Ast` and `std.zig.AstGen` in-process, then `glint.run` |
 | `textDocument/hover` | The declaration's first line, the type the compiled roots give a value, its doc comment | `glint.Typed` over the package's compiled roots (`glint.Compiled`, the DWARF of the gate's `preflight-compiled-roots` objects), reloaded after each build |
+| `textDocument/completion` | A holder's members after `.`, an enum literal's tags, the declarations in scope, an `@import` string's files and modules | `glint.Typed` for a holder's type, glint's scopes for the rest, over the text completed at the cursor until it parses |
 | `textDocument/formatting` | The document as `zig fmt` writes it | `std.zig.Ast.render` in-process |
 | `textDocument/codeAction` | Each glint finding's fix as a quick fix | glint's fixes (`Report.Edit`, `glint.Fix`) |
 | `$/cancelRequest` | The request's task is cancelled | `std.Io` cancellation |
 
-Completion and rename come after v1 (in "Next" below).
+Rename comes after v1 (in "Next" below).
 
 ## Data layout
 
@@ -323,5 +324,4 @@ Each change lands in its own package, on its own branch, through its owner:
   package in its own cache, writing each open document's buffer there, so types follow typing and
   not only saving.
 - **Incremental builds** once glint reads the incremental linker's DWARF (above).
-- **Completion and rename.** Completion from the binder's scopes and the last types; rename from
-  the reference index, with each site confirmed by the binder.
+- **Rename.** From the reference index, with each site confirmed by the binder.
