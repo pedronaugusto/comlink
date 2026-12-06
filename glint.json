@@ -1,0 +1,5 @@
+{
+  "seams": [
+    {"file": "src/input.zig", "rules": ["A009"], "reason": "comlink's input seam: the editor's messages on standard input, the workspace's files and a package's configuration, and the configuring build's protocol and the configuration it writes, each held to a limit its caller names; everything else parses the bytes it hands back"}
+  ]
+}

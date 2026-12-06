@@ -1,0 +1,7 @@
+// A package whose documents comlink lints as its gate would: no build script, no configuration.
+.{
+    .name = .linted,
+    .version = "0.1.0",
+    .fingerprint = 0x9a4be6ad0c3f71e2,
+    .paths = .{"src"},
+}

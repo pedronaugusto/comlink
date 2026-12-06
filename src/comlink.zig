@@ -21,6 +21,8 @@ pub const configured = @import("configured.zig");
 pub const Server = @import("Server.zig");
 /// The Zig comlink reads `std` from.
 pub const toolchain = @import("toolchain.zig");
+/// Where bytes from outside enter the server.
+pub const input = @import("input.zig");
 
 test {
     std.testing.refAllDecls(@This());

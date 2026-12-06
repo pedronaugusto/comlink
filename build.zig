@@ -1,6 +1,7 @@
 const std = @import("std");
 const name = @import("src/name.zig").name;
 const zon = @import("build.zig.zon");
+const preflight = @import("preflight");
 
 /// What a project that depends on comlink builds: the `comlink` module and the language server
 /// program, installed under the package's name. The tests and the gate are `dev`'s.
@@ -22,6 +23,10 @@ fn comlinkModule(b: *std.Build, p: *std.Build, target: std.Build.ResolvedTarget,
 fn addImports(module: *std.Build.Module, p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
     for (dependencies) |dependency| module.addImport(dependency, p.dependency(dependency, .{ .target = target, .optimize = optimize }).module(dependency));
     module.addImport("gantry.zig", p.dependency("gantry", .{ .target = target, .optimize = optimize }).module("gantry.zig"));
+    // The gate's own resolution of the package's glint configuration, on comlink's glint and gantry.
+    const glint = p.dependency("glint", .{ .target = target, .optimize = optimize }).module("glint");
+    const gantry = p.dependency("gantry", .{ .target = target, .optimize = optimize }).module("gantry");
+    module.addImport("lint_policy", preflight.lintPolicy(p, glint, gantry));
 }
 
 fn program(b: *std.Build, p: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Step.Compile {
@@ -42,7 +47,7 @@ fn program(b: *std.Build, p: *std.Build, module: *std.Build.Module, target: std.
 
 /// comlink's development: its tests, the program they drive over a pipe, and preflight's gate.
 /// Run through bay.
-pub fn dev(b: *std.Build, tools: type) void {
+pub fn dev(b: *std.Build, _: type) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const test_filter = b.option([]const u8, "test-filter", "Select tests by name");
@@ -72,17 +77,17 @@ pub fn dev(b: *std.Build, tools: type) void {
         },
     }) });
     const replay = b.addRunArtifact(transcripts);
-    replay.addArtifactArg(server);
+    replay.addArtifactArg2(server, .{});
     replay.addArg(b.graph.zig_exe);
     replay.addArg(zon.version);
-    replay.addDirectoryArg(p.path("test/transcripts"));
-    replay.addDirectoryArg(p.path("test/fixtures"));
+    replay.addDirectoryArg2(p.path("test/transcripts"), .{});
+    replay.addDirectoryArg2(p.path("test/fixtures"), .{});
     test_step.dependOn(&replay.step);
     const check = b.step("check", "Compile the tests, the program and the transcripts' driver without running them");
     check.dependOn(&tests.step);
     check.dependOn(&server.step);
     check.dependOn(&transcripts.step);
     b.installArtifact(server);
-    // The gate. preflight is a dev dependency: a project depending on comlink never sees it.
-    tools.preflight.addCi(b, p, .{ .tests = test_step });
+    // The gate: the preflight comlink ships its lint policy from.
+    preflight.addCi(b, p, .{ .tests = test_step });
 }

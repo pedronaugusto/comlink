@@ -5,6 +5,8 @@
 const std = @import("std");
 const aegis = @import("aegis");
 const strand = @import("strand");
+const glint = @import("glint");
+const lint_policy = @import("lint_policy");
 const protocol = @import("protocol.zig");
 const rpc = @import("rpc.zig");
 const position = @import("position.zig");
@@ -12,6 +14,7 @@ const uri = @import("uri.zig");
 const name = @import("name.zig").name;
 const Workspace = @import("Workspace.zig");
 const configured = @import("configured.zig");
+const seam = @import("input.zig");
 const Server = @This();
 const log = std.log.scoped(.comlink);
 
@@ -23,6 +26,9 @@ pub const Options = struct {
     zig_lib: ?[]const u8 = null,
     /// The program that configures a project's build (`zig build --listen=-`).
     zig: []const u8 = "zig",
+    /// How long the editor stays quiet before an open document is linted: an edit or a request
+    /// before then cancels the lint, which waits its turn again.
+    pause: aegis.units.Duration(.millisecond, u32) = .fromRaw(300),
 };
 
 /// What the dispatcher takes, in the order it arrived: the editor's messages from the reader
@@ -37,14 +43,17 @@ pub const Event = union(enum) {
     answered: u64,
 };
 
-/// A request answered from the workspace by a task.
-pub const Query = enum { definition, references };
+/// A request answered from the workspace by a task, or an open document's lint, which no one
+/// asked and which runs only when no request waits.
+pub const Query = enum { definition, references, lint };
 
-/// A query asked and not yet answered: its id, kind and params, on the server's allocator.
+/// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
+/// lint's id and params empty, its document `file`.
 pub const Pending = struct {
     id: []u8,
     query: Query,
     params: []u8,
+    file: ?Workspace.FileId = null,
 
     fn deinit(self: *Pending, gpa: std.mem.Allocator) void {
         gpa.free(self.id);
@@ -54,7 +63,7 @@ pub const Pending = struct {
 };
 
 /// What a query task gives back: the whole reply's body on the server's allocator, or why there
-/// is none (`error.Canceled` for a cancelled task).
+/// is none (`error.Canceled` for a cancelled task). A lint's: its notifications, each framed.
 pub const Answer = anyerror![]u8;
 
 /// The query whose task is running, and the ticket its `answered` event carries.
@@ -77,6 +86,11 @@ configuring: ?std.Io.Future(void) = null,
 running: ?Running = null,
 /// Queries waiting their turn, in the order they came.
 waiting: std.ArrayList(Pending) = .empty,
+/// Open documents waiting for their lint, each once, in the order they changed: one runs when
+/// no query waits.
+linting: std.ArrayList(Workspace.FileId) = .empty,
+/// Whether the root is a package (its `build.zig.zon`), whose documents are linted.
+package: bool = false,
 /// Tickets given so far: an `answered` event for a query already cancelled names an old one.
 tickets: u64 = 0,
 /// The build's modules, read while a query ran: taken once it ends, so no query sees them change.
@@ -148,7 +162,7 @@ pub fn step(self: *Server, a: std.mem.Allocator, event: Event) !?u8 {
             self.running = null;
             var done = running;
             defer done.pending.deinit(self.gpa);
-            try self.deliver(a, done.pending.id, done.task.await(self.io), .request_cancelled);
+            if (done.pending.query == .lint) try self.published(done.task.await(self.io)) else try self.deliver(a, done.pending.id, done.task.await(self.io), .request_cancelled);
             try self.next(a);
         },
     }
@@ -164,6 +178,7 @@ fn abandon(self: *Server) void {
     }
     for (self.waiting.items) |*pending| pending.deinit(self.gpa);
     self.waiting.deinit(self.gpa);
+    self.linting.deinit(self.gpa);
     if (self.held) |result| release(result);
     self.held = null;
 }
@@ -289,6 +304,7 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
     if (std.mem.eql(u8, method, "shutdown")) {
         // Nothing is answered after a shutdown: what is still asked is cancelled.
         try self.settle(a, .request_cancelled);
+        self.linting.clearRetainingCapacity();
         self.state = .shut_down;
         return self.reply(a, id, @as(?u8, null));
     }
@@ -303,6 +319,8 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
     pending.params = try self.gpa.dupe(u8, params.bytes);
     errdefer self.gpa.free(pending.params);
     try self.waiting.append(self.gpa, pending);
+    // A lint gives way to a request.
+    if (self.running) |running| if (running.pending.query == .lint) try self.stop(a, .request_cancelled);
     return self.next(a);
 }
 
@@ -314,7 +332,7 @@ fn next(self: *Server, a: std.mem.Allocator) !void {
         self.held = null;
         try self.takeConfiguration(a, result);
     }
-    if (self.waiting.items.len == 0) return;
+    if (self.waiting.items.len == 0) return self.nextLint();
     var pending = self.waiting.orderedRemove(0);
     self.tickets += 1;
     const task = self.io.concurrent(answer, .{ self, pending, self.tickets }) catch |err| {
@@ -322,6 +340,45 @@ fn next(self: *Server, a: std.mem.Allocator) !void {
         return self.fail(a, .{ .bytes = pending.id }, .internal_error, @errorName(err));
     };
     self.running = .{ .pending = pending, .ticket = self.tickets, .task = task };
+}
+
+/// Starts the first open document's lint, when nothing else is asked.
+fn nextLint(self: *Server) !void {
+    if (self.state != .running or self.linting.items.len == 0) return;
+    const file = self.linting.orderedRemove(0);
+    var pending: Pending = .{ .id = try self.gpa.alloc(u8, 0), .query = .lint, .params = &.{}, .file = file };
+    errdefer pending.deinit(self.gpa);
+    pending.params = try self.gpa.alloc(u8, 0);
+    self.tickets += 1;
+    const task = self.io.concurrent(answer, .{ self, pending, self.tickets }) catch |err| {
+        pending.deinit(self.gpa);
+        return log.warn("{s} was not linted: {s}", .{ self.workspace.path(file), @errorName(err) });
+    };
+    self.running = .{ .pending = pending, .ticket = self.tickets, .task = task };
+}
+
+/// Puts an open document's lint in line, once: at the end after an edit, first again when a
+/// lint of it gave way.
+fn queueLint(self: *Server, file: Workspace.FileId, where: enum { last, first }) !void {
+    if (!self.package) return;
+    for (self.linting.items) |queued| if (std.meta.eql(queued, file)) return;
+    switch (where) {
+        .last => try self.linting.append(self.gpa, file),
+        .first => try self.linting.insert(self.gpa, 0, file),
+    }
+}
+
+/// Writes what a lint found, each notification framed.
+fn published(self: *Server, given: Answer) !void {
+    const framed = given catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // A cancelled lint writes nothing.
+        error.Canceled => return,
+        else => return log.warn("the lint did not finish: {s}", .{@errorName(err)}),
+    };
+    defer self.gpa.free(framed);
+    try self.out.writeAll(framed);
+    try self.out.flush();
 }
 
 /// The query task: the reply's body, then word to the dispatcher that it is ready. A task
@@ -345,6 +402,7 @@ fn compose(self: *Server, pending: Pending) Answer {
     const a = arena.allocator();
     const id: strand.json.Raw = .{ .bytes = pending.id };
     switch (pending.query) {
+        .lint => return self.lint(a, pending.file.?),
         .definition => {
             const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.parse_options) catch
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
@@ -417,7 +475,188 @@ fn stop(self: *Server, a: std.mem.Allocator, why: protocol.Code) !void {
     var done = self.running orelse return;
     self.running = null;
     defer done.pending.deinit(self.gpa);
+    if (done.pending.query == .lint) {
+        // A lint cancelled writes nothing, though it finished: it waits its turn again.
+        if (done.task.cancel(self.io)) |framed| self.gpa.free(framed) else |err| log.debug("a lint gave way: {s}", .{@errorName(err)});
+        return self.queueLint(done.pending.file.?, .first);
+    }
     try self.deliver(a, done.pending.id, done.task.cancel(self.io), why);
+}
+
+/// An open document's lint, as the package's gate runs it (preflight's `lint_policy`, on the
+/// package's `ci/preflight.json`, `glint.json` and `build.zig.zon`): after the pause, the
+/// document's AstGen errors with glint's findings for the version it read, a finding the gate
+/// fails on an error and one it reports a warning; and before them each configuration file's
+/// problems, an empty list clearing a file's earlier ones. Nothing for a document no longer
+/// open, outside the package, or one the gate does not read.
+fn lint(self: *Server, a: std.mem.Allocator, file: Workspace.FileId) Answer {
+    try self.io.sleep(self.options.pause.toIoDuration(), .awake);
+    var framed: std.Io.Writer.Allocating = .init(self.gpa);
+    errdefer framed.deinit();
+    const root = self.root orelse return framed.toOwnedSlice();
+    const version = self.workspace.record(file).version orelse return framed.toOwnedSlice();
+    const relative = try packagePath(a, root, self.workspace.path(file)) orelse return framed.toOwnedSlice();
+    const manifest = try readPackageFile(self.io, a, root, lint_policy.manifest_path) orelse return framed.toOwnedSlice();
+    const config = try readPackageFile(self.io, a, root, lint_policy.config_path);
+    const glint_json = try readPackageFile(self.io, a, root, lint_policy.glint_path);
+    var problems: lint_policy.Problems = .{ .a = a };
+    var findings: std.ArrayList(protocol.Diagnostic) = .empty;
+    if (lint_policy.read(&problems, .{ .config = config, .glint = glint_json, .manifest = manifest })) |chosen| {
+        if (chosen) |policy| try self.lintFindings(a, &problems, policy, file, relative, root, &findings);
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => try problems.list.append(a, .{ .kind = .refusal, .file = .config, .message = try a.print("glint: {s}: a setting is of the wrong type ({t})", .{ lint_policy.config_path, err }) }),
+    }
+    // Each configuration file there is, its problems or none.
+    for ([_]lint_policy.Problems.File{ .config, .glint, .manifest }, [_]?[]const u8{ config, glint_json, manifest }) |which, text| {
+        var flagged: std.ArrayList(protocol.Diagnostic) = .empty;
+        for (problems.list.items) |problem| if (problem.file == which) try flagged.append(a, .{
+            .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 0 } },
+            .severity = if (problem.kind == .refusal) 1 else 3,
+            .source = "preflight",
+            .message = problem.message,
+        });
+        if (text == null and flagged.items.len == 0) continue;
+        const path = try std.Io.Dir.path.join(a, &.{ root, which.path().? });
+        try frame(a, &framed.writer, .{ .uri = try uri.fromPath(a, path), .diagnostics = flagged.items });
+    }
+    const generation = self.workspace.current(file).?;
+    const document_uri = try uri.fromPath(a, self.workspace.path(file));
+    var all: std.ArrayList(protocol.Diagnostic) = .empty;
+    try all.appendSlice(a, try diagnose(a, generation.parse, self.workspace.path(file), document_uri, self.encoding));
+    try all.appendSlice(a, findings.items);
+    try frame(a, &framed.writer, .{ .uri = document_uri, .version = version, .diagnostics = all.items });
+    return framed.toOwnedSlice();
+}
+
+/// glint's findings in `file`, `relative` its path in the package, with the gate's policy:
+/// none where the gate does not read the file, or its policy is refused once the packages'
+/// rules are read (`problems` says why).
+fn lintFindings(self: *Server, a: std.mem.Allocator, problems: *lint_policy.Problems, chosen: lint_policy.Policy, file: Workspace.FileId, relative: []const u8, root: []const u8, out: *std.ArrayList(protocol.Diagnostic)) !void {
+    var policy = chosen;
+    if (try policy.selects(relative, Builds{ .io = self.io, .a = a, .root = root }) == null) return;
+    var describe: Describe = .{ .server = self, .a = a, .root = root, .policy = &policy, .target = file };
+    var projected = try self.workspace.viewWith(&.{file}, &describe);
+    defer projected.deinit(self.gpa);
+    const declared = glint.packageRules(a, &projected.project) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |halt| return halt,
+        else => return problems.list.append(a, .{ .kind = .refusal, .file = .manifest, .message = try a.print("glint: the packages' lint_rules could not be read ({t}): two packages declare one rule id, or more rules than ids", .{err}) }),
+    };
+    // The project's compiled rules are the package's lint program's: none here.
+    try policy.resolve(problems, declared, try lint_policy.projectDefinitions(problems, &.{}, declared));
+    if (problems.refusals() != 0) return;
+    const target = projected.idOf(file).?;
+    var report = glint.run(self.gpa, &projected.project, .{
+        .config = policy.base,
+        .files = &.{.{ .file = target, .config = try policy.forFile(a, relative) }},
+        .io = self.io,
+    }) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |halt| return halt,
+        else => return log.warn("{s}: glint did not finish ({s})", .{ relative, @errorName(err) }),
+    };
+    defer report.deinit();
+    const text = self.workspace.current(file).?.parse.source;
+    // A shipped ban's sites in an unchanged upstream copy are carried by its verification.
+    const carried = for (policy.vendored) |entry| {
+        if (std.mem.eql(u8, entry.path, relative)) break entry.unchanged(text);
+    } else false;
+    for (report.diagnostics) |d| {
+        if (d.span.file != target) continue;
+        if (carried and policy.shippedBan(d.rule)) continue;
+        try out.append(a, .{
+            .range = .{ .start = position.position(text, d.span.start, self.encoding), .end = position.position(text, d.span.end, self.encoding) },
+            .severity = if (policy.failing(d.rule, d.level, false)) 1 else 2,
+            .code = try a.dupe(u8, d.name),
+            .source = "glint",
+            .message = try a.dupe(u8, d.message),
+        });
+    }
+}
+
+/// Each file of a lint's project as the gate gives it to glint: named by its path in the
+/// package, checked only for the document linted, with what the policy says it is and the
+/// package whose manifest is nearest above it. A file outside the package keeps its path.
+const Describe = struct {
+    server: *Server,
+    a: std.mem.Allocator,
+    root: []const u8,
+    policy: *const lint_policy.Policy,
+    target: Workspace.FileId,
+    /// Each directory's identity, null where it has no readable manifest.
+    manifests: std.StringHashMapUnmanaged(?lint_policy.Identity) = .empty,
+
+    pub fn input(describe: *Describe, file: Workspace.FileId, given: glint.Project.Input) !glint.Project.Input {
+        const relative = try packagePath(describe.a, describe.root, given.name);
+        const named = relative orelse given.name;
+        const selected = std.meta.eql(file, describe.target);
+        const kind: lint_policy.Policy.Kind = if (relative) |inside|
+            (if (try describe.policy.selects(inside, Builds{ .io = describe.server.io, .a = describe.a, .root = describe.root }) != null) describe.policy.kind(inside) else .production)
+        else
+            .production;
+        var made = lint_policy.input(named, given.bytes, kind, selected, try describe.packageOf(given.name));
+        made.kind = given.kind;
+        return made;
+    }
+
+    /// The identity of the nearest manifest above `path`; none inside Zig's library.
+    fn packageOf(describe: *Describe, path: []const u8) !lint_policy.Identity {
+        if (describe.server.options.zig_lib) |lib| if (try packagePath(describe.a, lib, path) != null) return .{};
+        var directory = std.Io.Dir.path.dirname(path);
+        while (directory) |at| : (directory = std.Io.Dir.path.dirname(at)) {
+            const entry = try describe.manifests.getOrPut(describe.a, at);
+            if (!entry.found_existing) {
+                const bytes = try readPackageFile(describe.server.io, describe.a, at, lint_policy.manifest_path);
+                entry.value_ptr.* = if (bytes) |text| try lint_policy.identity(describe.a, text) else null;
+            }
+            if (entry.value_ptr.*) |found| return found;
+        }
+        return .{};
+    }
+};
+
+/// The file system's answer to `Policy.selects`: whether a directory of the package is a
+/// build of its own.
+const Builds = struct {
+    io: std.Io,
+    a: std.mem.Allocator,
+    root: []const u8,
+    pub fn nested(builds: Builds, directory: []const u8) !bool {
+        for ([_][]const u8{ "build.zig.zon", "build.zig" }) |script| {
+            const path = try std.Io.Dir.path.join(builds.a, &.{ builds.root, directory, script });
+            if (std.Io.Dir.cwd().access(builds.io, path, .{})) return true else |err| switch (err) {
+                error.FileNotFound => {},
+                else => |other| return other,
+            }
+        }
+        return false;
+    }
+};
+
+/// `path`'s place in the package at `root`, `/` between its parts; null outside it.
+fn packagePath(a: std.mem.Allocator, root: []const u8, path: []const u8) !?[]const u8 {
+    const base = try a.dupe(u8, std.mem.trimEnd(u8, root, "/\\"));
+    const whole = try a.dupe(u8, path);
+    std.mem.replaceScalar(u8, base, '\\', '/');
+    std.mem.replaceScalar(u8, whole, '\\', '/');
+    if (!std.mem.startsWith(u8, whole, base) or whole.len <= base.len + 1 or whole[base.len] != '/') return null;
+    return whole[base.len + 1 ..];
+}
+
+/// A file of the package's, its bytes; null where it is not there.
+fn readPackageFile(io: std.Io, a: std.mem.Allocator, root: []const u8, name_in_package: []const u8) !?[]const u8 {
+    const path = try std.Io.Dir.path.join(a, &.{ root, name_in_package });
+    return seam.file(io, path, a, .fromRaw(Workspace.max_file)) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => null,
+        else => |other| other,
+    };
+}
+
+/// A publishDiagnostics notification, framed, for a task to hand over whole.
+fn frame(a: std.mem.Allocator, out: *std.Io.Writer, params: protocol.PublishDiagnosticsParams) !void {
+    var body: std.Io.Writer.Allocating = .init(a);
+    var scratch: [4096]u8 = undefined;
+    try strand.json.write(&body.writer, protocol.Notification(protocol.PublishDiagnosticsParams){ .method = "textDocument/publishDiagnostics", .params = params }, .{ .scratch = &scratch });
+    try rpc.write(out, body.written());
 }
 
 fn references(self: *Server, a: std.mem.Allocator, given: protocol.ReferenceParams) ![]const protocol.Location {
@@ -441,6 +680,14 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
     if (edit) try self.settle(a, .content_modified);
     if (std.mem.eql(u8, method, "initialized")) {
         const root = self.root orelse return;
+        const manifest = try std.Io.Dir.path.join(a, &.{ root, lint_policy.manifest_path });
+        self.package = if (std.Io.Dir.cwd().access(self.io, manifest, .{})) true else |err| switch (err) {
+            error.FileNotFound => false,
+            else => no: {
+                log.warn("{s} cannot be read ({s}): its documents are not linted", .{ manifest, @errorName(err) });
+                break :no false;
+            },
+        };
         const script = try std.Io.Dir.path.join(a, &.{ root, "build.zig" });
         std.Io.Dir.cwd().access(self.io, script, .{}) catch |err| switch (err) {
             error.FileNotFound => return, // No build: no modules.
@@ -470,6 +717,10 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         const given = try strand.json.parseLeaky(protocol.DidCloseParams, a, params.bytes, protocol.parse_options);
         const id = try self.document(a, given.textDocument.uri) orelse return;
         self.workspace.close(id);
+        for (self.linting.items, 0..) |queued, at| if (std.meta.eql(queued, id)) {
+            _ = self.linting.orderedRemove(at);
+            break;
+        };
         // A closed document's diagnostics are cleared.
         return self.notify(a, "textDocument/publishDiagnostics", protocol.PublishDiagnosticsParams{ .uri = given.textDocument.uri, .diagnostics = &.{} });
     }
@@ -519,16 +770,18 @@ fn location(self: *Server, a: std.mem.Allocator, found: Workspace.Location) !pro
 /// editor gave it: what `zig ast-check` prints.
 fn publish(self: *Server, a: std.mem.Allocator, id: Workspace.FileId, document_uri: []const u8) !void {
     const generation = self.workspace.current(id) orelse return;
-    const diagnostics = try diagnose(a, generation.parse, self.workspace.path(id), self.encoding);
-    return self.notify(a, "textDocument/publishDiagnostics", protocol.PublishDiagnosticsParams{
+    const diagnostics = try diagnose(a, generation.parse, self.workspace.path(id), document_uri, self.encoding);
+    try self.notify(a, "textDocument/publishDiagnostics", protocol.PublishDiagnosticsParams{
         .uri = document_uri,
         .version = self.workspace.record(id).version,
         .diagnostics = diagnostics,
     });
+    try self.queueLint(id, .last);
+    return self.next(a);
 }
 
 /// A parse's syntax errors, else its lowering's compile errors.
-pub fn diagnose(a: std.mem.Allocator, parse: anytype, path: []const u8, encoding: position.Encoding) ![]const protocol.Diagnostic {
+pub fn diagnose(a: std.mem.Allocator, parse: anytype, path: []const u8, document_uri: []const u8, encoding: position.Encoding) ![]const protocol.Diagnostic {
     const tree = &parse.tree;
     const text = parse.source;
     var out: std.ArrayList(protocol.Diagnostic) = .empty;
@@ -549,13 +802,23 @@ pub fn diagnose(a: std.mem.Allocator, parse: anytype, path: []const u8, encoding
     const bundle = try wip.toOwnedBundle("");
     for (bundle.getMessages()) |index| {
         const message = bundle.getErrorMessage(index);
-        const range: protocol.Range = if (message.src_loc == .none) .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 0 } } else range: {
-            const at = bundle.getSourceLocation(message.src_loc);
-            break :range .{ .start = position.position(text, at.span_start, encoding), .end = position.position(text, at.span_end, encoding) };
+        // Each note, where it points, in the same file: AstGen reads one.
+        const notes = bundle.getNotes(index);
+        const related: ?[]protocol.Diagnostic.Related = if (notes.len == 0) null else try a.alloc(protocol.Diagnostic.Related, notes.len);
+        if (related) |each| for (each, notes) |*one, note_index| {
+            const note = bundle.getErrorMessage(note_index);
+            one.* = .{ .location = .{ .uri = document_uri, .range = rangeOf(bundle, note.src_loc, text, encoding) }, .message = bundle.nullTerminatedString(note.msg) };
         };
-        try out.append(a, .{ .range = range, .message = bundle.nullTerminatedString(message.msg) });
+        try out.append(a, .{ .range = rangeOf(bundle, message.src_loc, text, encoding), .message = bundle.nullTerminatedString(message.msg), .relatedInformation = related });
     }
     return out.items;
+}
+
+/// Where an AstGen message points; the file's start for one that points nowhere.
+fn rangeOf(bundle: std.zig.ErrorBundle, at: std.zig.ErrorBundle.SourceLocationIndex, text: []const u8, encoding: position.Encoding) protocol.Range {
+    if (at == .none) return .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 0 } };
+    const span = bundle.getSourceLocation(at);
+    return .{ .start = position.position(text, span.span_start, encoding), .end = position.position(text, span.span_end, encoding) };
 }
 
 fn reply(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, result: anytype) !void {
@@ -617,13 +880,22 @@ const Harness = struct {
 
     /// Initialized, with a.zig open; `gated`: every query waits on the gate, which no test opens.
     fn init(self: *Harness, gated: bool) !void {
+        return self.initAt(gated, null);
+    }
+
+    /// `init`, the project at `root` (a `file:` URI), its `initialized` sent: a package there
+    /// has its documents linted, at once, without the pause.
+    fn initAt(self: *Harness, gated: bool, root: ?[]const u8) !void {
         self.out = .init(gpa);
         self.arena = .init(gpa);
         self.gate = .init();
-        try self.server.init(gpa, io, &self.out.writer, .{});
+        try self.server.init(gpa, io, &self.out.writer, .{ .pause = .fromRaw(0) });
         self.server.events = .init(&self.storage);
         if (gated) self.server.gate = &self.gate;
-        try self.send("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}");
+        if (root) |given| {
+            try self.send(try self.arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{{\"rootUri\":\"{s}\",\"capabilities\":{{}}}}}}", .{given}));
+            try self.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+        } else try self.send("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}");
         try self.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\",\"languageId\":\"zig\",\"version\":1,\"text\":\"const x = 1;\\nconst y = x;\\n\"}}}");
         self.out.clearRetainingCapacity();
     }
@@ -731,4 +1003,52 @@ test "a shutdown cancels what is still asked, then answers" {
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32800,\"message\":\"the request was cancelled\"}}",
         "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}",
     });
+}
+
+test "a lint gives way to a request and runs again after it; an edit cancels it; a cancelled lint writes nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(Harness.io, .{ .sub_path = "build.zig.zon", .data = ".{ .name = .pkg, .version = \"0.1.0\", .fingerprint = 0x1c0ffee, .paths = .{\"src\"} }\n" });
+    try tmp.dir.createDirPath(Harness.io, "src");
+    const root = try tmp.dir.realPathFileAlloc(Harness.io, ".", Harness.gpa);
+    defer Harness.gpa.free(root);
+    var harness: Harness = undefined;
+    const a = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const root_uri = try uri.fromPath(arena.allocator(), root);
+    try harness.initAt(true, root_uri);
+    defer harness.deinit();
+    const file_uri = try arena.allocator().print("{s}/src/a.zig", .{root_uri});
+    const manifest_uri = try arena.allocator().print("{s}/build.zig.zon", .{root_uri});
+    // Opened: AstGen's diagnostics at once, and a lint, waiting on the gate, runs.
+    try harness.send(try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"languageId\":\"zig\",\"version\":1,\"text\":\"const x = 1;\\n\"}}}}}}", .{file_uri}));
+    try harness.expect(&.{try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":1,\"diagnostics\":[]}}}}", .{file_uri})});
+    try std.testing.expect(harness.server.running.?.pending.query == .lint);
+    // A request: the lint gives way, writing nothing, and the request runs.
+    try harness.define("1");
+    try harness.expect(&.{});
+    try std.testing.expect(harness.server.running.?.pending.query == .definition);
+    // Answered (cancelled here), the lint runs again.
+    try harness.cancel("1");
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32800,\"message\":\"the request was cancelled\"}}"});
+    try std.testing.expect(harness.server.running.?.pending.query == .lint);
+    // An edit cancels it: the new version's AstGen diagnostics alone, and its lint runs.
+    try harness.send(try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"version\":2}},\"contentChanges\":[{{\"text\":\"pub const x = 1;\\n\"}}]}}}}", .{file_uri}));
+    try harness.expect(&.{try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":2,\"diagnostics\":[]}}}}", .{file_uri})});
+    try std.testing.expect(harness.server.running.?.pending.query == .lint);
+    // Ungated, a request makes it give way once more; answered, the lints finish: the
+    // harness's a.zig, outside the package, with nothing to write, then this one: the
+    // manifest's problems (none), then the document's diagnostics for the version it read.
+    harness.server.gate = null;
+    try harness.define("2");
+    try harness.take();
+    try harness.take();
+    try harness.take();
+    try harness.expect(&.{
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":*",
+        try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"diagnostics\":[]}}}}", .{manifest_uri}),
+        try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":2,*", .{file_uri}),
+    });
+    try std.testing.expect(harness.server.running == null and harness.server.linting.items.len == 0);
 }

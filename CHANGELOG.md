@@ -21,6 +21,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   schedules under shakedown's `explore`, a property that any sequence of edits answers as a
   fresh index does, and the request path fuzzed.
 - preflight's gate (`bay ci`) and the hosted workflow it generates.
+- The lint in the editor: in a package (a root with `build.zig.zon`), an open document is
+  linted once the editor pauses, as the package's gate lints it, through preflight's
+  `lint_policy` (its configuration, the files it reads, each file's input to glint): AstGen's
+  errors and glint's findings for the version read, a finding the gate fails on an error and
+  one it reports a warning (`code` the rule), and the configuration's refusals on
+  `ci/preflight.json`, `glint.json` or `build.zig.zon`. A lint gives way to any request and an
+  edit cancels it; a cancelled lint writes nothing. AstGen's notes are a diagnostic's
+  `relatedInformation`.
+- `src/input.zig`, the input seam (`glint.json`): the editor's messages, the workspace's and a
+  package's files, and the build's protocol and configuration are read there, each to a limit.
 
 ### Fixed
 

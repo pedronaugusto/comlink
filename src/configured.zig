@@ -4,6 +4,7 @@
 const std = @import("std");
 const conduit = @import("conduit");
 const build = @import("gantry.zig").build;
+const seam = @import("input.zig");
 
 /// The modules of one configuration, on `arena`, each root an absolute path.
 pub const Configured = struct {
@@ -37,7 +38,7 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, root: []const u8, argv: []const 
     var stdout = child.takeStdout() orelse return error.BuildProtocolPipe;
     defer stdout.deinit(io);
     var buffer: [4096]u8 = undefined;
-    var from = stdout.borrow().readerStreaming(io, &buffer);
+    var from = seam.build(io, stdout.borrow().*, &buffer);
     var protocol: std.Io.Writer.Allocating = .init(a);
     while (true) {
         const header = try from.interface.takeStruct(std.zig.Server.Message.Header, .little);
@@ -55,7 +56,7 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, root: []const u8, argv: []const 
     const path = try build.notification(a, &frames);
     // A poisoned configuration is deleted when the build exits: it is read while the build waits.
     const resolved = try std.Io.Dir.path.resolveAlloc(a, &.{ root, path });
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, resolved, a, .limited(256 * 1024 * 1024));
+    const bytes = try seam.file(io, resolved, a, .fromRaw(256 * 1024 * 1024));
     const configuration = try build.load(a, bytes);
     var out_buffer: [16]u8 = undefined;
     var to = stdin.borrow().writerStreaming(io, &out_buffer);

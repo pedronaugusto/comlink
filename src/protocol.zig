@@ -105,8 +105,16 @@ pub const Diagnostic = struct {
     range: Range,
     /// 1 error, 2 warning, 3 information, 4 hint.
     severity: u8 = 1,
+    /// The rule a lint finding is of (`Z011`); none for the compiler's errors.
+    code: ?[]const u8 = null,
     source: []const u8 = "zig",
     message: []const u8,
+    /// Where else it bears: a compile error's notes, a finding's related spans.
+    relatedInformation: ?[]const Related = null,
+    pub const strand = .{ .fields = .{ .code = .{ .omit = .null_value }, .relatedInformation = .{ .omit = .null_value } } };
+
+    /// LSP's DiagnosticRelatedInformation.
+    pub const Related = struct { location: Location, message: []const u8 };
 };
 
 pub const PublishDiagnosticsParams = struct {
@@ -118,7 +126,7 @@ pub const PublishDiagnosticsParams = struct {
 };
 
 /// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
-const outgoing = .{ Location, Diagnostic, PublishDiagnosticsParams, InitializeResult, Failure };
+const outgoing = .{ Location, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
 
 /// How strand reads every body: an editor sends members comlink never reads.
 pub const parse_options: strand.json.ParseOptions = .{ .ignore_unknown_fields = true };

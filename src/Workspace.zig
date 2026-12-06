@@ -9,6 +9,7 @@ const glint = @import("glint");
 const gantry = @import("gantry");
 const gantry_zig = @import("gantry.zig");
 const Names = @import("Names.zig");
+const seam = @import("input.zig");
 const Workspace = @This();
 
 pub const Name = Names.Name;
@@ -323,7 +324,7 @@ pub fn ensureRead(self: *Workspace, id: FileId) ReadError!bool {
     const owner = self.record(id);
     if (owner.current != null) return true;
     if (owner.unreadable) return false;
-    const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, self.names.get(owner.path), self.gpa, .limited(max_file)) catch |err| switch (err) {
+    const bytes = seam.file(self.io, self.names.get(owner.path), self.gpa, .fromRaw(max_file)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => {
@@ -475,6 +476,19 @@ pub const ViewError = ReadError || glint.Project.InitError || error{FileNotRead}
 
 /// A project over `roots` and every file their imports reach, each read as it is reached.
 pub fn view(self: *Workspace, roots: []const FileId) ViewError!View {
+    return self.viewWith(roots, Plain{});
+}
+
+/// Each file as its path and bytes, every one checked: what a query reads.
+const Plain = struct {
+    pub fn input(_: Plain, _: FileId, given: glint.Project.Input) ViewError!glint.Project.Input {
+        return given;
+    }
+};
+
+/// `view`, each file's input as `describe.input(file, given)` makes it from its path and bytes:
+/// a lint names it as the package does, and says which it checks.
+pub fn viewWith(self: *Workspace, roots: []const FileId, describe: anytype) !View {
     var order: std.ArrayList(FileId) = .empty;
     errdefer order.deinit(self.gpa);
     var seen: std.AutoHashMapUnmanaged(FileId, u32) = .empty;
@@ -496,7 +510,7 @@ pub fn view(self: *Workspace, roots: []const FileId) ViewError!View {
         try self.io.checkCancel();
         const id = order.items[next];
         const generation = self.current(id).?;
-        try inputs.append(self.gpa, .{ .name = self.path(id), .bytes = generation.parse.source, .kind = kindOf(self.path(id)) });
+        try inputs.append(self.gpa, try describe.input(id, .{ .name = self.path(id), .bytes = generation.parse.source, .kind = kindOf(self.path(id)) }));
         for (generation.imports) |import| {
             const target = import.target orelse continue;
             const found = try seen.getOrPut(self.gpa, target);

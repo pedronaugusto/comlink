@@ -1,0 +1,8 @@
+// A package whose configuration names a rule no rule of the run has: the gate refuses it, and
+// comlink shows the refusal on the configuration.
+.{
+    .name = .misconfigured,
+    .version = "0.1.0",
+    .fingerprint = 0x51c0e8a27d9b4f63,
+    .paths = .{"src"},
+}

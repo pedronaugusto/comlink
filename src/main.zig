@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
     // Without Zig's library, `std` names nothing; everything else still answers.
     const zig_lib = comlink.toolchain.libDir(arena.allocator(), io, cli.zig) catch null;
     var input_buffer: [64 * 1024]u8 = undefined;
-    var input = std.Io.File.stdin().readerStreaming(io, &input_buffer);
+    var input = comlink.input.editor(io, &input_buffer);
     var output_buffer: [64 * 1024]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(io, &output_buffer);
     var server: comlink.Server = undefined;
