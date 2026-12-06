@@ -34,3 +34,16 @@ bay install git+ssh://git@github.com/pedronaugusto/comlink
   The plugin (`.lsp.json`) runs `comlink` for `.zig` and `.zon` files.
 - **Neovim (0.11+):** `vim.lsp.config('comlink', { cmd = { 'comlink' }, filetypes = { 'zig', 'zon' }, root_markers = { 'build.zig' } })`
   and `vim.lsp.enable('comlink')`.
+
+## Testing
+
+`bay test` runs the unit tests, the dispatcher's schedules under shakedown's simulated `Io`,
+the index's property and the fuzzed request path, then replays the transcripts in
+`test/transcripts` against the built program over pipes. `bay ci` is the ci tier on the
+machine at hand: preflight's source checks and glint's rules, then the tests; the hosted gate
+(`.github/workflows/ci.yml`, made by `bay generate`) runs them on Linux, macOS and Windows.
+[docs/design.md](docs/design.md#tests) says what each covers.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).

@@ -54,7 +54,7 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, root: []const u8, argv: []const 
     var frames = std.Io.Reader.fixed(protocol.written());
     const path = try build.notification(a, &frames);
     // A poisoned configuration is deleted when the build exits: it is read while the build waits.
-    const resolved = try std.fs.path.resolveAlloc(a, &.{ root, path });
+    const resolved = try std.Io.Dir.path.resolveAlloc(a, &.{ root, path });
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, resolved, a, .limited(256 * 1024 * 1024));
     const configuration = try build.load(a, bytes);
     var out_buffer: [16]u8 = undefined;
@@ -67,7 +67,7 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, root: []const u8, argv: []const 
     const modules = try a.alloc(build.Module, read_modules.len);
     for (modules, read_modules) |*module, given| {
         module.* = given;
-        if (given.root) |relative| module.root = try std.fs.path.resolveAlloc(a, &.{ root, relative });
+        if (given.root) |relative| module.root = try std.Io.Dir.path.resolveAlloc(a, &.{ root, relative });
     }
     return .{ .arena = arena, .modules = modules };
 }

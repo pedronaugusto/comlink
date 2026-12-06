@@ -13,6 +13,7 @@ const name = @import("name.zig").name;
 const Workspace = @import("Workspace.zig");
 const configured = @import("configured.zig");
 const Server = @This();
+const log = std.log.scoped(.comlink);
 
 /// What the program tells the server: the version `initialize` reports, as the build stamps it,
 /// and the Zig it reads `std` and configures builds with.
@@ -37,10 +38,10 @@ pub const Event = union(enum) {
 };
 
 /// A request answered from the workspace by a task.
-const Query = enum { definition, references };
+pub const Query = enum { definition, references };
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator.
-const Pending = struct {
+pub const Pending = struct {
     id: []u8,
     query: Query,
     params: []u8,
@@ -54,10 +55,10 @@ const Pending = struct {
 
 /// What a query task gives back: the whole reply's body on the server's allocator, or why there
 /// is none (`error.Canceled` for a cancelled task).
-const Answer = anyerror![]u8;
+pub const Answer = anyerror![]u8;
 
 /// The query whose task is running, and the ticket its `answered` event carries.
-const Running = struct { pending: Pending, ticket: u64, task: std.Io.Future(Answer) };
+pub const Running = struct { pending: Pending, ticket: u64, task: std.Io.Future(Answer) };
 
 gpa: std.mem.Allocator,
 io: std.Io,
@@ -87,7 +88,7 @@ pub fn init(self: *Server, gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writ
     self.* = .{ .gpa = gpa, .io = io, .out = out, .options = options, .workspace = undefined };
     try self.workspace.init(gpa, io);
     if (options.zig_lib) |lib| {
-        const root = try std.fs.path.join(gpa, &.{ lib, "std", "std.zig" });
+        const root = try std.Io.Dir.path.join(gpa, &.{ lib, "std", "std.zig" });
         defer gpa.free(root);
         self.workspace.std_root = try self.workspace.names.intern(root);
     }
@@ -157,16 +158,13 @@ pub fn step(self: *Server, a: std.mem.Allocator, event: Event) !?u8 {
 /// Ends the running query and frees every query and configuration still held: the session is over.
 fn abandon(self: *Server) void {
     if (self.running) |*running| {
-        if (running.task.cancel(self.io)) |body| self.gpa.free(body) else |_| {}
+        if (running.task.cancel(self.io)) |body| self.gpa.free(body) else |err| log.debug("query {s} ended with the session: {s}", .{ running.pending.id, @errorName(err) });
         running.pending.deinit(self.gpa);
         self.running = null;
     }
     for (self.waiting.items) |*pending| pending.deinit(self.gpa);
     self.waiting.deinit(self.gpa);
-    if (self.held) |result| if (result) |taken| {
-        var owned = taken;
-        owned.deinit();
-    } else |_| {};
+    if (self.held) |result| release(result);
     self.held = null;
 }
 
@@ -178,7 +176,8 @@ fn readMessages(self: *Server, input: *std.Io.Reader) void {
                 error.EndOfStream, error.Truncated, error.ReadFailed => null,
                 else => err,
             };
-            self.events.putOne(self.io, .{ .ended = why }) catch {};
+            self.events.putOne(self.io, .{ .ended = why }) catch |closed|
+                log.debug("the input ended after the session did: {s}", .{@errorName(closed)});
             return;
         };
         self.events.putOne(self.io, .{ .message = body }) catch {
@@ -190,31 +189,43 @@ fn readMessages(self: *Server, input: *std.Io.Reader) void {
 
 /// Frees what the tasks put that the dispatcher never took: after `serve` returns, as `run`
 /// does, and as a test that feeds `serve` must when the session ends before its input does.
+/// Every task that puts is over by then, so what is queued is all there is; the queue closes
+/// after, and a put that comes anyway fails rather than leaks.
 pub fn drain(self: *Server) void {
+    var batch: [16]Event = undefined;
+    while (true) {
+        const taken = self.events.getUncancelable(self.io, &batch, 0) catch
+            aegis.assert.never("the events queue closes only once drained");
+        if (taken == 0) break;
+        for (batch[0..taken]) |event| switch (event) {
+            .message => |body| self.gpa.free(body),
+            .ended, .answered => {},
+            .configured => |result| release(result),
+        };
+    }
     self.events.close(self.io);
-    while (self.events.getOneUncancelable(self.io)) |event| switch (event) {
-        .message => |body| self.gpa.free(body),
-        .ended, .answered => {},
-        .configured => |result| if (result) |taken| {
-            var owned = taken;
-            owned.deinit();
-        } else |_| {},
-    } else |_| {}
+}
+
+/// Frees a configuration no one will take.
+fn release(result: anyerror!configured.Configured) void {
+    var taken = result catch |err| return log.debug("the build's configuration, never taken, failed: {s}", .{@errorName(err)});
+    taken.deinit();
 }
 
 /// The configuring task: the build at the project's root configured and its modules read.
 fn configure(self: *Server, root: []const u8) void {
     const result = configured.read(self.gpa, self.io, root, &.{ self.options.zig, "build", "--listen=-" }, self.options.zig_lib);
-    self.events.putOne(self.io, .{ .configured = result }) catch if (result) |taken| {
-        var owned = taken;
-        owned.deinit();
-    } else |_| {};
+    self.events.putOne(self.io, .{ .configured = result }) catch |err| {
+        log.debug("the build's configuration came after the session ended: {s}", .{@errorName(err)});
+        release(result);
+    };
 }
 
 /// Takes the build's modules: each import name resolves through them from here on, and the
 /// project's own files are read so each knows its module.
 fn takeConfiguration(self: *Server, a: std.mem.Allocator, result: anyerror!configured.Configured) !void {
-    var taken = result catch return; // A build that does not configure leaves module names unresolved.
+    var taken = result catch |err|
+        return log.warn("the build did not configure ({s}): imports of its modules stay unresolved", .{@errorName(err)});
     defer taken.deinit();
     const modules = try a.alloc(Workspace.Module, taken.modules.len);
     for (modules, taken.modules) |*module, given| {
@@ -318,7 +329,12 @@ fn next(self: *Server, a: std.mem.Allocator) !void {
 fn answer(self: *Server, pending: Pending, ticket: u64) Answer {
     const body = self.compose(pending);
     if (body) |_| {} else |err| if (err == error.Canceled) return body;
-    self.events.putOne(self.io, .{ .answered = ticket }) catch {};
+    self.events.putOne(self.io, .{ .answered = ticket }) catch |err| switch (err) {
+        // Cancelled once composed: the canceller takes the answer from the task.
+        error.Canceled => return body,
+        // The session is over: `abandon` takes it.
+        error.Closed => return body,
+    };
     return body;
 }
 
@@ -425,8 +441,11 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
     if (edit) try self.settle(a, .content_modified);
     if (std.mem.eql(u8, method, "initialized")) {
         const root = self.root orelse return;
-        const script = try std.fs.path.join(a, &.{ root, "build.zig" });
-        std.Io.Dir.cwd().access(self.io, script, .{}) catch return; // No build: no modules.
+        const script = try std.Io.Dir.path.join(a, &.{ root, "build.zig" });
+        std.Io.Dir.cwd().access(self.io, script, .{}) catch |err| switch (err) {
+            error.FileNotFound => return, // No build: no modules.
+            else => return log.warn("{s} cannot be read ({s}): no modules", .{ script, @errorName(err) }),
+        };
         self.configuring = try self.io.concurrent(configure, .{ self, root });
         return;
     }
@@ -694,7 +713,7 @@ test "an edit cancels the running query and refuses the waiting ones as ContentM
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32801,\"message\":\"the document changed before the answer\"}}",
         "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///w/a.zig\",\"version\":2,*",
     });
-    try std.testing.expectEqualStrings("const z = 1;\n", harness.server.workspace.current(harness.server.workspace.find("/w/a.zig").?).?.parse.source);
+    try std.testing.expectEqualStrings("const z = 1;\n", harness.server.workspace.current((try harness.server.workspace.find("/w/a.zig")).?).?.parse.source);
     // A query asked after the edit runs on the new text.
     harness.server.gate = null;
     try harness.define("3");

@@ -126,7 +126,7 @@ fn noCleanup(comptime T: type) fn (*T) void {
 pub fn deinit(self: *Workspace) void {
     // Every generation's parse goes back to its region before the regions end.
     var each = self.paths.valueIterator();
-    while (each.next()) |id| self.retire(self.files.get(id.*) catch unreachable);
+    while (each.next()) |id| self.retire(self.files.get(id.*) catch aegis.assert.never("a path the workspace knows names a live file"));
     self.store.deinit();
     self.runs.deinit(self.gpa);
     self.spots.deinit();
@@ -139,9 +139,12 @@ pub fn deinit(self: *Workspace) void {
     self.* = undefined;
 }
 
-/// The file at the absolute path `path`, known from now on; nothing is read.
+/// The file at the absolute path `path`, known from now on; nothing is read. A path is kept in
+/// one spelling (`canonical`), so every way of writing it names the one file.
 pub fn file(self: *Workspace, file_path: []const u8) (Names.InternError || Files.InsertError)!FileId {
-    const name = try self.names.intern(file_path);
+    const spelled = try canonical(self.gpa, file_path);
+    defer self.gpa.free(spelled);
+    const name = try self.names.intern(spelled);
     const found = try self.paths.getOrPut(self.gpa, name);
     if (found.found_existing) return found.value_ptr.*;
     errdefer self.paths.removeByPtr(found.key_ptr);
@@ -150,14 +153,23 @@ pub fn file(self: *Workspace, file_path: []const u8) (Names.InternError || Files
     return found.value_ptr.*;
 }
 
-/// The file at `path` if comlink knows of it.
-pub fn find(self: *const Workspace, file_path: []const u8) ?FileId {
-    return self.paths.get(self.names.find(file_path) orelse return null);
+/// The file at `path` if comlink knows of it, under any spelling of the path.
+pub fn find(self: *Workspace, file_path: []const u8) std.mem.Allocator.Error!?FileId {
+    const spelled = try canonical(self.gpa, file_path);
+    defer self.gpa.free(spelled);
+    return self.paths.get(self.names.find(spelled) orelse return null);
+}
+
+/// The one spelling the workspace keeps for a path: resolved, so `C:/x/a.zig` from a URI and
+/// `C:\x\a.zig` from an import on Windows, or `/w/./a.zig` and `/w/a.zig` anywhere, name one
+/// file. Every path the workspace takes in comes through `file`.
+fn canonical(a: std.mem.Allocator, file_path: []const u8) std.mem.Allocator.Error![]u8 {
+    return std.Io.Dir.path.resolveAlloc(a, &.{file_path});
 }
 
 /// The record of a file comlink knows of.
 pub fn record(self: *Workspace, id: FileId) *File {
-    return self.files.get(id) catch unreachable;
+    return self.files.get(id) catch aegis.assert.never("a file id comes from `file`, and files are never removed");
 }
 
 /// The path of a file comlink knows of.
@@ -168,7 +180,7 @@ pub fn path(self: *Workspace, id: FileId) []const u8 {
 /// The current generation of `id`, if it was read.
 pub fn current(self: *Workspace, id: FileId) ?*Generation {
     const at = self.record(id).current orelse return null;
-    return self.generations.get(at) catch unreachable;
+    return self.generations.get(at) catch aegis.assert.never("a file's current generation is live until `retire` clears it");
 }
 
 pub const UpdateError = std.mem.Allocator.Error || aegis.Region.Error || Names.InternError || Generations.InsertError || Files.InsertError || Parse.InitError || glint.binding.Error || gantry.ImportsError || error{ InvalidInstance, OutOfMemory };
@@ -186,11 +198,11 @@ pub fn update(self: *Workspace, id: FileId, text: []const u8) UpdateError!void {
     };
     errdefer {
         var back: Generation = undefined;
-        self.generations.remove(key, &back) catch unreachable;
+        self.generations.remove(key, &back) catch aegis.assert.never("the generation just inserted is live");
         back.region.deinit();
     }
     // The region stays in its slot from here on: the parse's allocator points at it.
-    const kept = self.generations.get(key) catch unreachable;
+    const kept = self.generations.get(key) catch aegis.assert.never("the generation just inserted is live");
     const a = kept.region.allocator();
     kept.parse = try self.store.hold(a, text, kindOf(self.path(id)), project_options);
     errdefer self.store.remove(kept.parse);
@@ -264,8 +276,7 @@ fn unindex(self: *Workspace, file_path: Name, spelled: []const Name) void {
             items[kept] = spot;
             kept += 1;
         }
-        // Shrinking a run is in place and never fails.
-        run.* = self.spots.realloc(run.*, kept) catch unreachable;
+        run.* = self.spots.realloc(run.*, kept) catch aegis.assert.never("shrinking a run is in place and allocates nothing");
         if (kept == 0) _ = self.runs.remove(spelling);
     }
 }
@@ -287,11 +298,11 @@ fn retire(self: *Workspace, owner: *File) void {
     owner.current = null;
     // The parse goes back to the region while the region is still in its slot, where its
     // allocator points; then the region leaves the slot and ends.
-    const leaving = self.generations.get(old) catch unreachable;
+    const leaving = self.generations.get(old) catch aegis.assert.never("a file's current generation is live until `retire` clears it");
     self.unindex(owner.path, leaving.spelled);
     self.store.remove(leaving.parse);
     var gone: Generation = undefined;
-    self.generations.remove(old, &gone) catch unreachable;
+    self.generations.remove(old, &gone) catch aegis.assert.never("a file's current generation is live until `retire` clears it");
     gone.region.deinit();
 }
 
@@ -347,8 +358,8 @@ fn importsOf(self: *Workspace, a: std.mem.Allocator, id: FileId, source: []const
 /// of `from`'s module's import table.
 pub fn resolve(self: *Workspace, from: FileId, spelling: []const u8) (Names.InternError || Files.InsertError)!?FileId {
     if (std.mem.endsWith(u8, spelling, ".zig") or std.mem.endsWith(u8, spelling, ".zon")) {
-        const directory = std.fs.path.dirname(self.path(from)) orelse return null;
-        const joined = try std.fs.path.resolveAlloc(self.gpa, &.{ directory, spelling });
+        const directory = std.Io.Dir.path.dirname(self.path(from)) orelse return null;
+        const joined = try std.Io.Dir.path.resolveAlloc(self.gpa, &.{ directory, spelling });
         defer self.gpa.free(joined);
         const target = try self.file(joined);
         // A file reached by a relative import is its importer's module's.
@@ -425,7 +436,7 @@ pub fn indexProject(self: *Workspace, project_root: []const u8) ReadError!void {
 fn within(project_root: []const u8, file_path: []const u8) bool {
     if (!std.mem.startsWith(u8, file_path, project_root)) return false;
     const rest = file_path[project_root.len..];
-    if (rest.len == 0 or !std.fs.path.isSep(rest[0])) return false;
+    if (rest.len == 0 or !std.Io.Dir.path.isSep(rest[0])) return false;
     return std.mem.find(u8, rest, "/zig-pkg/") == null and std.mem.find(u8, rest, "/.zig-cache/") == null;
 }
 
@@ -450,7 +461,7 @@ pub const View = struct {
 
     /// The project's id of a workspace file it holds.
     pub fn idOf(self: *const View, id: FileId) ?glint.Project.FileId {
-        for (self.files, 0..) |each, index| if (std.meta.eql(each, id)) return self.project.fileAt(index) catch unreachable;
+        for (self.files, 0..) |each, index| if (std.meta.eql(each, id)) return self.project.fileAt(index) catch aegis.assert.never("the project holds a file for each of the view's, in order");
         return null;
     }
 
@@ -688,11 +699,11 @@ test "an edit replaces a file's generation, and the parse it held leaves the sto
     const first = workspace.current(id).?;
     try std.testing.expectEqual(@as(usize, 1), first.imports.len);
     try std.testing.expectEqualStrings("b.zig", first.imports[0].spelling);
-    try std.testing.expectEqualStrings("/w/b.zig", workspace.path(first.imports[0].target.?));
+    try std.testing.expect(std.meta.eql((try workspace.find("/w/b.zig")).?, first.imports[0].target.?));
     try workspace.update(id, "pub const x = 1;\n");
     try std.testing.expectEqual(@as(usize, 0), workspace.current(id).?.imports.len);
     try std.testing.expectEqual(@as(usize, 1), workspace.generations.len());
-    try std.testing.expect(workspace.find("/w/a.zig") != null);
+    try std.testing.expect(try workspace.find("/w/a.zig") != null);
 }
 
 test "a name, a member access through an import and a declaration's own name each find their declaration" {
@@ -812,4 +823,25 @@ test "a member of a value the compilation never typed is found through the type 
         try std.testing.expectEqual(std.mem.find(u8, a_text, "index.update").? + "index.".len, each.start);
     }
     try std.testing.expectEqual(@as(usize, 1), in_a);
+}
+
+test "every spelling of a path names one file: an editor's URI and an import's resolved path meet" {
+    var workspace: Workspace = undefined;
+    try workspace.init(std.testing.allocator, std.testing.io);
+    defer workspace.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    // The editor opened b.zig under one spelling; a.zig's import resolves to another.
+    const b = try workspace.file("/w/sub/../b.zig");
+    try std.testing.expect(std.meta.eql(b, try workspace.file("/w/./b.zig")));
+    try std.testing.expect(std.meta.eql(b, (try workspace.find("/w/b.zig")).?));
+    const b_text = "pub const y = 2;\n";
+    try workspace.update(b, b_text);
+    const a = try workspace.file("/w/a.zig");
+    const a_text = "const b = @import(\"b.zig\");\npub const x = b.y;\n";
+    try workspace.update(a, a_text);
+    // `b.y` reaches the text the editor gave, not a file read from disk.
+    const found = (try workspace.definition(arena.allocator(), a, std.mem.find(u8, a_text, "b.y").? + 2)).?;
+    try std.testing.expect(std.meta.eql(found.file, b));
+    try std.testing.expectEqualStrings("y", b_text[found.start..found.end]);
 }

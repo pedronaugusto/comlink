@@ -83,5 +83,6 @@ pub fn dev(b: *std.Build, tools: type) void {
     check.dependOn(&server.step);
     check.dependOn(&transcripts.step);
     b.installArtifact(server);
-    _ = tools;
+    // The gate. preflight is a dev dependency: a project depending on comlink never sees it.
+    tools.preflight.addCi(b, p, .{ .tests = test_step });
 }

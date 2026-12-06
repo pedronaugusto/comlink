@@ -80,13 +80,13 @@ fn property(_: void, c: *shakedown.Case) !void {
         const text = shakedown.gen.oneOf(c.source, []const u8, texts[which]);
         c.note("{s} <- {s}", .{ paths[which], text });
         chosen[which] = text;
-        try edited.update(edited.find(paths[which]).?, text);
+        try edited.update((try edited.find(paths[which])).?, text);
         // Every query reads the index between edits too, as an editor's do: a query must not
         // leave a cache the next edit forgets to drop.
         if (shakedown.gen.boolean(c.source)) {
             const at = shakedown.gen.intRange(c.source, usize, 0, text.len - 1);
-            _ = try edited.definition(c.gpa, edited.find(paths[which]).?, at);
-            _ = try edited.references(c.gpa, edited.find(paths[which]).?, at, true);
+            _ = try edited.definition(c.gpa, (try edited.find(paths[which])).?, at);
+            _ = try edited.references(c.gpa, (try edited.find(paths[which])).?, at, true);
         }
     }
     var fresh: Workspace = undefined;
@@ -99,16 +99,16 @@ fn property(_: void, c: *shakedown.Case) !void {
             if (token.tag == .eof) break;
             if (token.tag != .identifier) continue;
             const at = token.loc.start;
-            const want = try fresh.definition(c.gpa, fresh.find(each).?, at);
-            const got = try edited.definition(c.gpa, edited.find(each).?, at);
+            const want = try fresh.definition(c.gpa, (try fresh.find(each)).?, at);
+            const got = try edited.definition(c.gpa, (try edited.find(each)).?, at);
             if ((want == null) != (got == null) or (want != null and !Answer.of(&fresh, want.?).eql(Answer.of(&edited, got.?)))) {
                 c.note("definition at {s}:{d}: fresh {any}, edited {any}", .{ each, at, want, got });
                 return error.DefinitionDiffers;
             }
             if (want != null) c.reached("a name found its declaration");
             if (want != null and !std.mem.eql(u8, fresh.path(want.?.file), each)) c.reached("a name found a declaration in another file");
-            const want_all = try sorted(c.gpa, &fresh, try fresh.references(c.gpa, fresh.find(each).?, at, true));
-            const got_all = try sorted(c.gpa, &edited, try edited.references(c.gpa, edited.find(each).?, at, true));
+            const want_all = try sorted(c.gpa, &fresh, try fresh.references(c.gpa, (try fresh.find(each)).?, at, true));
+            const got_all = try sorted(c.gpa, &edited, try edited.references(c.gpa, (try edited.find(each)).?, at, true));
             if (want_all.len != got_all.len) {
                 c.note("references at {s}:{d}: fresh {d}, edited {d}", .{ each, at, want_all.len, got_all.len });
                 return error.ReferencesDiffer;

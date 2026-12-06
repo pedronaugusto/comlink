@@ -1,8 +1,10 @@
 //! comlink's transcripts: the built program over pipes, as an editor drives it. Each transcript
 //! is a file of lines: `> ` a message sent, `< ` the next message the program must write, byte
 //! for byte, `exit <status>` the status it must end with once its input is closed, and `#` a
-//! comment. Before a line is sent or compared, `$ROOT` becomes the fixtures' directory, `$ZIGLIB`
-//! Zig's library directory and `$VERSION` comlink's version. Nothing may follow the last reply.
+//! comment. Before a line is sent or compared, `$ROOT` becomes the fixtures' directory and
+//! `$ZIGLIB` Zig's library directory, each as the `file:` URI comlink writes for it (so a
+//! transcript holds on Windows, and under a path with a space), and `$VERSION` comlink's
+//! version. Nothing may follow the last reply.
 //!
 //! Usage: comlink-transcripts <comlink> <zig> <version> <transcripts dir> <fixtures dir>
 const std = @import("std");
@@ -24,9 +26,10 @@ pub fn main(init: std.process.Init) !u8 {
         return 2;
     }
     const cwd = std.Io.Dir.cwd();
+    const lib = try comlink.toolchain.libDir(a, io, args[2]);
     const names: Names = .{
-        .root = try cwd.realPathFileAlloc(io, args[5], a),
-        .zig_lib = std.mem.trimEnd(u8, try comlink.toolchain.libDir(a, io, args[2]), "/"),
+        .root = try comlink.uri.fromPath(a, try cwd.realPathFileAlloc(io, args[5], a)),
+        .zig_lib = try comlink.uri.fromPath(a, std.mem.trimEnd(u8, lib, "/\\")),
         .version = args[3],
     };
     var dir = try cwd.openDir(io, args[4], .{ .iterate = true });
@@ -58,7 +61,7 @@ pub fn main(init: std.process.Init) !u8 {
     return if (failed == 0) 0 else 1;
 }
 
-/// What a transcript's placeholders stand for.
+/// What a transcript's placeholders stand for: the two directories as `file:` URIs.
 const Names = struct {
     root: []const u8,
     zig_lib: []const u8,
