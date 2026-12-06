@@ -1,6 +1,8 @@
 //! The dispatcher's interleavings under shakedown's simulated `Io`: a session of queries, a
 //! cancel and an edit, run in every schedule a bounded search reaches (two preemptions, CHESS's
-//! bound), each schedule one seed. A lost wake shows as a deadlock or a reply that never comes,
+//! bound), each schedule one seed. The editor makes a call per message, as the reader's read of
+//! it is: a simulated task is stopped only at calls, so an editor that made none between its
+//! messages could be stopped before the edit only after about two preemptions per message. A lost wake shows as a deadlock or a reply that never comes,
 //! a late or doubled reply as a reply out of place: a failing seed, not a timing.
 const std = @import("std");
 const shakedown = @import("shakedown");
@@ -74,8 +76,6 @@ const Session = struct {
     out: Io.Writer.Allocating,
     storage: [64]Server.Event = undefined,
     status: ?u8 = null,
-    /// Whether the editor waits before its edit, so the queries asked before it may end first.
-    pause: bool,
 
     /// The editor: every message of the session, then a wait for an answer to every query,
     /// then shutdown and exit.
@@ -85,10 +85,7 @@ const Session = struct {
         s.server.events = .init(&s.storage);
         var serving = try io.concurrent(Server.serve, .{&s.server});
         errdefer _ = serving.cancel(io) catch 0;
-        for (asked) |message| {
-            if (s.pause and std.mem.find(u8, message, "didChange") != null) try io.sleep(.fromMilliseconds(1), .awake);
-            try s.put(io, message);
-        }
+        for (asked) |message| try s.put(io, message);
         // Every query is answered without a shutdown pushing it: one that is not, after a
         // simulated second, was lost.
         var waited: usize = 0;
@@ -101,7 +98,10 @@ const Session = struct {
         s.status = try serving.await(io);
     }
 
+    /// One message to the dispatcher, after a call as the reader's read of it is: the editor
+    /// may be stopped between any two messages.
     fn put(s: *Session, io: Io, message: []const u8) !void {
+        try io.checkCancel();
         try s.server.events.putOne(io, .{ .message = try t.allocator.dupe(u8, message) });
     }
 
@@ -130,10 +130,8 @@ fn idOf(body: []const u8) ?[]const u8 {
 /// One schedule: the session runs to its end, and every reply is one its request allows, once,
 /// before the shutdown's reply, which comes last.
 fn schedule(_: void, c: *shakedown.Case) !void {
-    // An editor that sends at once, or one that waits before its edit: the search makes both.
-    const pause = c.source.belowIndex(2) == 1;
     const sim = try c.sim(.{});
-    var session: Session = .{ .out = .init(t.allocator), .pause = pause };
+    var session: Session = .{ .out = .init(t.allocator) };
     defer session.out.deinit();
     switch (sim.run(Session.drive, .{ &session, sim.io() })) {
         .finished => {},

@@ -253,8 +253,8 @@ There is one binary, and a client per editor that only launches it:
   replays fixed transcripts: initialize, open, edit, definition, references, hover,
   diagnostics, cancel, shutdown. Each reply is compared byte for byte.
 - **The dispatcher's schedules** (shakedown's `explore` on its simulated `Io`): a session of
-  queries, a cancel and an edit, from an editor that sends at once and one that waits before its
-  edit, run in every schedule two preemptions reach. Each query is answered once, as its place in
+  queries, a cancel and an edit, the editor making a call per message as the reader's read is,
+  run in every schedule two preemptions reach. Each query is answered once, as its place in
   the session allows, before the shutdown's reply; every kind of answer is reached by some
   schedule; a lost wake fails as a reply that never comes, on a seed that replays it.
 - **Properties on the index** (shakedown): any sequence of edits gives the same answers
