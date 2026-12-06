@@ -26,8 +26,8 @@
             .hash = "gantry-0.5.0-1iNrkYYGDgBvn_WovSJkwS3zzSCedux1oZ9DoVDvWZV-",
         },
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor#1482dafe578da563c16ee5b866404cb36bcf58a7",
-            .hash = "reactor-0.10.0-MjQ-WPR4GADhzN81P6bExcvjPySPmwVKlPPfA17WuUTK",
+            .url = "git+https://github.com/pedronaugusto/reactor#774dc634224e883462cb804032092768b8226c4e",
+            .hash = "reactor-0.10.0-MjQ-WCqNGAAmt5qFIsRTIcn2vMrZSlmIffhE2nHpgybI",
         },
         // preflight's lint_policy (glint's configuration as the gate resolves it), which the
         // diagnostics run; and its gate, in dev. One pin for both, as bay lists a package
