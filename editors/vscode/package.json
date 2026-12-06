@@ -1,0 +1,38 @@
+{
+  "name": "comlink",
+  "displayName": "comlink",
+  "description": "Zig language support from comlink, a language server installed with bay: this extension only starts it.",
+  "version": "0.1.0",
+  "publisher": "pedronaugusto",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/pedronaugusto/comlink" },
+  "engines": { "vscode": "^1.82.0" },
+  "categories": ["Programming Languages", "Linters", "Formatters"],
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:zig"],
+  "contributes": {
+    "languages": [{ "id": "zig", "aliases": ["Zig", "zig"], "extensions": [".zig", ".zon"] }],
+    "configuration": {
+      "title": "comlink",
+      "properties": {
+        "comlink.path": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "The comlink program. Empty: `comlink` on `PATH` (`bay install git+ssh://git@github.com/pedronaugusto/comlink` puts it there)."
+        },
+        "comlink.zig": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "The Zig whose standard library comlink reads (`--zig`). Empty: `zig` on `PATH`."
+        },
+        "comlink.bay": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "The bay that builds the package's compiled roots (`--bay`). Empty: `bay` on `PATH`."
+        }
+      }
+    },
+    "commands": [{ "command": "comlink.restart", "title": "comlink: Restart the language server" }]
+  },
+  "dependencies": { "vscode-languageclient": "^9.0.1" }
+}
