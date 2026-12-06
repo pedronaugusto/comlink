@@ -3,6 +3,7 @@ const std = @import("std");
 const comlink = @import("comlink");
 const ensign = @import("ensign");
 const reactor = @import("reactor");
+const aegis = @import("aegis");
 const options = @import("comlink_options");
 const log = std.log.scoped(.comlink);
 
@@ -20,22 +21,23 @@ const Cli = struct {
     };
 };
 
-/// Each task's stack: a query or a lint lowers and reads every file it reaches on its task, where
-/// std's parser and AstGen and glint recurse once per level of nesting and once per operator of a
-/// chain, up to glint's limits (`File.Limits`: 256 levels, 1024 tokens an expression). A Debug
-/// build's frames are large (about 13 KiB each on x86_64), and reactor's default 1 MiB overflowed
-/// on std itself; deep.lsp lints a file at those limits. A task costs the pages it touches.
-const task_stack: @FieldType(reactor.Runtime.Options, "stack_size") = .fromRaw(16 << 20);
-/// The tasks at once: the reader, a query or a lint, the build's configuring and its compile
-/// session, and the children they wait on. Each reserves `task_stack` of address space.
-const max_tasks = 256;
+/// The stack of a task that answers a query or lints (`Server.Options.answer_stack`): it reads
+/// and lowers every file it reaches, where std's parser and AstGen and glint recurse once per
+/// level of nesting and once per operator of a chain, up to glint's limits (`File.Limits`: 256
+/// levels, 1024 tokens an expression). A Debug build's frames are large (about 13 KiB each on
+/// x86_64), and reactor's default 1 MiB overflowed on std itself; deep.lsp lints a file at those
+/// limits. Every other task keeps the default. A task costs the pages it touches.
+const answer_stack: aegis.units.Bytes(usize) = .fromRaw(16 << 20);
 
 pub fn main(init: std.process.Init) !void {
     const cli = ensign.parseOrExit(Cli, init);
     const gpa = init.gpa;
     const runtime = try gpa.create(reactor.Runtime);
     defer gpa.destroy(runtime);
-    try runtime.init(gpa, .{ .environ = init.minimal.environ, .stack_size = task_stack, .max_tasks = max_tasks });
+    try runtime.init(gpa, .{
+        .environ = init.minimal.environ,
+        .stack_classes = &.{.{ .size = answer_stack, .count = comlink.Server.answer_stacks }},
+    });
     defer runtime.deinit();
     try runtime.start();
     const io = runtime.io();
@@ -52,7 +54,7 @@ pub fn main(init: std.process.Init) !void {
     var output_buffer: [64 * 1024]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(io, &output_buffer);
     var server: comlink.Server = undefined;
-    try server.init(gpa, io, &output.interface, .{ .version = options.version, .zig_lib = zig_lib, .zig = cli.zig, .bay = cli.bay });
+    try server.init(gpa, io, &output.interface, .{ .version = options.version, .zig_lib = zig_lib, .zig = cli.zig, .bay = cli.bay, .answer_stack = answer_stack });
     defer server.deinit();
     const status = try server.run(&input.interface);
     std.process.exit(status);

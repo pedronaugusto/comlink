@@ -5,6 +5,7 @@
 const std = @import("std");
 const aegis = @import("aegis");
 const strand = @import("strand");
+const reactor = @import("reactor");
 const glint = @import("glint");
 const lint_policy = @import("lint_policy");
 const protocol = @import("protocol.zig");
@@ -33,7 +34,17 @@ pub const Options = struct {
     /// How long the editor stays quiet before an open document is linted: an edit or a request
     /// before then cancels the lint, which waits its turn again.
     pause: aegis.units.Duration(.millisecond, u32) = .fromRaw(300),
+    /// The stack a query's or a lint's task is started on, when the server's `Io` is reactor's
+    /// runtime and it reserves `answer_stacks` of this size (`Options.stack_classes`): such a
+    /// task reads and lowers every file it reaches, where std's parser and AstGen and glint
+    /// recurse to glint's limits (`File.Limits`). Null: `Io.concurrent`, on the stacks the
+    /// `Io` gives every task.
+    answer_stack: ?aegis.units.Bytes(usize) = null,
 };
+
+/// The query or lint tasks at once a runtime reserves `Options.answer_stack` for: the one
+/// running, and one cancelled and still ending.
+pub const answer_stacks = 2;
 
 /// What the dispatcher takes, in the order it arrived: the editor's messages from the reader
 /// task, and the build's modules from the configuring task.
@@ -452,11 +463,18 @@ fn next(self: *Server, a: std.mem.Allocator) !void {
     if (self.waiting.items.len == 0) return self.nextLint();
     var pending = self.waiting.orderedRemove(0);
     self.tickets += 1;
-    const task = self.io.concurrent(answer, .{ self, pending, self.tickets }) catch |err| {
+    const task = self.startAnswer(pending) catch |err| {
         defer pending.deinit(self.gpa);
         return self.fail(a, .{ .bytes = pending.id }, .internal_error, @errorName(err));
     };
     self.running = .{ .pending = pending, .ticket = self.tickets, .task = task };
+}
+
+/// Starts `pending`'s task under the current ticket, on `Options.answer_stack` when one is set.
+fn startAnswer(self: *Server, pending: Pending) std.Io.ConcurrentError!std.Io.Future(Answer) {
+    const args: std.meta.ArgsTuple(@TypeOf(answer)) = .{ self, pending, self.tickets };
+    const size = self.options.answer_stack orelse return self.io.concurrent(answer, args);
+    return reactor.concurrentWith(self.io, .{ .stack_size = size }, answer, args);
 }
 
 /// Starts the first open document's lint, when nothing else is asked.
@@ -467,7 +485,7 @@ fn nextLint(self: *Server) !void {
     errdefer pending.deinit(self.gpa);
     pending.params = try self.gpa.alloc(u8, 0);
     self.tickets += 1;
-    const task = self.io.concurrent(answer, .{ self, pending, self.tickets }) catch |err| {
+    const task = self.startAnswer(pending) catch |err| {
         pending.deinit(self.gpa);
         return log.warn("{s} was not linted: {s}", .{ self.workspace.path(file), @errorName(err) });
     };

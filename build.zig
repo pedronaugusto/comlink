@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(program(b, b, module, target, optimize));
 }
 
-const dependencies = [_][]const u8{ "aegis", "glint", "strand", "gantry", "conduit" };
+const dependencies = [_][]const u8{ "aegis", "glint", "strand", "gantry", "conduit", "reactor" };
 
 fn comlinkModule(b: *std.Build, p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
     const module = b.addModule(name, .{ .root_source_file = p.path("src/comlink.zig"), .target = target, .optimize = optimize });
@@ -41,6 +41,7 @@ fn program(b: *std.Build, p: *std.Build, module: *std.Build.Module, target: std.
             .{ .name = "comlink_options", .module = stamped.createModule() },
             .{ .name = "ensign", .module = p.dependency("ensign", .{ .target = target, .optimize = optimize }).module("ensign") },
             .{ .name = "reactor", .module = p.dependency("reactor", .{ .target = target, .optimize = optimize }).module("reactor") },
+            .{ .name = "aegis", .module = p.dependency("aegis", .{ .target = target, .optimize = optimize }).module("aegis") },
         },
     }) });
 }
