@@ -70,6 +70,8 @@ pub const InitializeResult = struct {
         renameProvider: struct { prepareProvider: bool = true } = .{},
         /// The document as `zig fmt` writes it.
         documentFormattingProvider: bool = true,
+        /// A glint finding's fix as a quick fix.
+        codeActionProvider: struct { codeActionKinds: []const []const u8 = &.{"quickfix"} } = .{},
     },
     serverInfo: struct { name: []const u8, version: []const u8 },
 };
@@ -122,6 +124,32 @@ pub const Hover = struct {
 
 /// `textDocument/formatting`'s params: the editor's options are not read, as `zig fmt` has none.
 pub const DocumentFormattingParams = struct { textDocument: TextDocumentIdentifier };
+
+/// `textDocument/codeAction`'s params. The diagnostics are read one by one (`CodeActionParams.Seen`):
+/// an editor sends every diagnostic at the range, another server's among them, in shapes comlink
+/// does not write (a number for `code`).
+pub const CodeActionParams = struct {
+    textDocument: TextDocumentIdentifier,
+    range: Range,
+    context: struct { diagnostics: []const strand.json.Raw = &.{} } = .{},
+
+    /// What a diagnostic must have for comlink to offer its fix.
+    pub const Seen = struct {
+        range: Range,
+        message: []const u8,
+        source: ?[]const u8 = null,
+        data: ?Diagnostic.Fix = null,
+    };
+};
+
+/// A quick fix: its title, the diagnostic it fixes (as the editor sent it), and its edits.
+pub const CodeAction = struct {
+    title: []const u8,
+    kind: []const u8 = "quickfix",
+    diagnostics: []const strand.json.Raw,
+    edit: WorkspaceEdit,
+    isPreferred: bool = true,
+};
 
 pub const RenameParams = struct {
     textDocument: TextDocumentIdentifier,
@@ -184,7 +212,13 @@ pub const Diagnostic = struct {
     message: []const u8,
     /// Where else it bears: a compile error's notes, a finding's related spans.
     relatedInformation: ?[]const Related = null,
-    pub const strand = .{ .fields = .{ .code = .{ .omit = .null_value }, .relatedInformation = .{ .omit = .null_value } } };
+    /// A glint finding's fix, which `textDocument/codeAction` reads back from the editor.
+    data: ?Fix = null,
+    pub const strand = .{ .fields = .{ .code = .{ .omit = .null_value }, .relatedInformation = .{ .omit = .null_value }, .data = .{ .omit = .null_value } } };
+
+    /// A finding's edits, in the document as it was at `version`: offered only while the
+    /// document is still that version, as the edits' positions hold only there.
+    pub const Fix = struct { version: i32, edits: []const TextEdit };
 
     /// LSP's DiagnosticRelatedInformation.
     pub const Related = struct { location: Location, message: []const u8 };
@@ -199,7 +233,7 @@ pub const PublishDiagnosticsParams = struct {
 };
 
 /// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
-const outgoing = .{ Location, Hover, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
+const outgoing = .{ Location, Hover, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
 
 /// How strand reads every body: an editor sends members comlink never reads.
 pub const parse_options: strand.json.ParseOptions = .{ .ignore_unknown_fields = true };
