@@ -1,7 +1,7 @@
 # The lint's configuration refused: a rule ci/preflight.json names that no rule of the run has is
 # the gate's refusal, shown on the configuration; the document's own diagnostics stand.
 > {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"rootUri":"$ROOT/misconfigured","capabilities":{"general":{"positionEncodings":["utf-8"]}}}}
-< {"jsonrpc":"2.0","id":0,"result":{"capabilities":{"positionEncoding":"utf-8","textDocumentSync":{"openClose":true,"change":2,"save":true},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".","\"","/"]}},"serverInfo":{"name":"comlink","version":"$VERSION"}}}
+< {"jsonrpc":"2.0","id":0,"result":{"capabilities":{"positionEncoding":"utf-8","textDocumentSync":{"openClose":true,"change":2,"save":true},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".","\"","/"]},"renameProvider":{"prepareProvider":true}},"serverInfo":{"name":"comlink","version":"$VERSION"}}}
 > {"jsonrpc":"2.0","method":"initialized","params":{}}
 > {"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"$ROOT/misconfigured/src/root.zig","languageId":"zig","version":1,"text":"pub const answer = 42;\n"}}}
 < {"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"$ROOT/misconfigured/src/root.zig","version":1,"diagnostics":[]}}

@@ -596,8 +596,8 @@ fn tokenSpan(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) struct { u
 }
 
 /// The declaration the name at byte `at` of `id` names: an identifier, a member access (by
-/// binding, else by its holder's type: `reader`), a declaration's own name, or an `@import`
-/// string's file.
+/// binding, else by its holder's type: `reader`), an enum literal or a struct literal's field (a
+/// member of its place's type), a declaration's own name, or an `@import` string's file.
 pub fn definition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (ViewError || glint.Typed.Error)!?Location {
     var projected = try self.view(&.{id});
     defer projected.deinit(self.gpa);
@@ -628,18 +628,18 @@ pub fn definition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize)
         const span = tokenSpan(tree, token);
         return .{ .file = id, .start = span[0], .end = span[1] };
     };
-    const node = nodeOf(tree, model, token) orelse return null;
+    const place = try placeOf(a, tree, model, token) orelse return null;
     var types = self.reader(&projected, a);
     defer types.deinit();
-    const sourced = try types.definitionSourced(here, node);
-    const found = switch (sourced.named) {
+    const before = types.written_reads;
+    const found = switch (try namedAt(&types, here, tree, place, tree.tokenSlice(token))) {
         .decl => |decl| decl,
         else => return null,
     };
     const owner = project.at(found.file);
     const declared = owner.model.declarations[@backingInt(found.index)];
     const span = tokenSpan(&owner.file.tree, declared.token);
-    return .{ .file = projected.fileOf(found.file), .start = span[0], .end = span[1], .written = sourced.written };
+    return .{ .file = projected.fileOf(found.file), .start = span[0], .end = span[1], .written = types.written_reads != before };
 }
 
 /// What `hover` shows for a name: its span, and markdown of the declaration it names (its first
@@ -665,8 +665,8 @@ pub fn hover(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (Vie
     const decl: glint.binding.Decl = found: {
         for (source.model.declarations, 0..) |declaration, index| if (declaration.token == token)
             break :found .{ .file = here, .index = @fromBackingInt(@intCast(index)) };
-        const node = nodeOf(tree, &source.model, token) orelse return null;
-        switch ((try types.definitionSourced(here, node)).named) {
+        const place = try placeOf(a, tree, &source.model, token) orelse return null;
+        switch (try namedAt(&types, here, tree, place, tree.tokenSlice(token))) {
             .decl => |each| break :found each,
             else => return null,
         }
@@ -1062,11 +1062,21 @@ fn importSpellings(self: *Workspace, a: std.mem.Allocator, id: FileId, text: []c
 
 /// Every place that names the declaration the name at byte `at` of `id` names, the declaration
 /// itself first when `declaration` says so. The reference index gives the places that spell its
-/// name; the binder, and the reader of types for a member of a value, keeps those that name it,
-/// so a name that only matches costs one binding.
+/// name; the binder, and the reader of types for a member, keeps those that name it, so a name
+/// that only matches costs one binding.
 pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, declaration: bool) (ViewError || glint.Typed.Error)![]const Location {
     const target = try self.definition(a, id, at) orelse return &.{};
     if (target.start == target.end) return &.{}; // A file, not a declaration.
+    return (try self.namings(a, target, declaration)).found;
+}
+
+/// The places that name a declaration, and those that spell its name where nothing says what they
+/// name (`unsure`): a member of a value of no known type, a literal whose place has none.
+const Namings = struct { found: []const Location, unsure: []const Location };
+
+/// The places that name the declaration at `target`, the declaration first when `declaration`
+/// says so.
+fn namings(self: *Workspace, a: std.mem.Allocator, target: Location, declaration: bool) (ViewError || glint.Typed.Error)!Namings {
     const spelling = self.current(target.file).?.parse.source[target.start..target.end];
     // The files that spell the name, each once, and the declaration's own.
     var candidates: std.ArrayList(FileId) = .empty;
@@ -1086,9 +1096,10 @@ pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize,
     var types = self.reader(&projected, a);
     defer types.deinit();
     var out: std.ArrayList(Location) = .empty;
+    var unsure: std.ArrayList(Location) = .empty;
     if (declaration) try out.append(a, target);
-    // Each file's member accesses by the token they end at, made once per file.
-    var members: std.AutoHashMapUnmanaged(u32, std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, std.zig.Ast.Node.Index)) = .empty;
+    // Each file's member places by the name token they have, made once per file.
+    var places: std.AutoHashMapUnmanaged(u32, std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, Place)) = .empty;
     for (spots) |spot| {
         // A cancellation point per spot: a name spelled in thousands of places is many bindings.
         try self.io.checkCancel();
@@ -1098,46 +1109,175 @@ pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize,
         const tree = &source.file.tree;
         const span = tokenSpan(tree, spot.token);
         if (std.meta.eql(file_id, target.file) and span[0] == target.start) continue;
-        const node = node: {
-            for (source.model.references) |reference| if (reference.token == spot.token) break :node reference.node;
-            const found = try members.getOrPut(a, @backingInt(here));
-            if (!found.found_existing) found.value_ptr.* = try memberAccesses(a, tree);
-            break :node found.value_ptr.get(spot.token) orelse continue;
+        const place: Place = place: {
+            const found = try places.getOrPut(a, @backingInt(here));
+            if (!found.found_existing) found.value_ptr.* = try memberPlaces(a, tree);
+            if (found.value_ptr.get(spot.token)) |member| break :place member;
+            for (source.model.references) |reference| if (reference.token == spot.token) break :place .{ .bound = reference.node };
+            continue;
         };
-        const sourced = try types.definitionSourced(here, node);
-        const decl = switch (sourced.named) {
+        const before = types.written_reads;
+        const decl = switch (try namedAt(&types, here, tree, place, spelling)) {
             .decl => |each| each,
-            else => continue,
+            .none => continue,
+            .unknown => {
+                try unsure.append(a, .{ .file = file_id, .start = span[0], .end = span[1] });
+                continue;
+            },
         };
         const owner = project.at(decl.file);
         const declared = tokenSpan(&owner.file.tree, owner.model.declarations[@backingInt(decl.index)].token);
         if (!std.meta.eql(projected.fileOf(decl.file), target.file) or declared[0] != target.start) continue;
-        try out.append(a, .{ .file = file_id, .start = span[0], .end = span[1], .written = sourced.written });
+        try out.append(a, .{ .file = file_id, .start = span[0], .end = span[1], .written = types.written_reads != before });
     }
-    return out.items;
+    return .{ .found = out.items, .unsure = unsure.items };
 }
 
-/// Each member access of `tree` by the member token it ends at.
-fn memberAccesses(a: std.mem.Allocator, tree: *const std.zig.Ast) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, std.zig.Ast.Node.Index) {
-    var out: std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, std.zig.Ast.Node.Index) = .empty;
+/// What `rename` makes of a name: the places to write the new name over, or why it renames none.
+pub const Renamed = union(enum) { edits: []const Location, refused: []const u8 };
+
+/// Renames the declaration the name at byte `at` of `id` names to `new_name`: the declaration's
+/// own name and every place `references` finds. Refused, with why, where the result could be
+/// wrong or is not the project's to change: a `new_name` Zig takes as no declaration's name, a
+/// declaration outside `project_root` (Zig's library, a dependency), a file spelling the name
+/// that does not parse, a declaration `new_name` would collide with or shadow, and, for a
+/// container's member, a place spelling the name as a member where no type says what it names.
+/// Null where the name is no declaration's.
+pub fn rename(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, new_name: []const u8, project_root: []const u8) (ViewError || glint.Typed.Error)!?Renamed {
+    const target = try self.definition(a, id, at) orelse return null;
+    if (try self.refusal(a, target, project_root)) |why| return .{ .refused = why };
+    if (!std.zig.isValidId(new_name) or std.zig.primitives.isPrimitive(new_name) or std.mem.eql(u8, new_name, "_"))
+        return .{ .refused = try a.print("`{s}` is no name Zig takes for a declaration", .{new_name}) };
+    const spelling = self.current(target.file).?.parse.source[target.start..target.end];
+    if (std.mem.eql(u8, spelling, new_name)) return .{ .edits = &.{} };
+    var projected = try self.view(&.{target.file});
+    defer projected.deinit(self.gpa);
+    const owner = projected.project.at(projected.idOf(target.file).?);
+    const model = &owner.model;
+    const declared = for (model.declarations) |each| {
+        if (tokenSpan(&owner.file.tree, each.token)[0] == target.start) break each;
+    } else return null;
+    if (collision(model, declared, new_name)) |other| {
+        const line = std.zig.findLineColumn(owner.file.tree.source, tokenSpan(&owner.file.tree, other.token)[0]).line;
+        return .{ .refused = try a.print("`{s}` would collide with the `{s}` declared at line {d}", .{ new_name, new_name, line + 1 }) };
+    }
+    const member = switch (model.scopes[@backingInt(declared.scope)].kind) {
+        .file, .container => true,
+        else => false,
+    };
+    const found = try self.namings(a, target, true);
+    if (member and found.unsure.len != 0) {
+        const first = found.unsure[0];
+        const where = std.zig.findLineColumn(self.current(first.file).?.parse.source, first.start);
+        return .{ .refused = try a.print("{s}:{d}:{d} spells `{s}` where no type says what it names, and could be a use left behind", .{ self.path(first.file), where.line + 1, where.column + 1, spelling }) };
+    }
+    return .{ .edits = found.found };
+}
+
+/// The span of the name at byte `at` of `id`, where `rename` could rename the declaration it
+/// names, or why not: what `rename` refuses before it knows the new name. Null where the name is
+/// no declaration's.
+pub const Renaming = union(enum) { name: [2]u32, refused: []const u8 };
+
+pub fn renaming(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, project_root: []const u8) (ViewError || glint.Typed.Error)!?Renaming {
+    const target = try self.definition(a, id, at) orelse return null;
+    if (try self.refusal(a, target, project_root)) |why| return .{ .refused = why };
+    const tree = &self.current(id).?.parse.tree;
+    return .{ .name = tokenSpan(tree, tokenAt(tree, at) orelse return null) };
+}
+
+/// Why the declaration at `target` may not be renamed whatever the new name, if it may not.
+fn refusal(self: *Workspace, a: std.mem.Allocator, target: Location, project_root: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    if (target.start == target.end) return "an @import's file is renamed by moving the file";
+    if (!within(project_root, self.path(target.file)))
+        return try a.print("it is declared in {s}, outside the project", .{self.path(target.file)});
+    const spelling = self.current(target.file).?.parse.source[target.start..target.end];
+    // A file that does not parse binds no name for certain: a use there could be left behind.
+    for (self.spotsOf(spelling)) |spot| {
+        const each = self.paths.get(spot.path).?;
+        if (self.current(each).?.parse.tree.errors.len != 0)
+            return try a.print("{s} does not parse, so a use of `{s}` there could be left behind", .{ self.path(each), spelling });
+    }
+    return null;
+}
+
+/// A declaration of `model` named `new_name` that `declared` renamed so would collide with: one
+/// of its own scope (a container's member, a block's local), or, where neither is a field, one of
+/// a scope that holds its scope or that its scope holds, which Zig refuses as shadowing.
+fn collision(model: *const Model, declared: Declaration, new_name: []const u8) ?Declaration {
+    for (model.declarations) |other| {
+        if (!std.mem.eql(u8, other.name, new_name)) continue;
+        if (other.scope == declared.scope) return other;
+        if (declared.kind == .field or other.kind == .field) continue;
+        if (holds(model, other.scope, declared.scope) or holds(model, declared.scope, other.scope)) return other;
+    }
+    return null;
+}
+
+/// Whether scope `outer` is `inner` or holds it.
+fn holds(model: *const Model, outer: ScopeId, inner: ScopeId) bool {
+    var at: ?ScopeId = inner;
+    while (at) |each| : (at = model.scopes[@backingInt(each)].parent) if (each == outer) return true;
+    return false;
+}
+
+/// How a name token names a declaration: through the binder (a name the model keeps as a
+/// reference, or a member access), or as a member of its place's type: an enum literal, or a
+/// struct literal's field name (`init`, the literal).
+const Place = union(enum) { bound: std.zig.Ast.Node.Index, enum_literal: std.zig.Ast.Node.Index, init: std.zig.Ast.Node.Index };
+
+/// Each member place of `tree` by the name token it has: member accesses, enum literals, and
+/// struct literals' field names.
+fn memberPlaces(a: std.mem.Allocator, tree: *const std.zig.Ast) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, Place) {
+    var out: std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, Place) = .empty;
     for (tree.nodes.items(.tag), 0..) |tag, position| {
-        if (tag != .field_access) continue;
         const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(position));
-        try out.put(a, tree.nodeData(node).node_and_token[1], node);
+        switch (tag) {
+            .field_access => try out.put(a, tree.nodeData(node).node_and_token[1], .{ .bound = node }),
+            .enum_literal => try out.put(a, tree.nodeMainToken(node), .{ .enum_literal = node }),
+            else => {
+                var buffer: [2]std.zig.Ast.Node.Index = undefined;
+                const literal = tree.fullStructInit(&buffer, node) orelse continue;
+                // `.name = value`: the name is two tokens before the value.
+                for (literal.ast.fields) |field| try out.put(a, tree.firstToken(field) - 2, .{ .init = node });
+            },
+        }
     }
     return out;
 }
 
-/// The node a name token is: a reference the model keeps, else the member access it ends.
-fn nodeOf(tree: *const std.zig.Ast, model: *const @FieldType(glint.Project.Source, "model"), token: std.zig.Ast.TokenIndex) ?std.zig.Ast.Node.Index {
-    for (model.references) |reference| if (reference.token == token) return reference.node;
-    const node_tags = tree.nodes.items(.tag);
-    for (node_tags, 0..) |tag, position| {
-        if (tag != .field_access) continue;
-        const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(position));
-        if (tree.nodeData(node).node_and_token[1] == token) return node;
-    }
+/// The place a name token is: a member place (an enum literal the model also keeps as a
+/// reference is typed by its place, which the binder cannot), else a reference the model keeps.
+fn placeOf(a: std.mem.Allocator, tree: *const std.zig.Ast, model: *const Model, token: std.zig.Ast.TokenIndex) std.mem.Allocator.Error!?Place {
+    if ((try memberPlaces(a, tree)).get(token)) |member| return member;
+    for (model.references) |reference| if (reference.token == token) return .{ .bound = reference.node };
     return null;
+}
+
+/// The declaration a place names. A literal's member is the member of that name of its place's
+/// type (a struct literal's own type, where it writes one); a place of no known type is unknown.
+fn namedAt(types: *glint.Typed, here: glint.Project.FileId, tree: *const std.zig.Ast, place: Place, spelling: []const u8) glint.Typed.Error!glint.binding.Named {
+    const holder = switch (place) {
+        .bound => |node| return types.definition(here, node),
+        .enum_literal => |node| try types.placeType(here, node),
+        .init => |node| holder: {
+            var buffer: [2]std.zig.Ast.Node.Index = undefined;
+            const literal = tree.fullStructInit(&buffer, node).?;
+            break :holder if (literal.ast.type_expr.unwrap()) |written_type| try types.resolve(here, written_type) else try types.placeType(here, node);
+        },
+    };
+    const value = switch (holder) {
+        .optional => |payload| payload.*,
+        else => holder,
+    };
+    var held: std.ArrayList(glint.Typed.Container) = .empty;
+    try types.containersOf(value, &held);
+    if (held.items.len == 0) return .{ .unknown = .unresolved };
+    for (held.items) |each| {
+        for (types.project.at(each.file).model.declarations, 0..) |declared, index| if (declared.scope == each.scope and std.mem.eql(u8, declared.name, spelling))
+            return .{ .decl = .{ .file = each.file, .index = @fromBackingInt(@intCast(index)) } };
+    }
+    return .none;
 }
 
 test "an edit replaces a file's generation, and the parse it held leaves the store" {

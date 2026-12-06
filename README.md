@@ -6,9 +6,17 @@ the build, strand speaks JSON, reactor carries the I/O, aegis lays out every tab
 [docs/design.md](docs/design.md).
 
 It answers today:
-- `textDocument/definition`: the declaration a name, a member access or an `@import` names,
+- `textDocument/definition`: the declaration a name, a member access, an enum literal, a
+  struct literal's field or an `@import` names,
   through `std`, relative imports and the build's modules (`zig build --listen=-`);
-- `textDocument/references`: every name and member access that binds to that declaration;
+- `textDocument/references`: every name, member access, enum literal and struct literal's field
+  that names that declaration;
+- `textDocument/rename` (and `prepareRename`): the declaration and every place `references`
+  finds, across the project's files. A rename is refused, with why, where it could leave a use
+  behind or write code Zig refuses: a declaration outside the project, a file spelling the name
+  that does not parse, a name that would collide with or shadow another, and, for a container's
+  member, a place spelling the name as a member that no type places (an `anytype` holder, or a
+  literal at a place only a compile types, before the compiled roots are built);
 - members of a value (`self.update`) through the type its source writes: a parameter's, a
   field's or a variable's container type, where no compile has typed it yet. Such an answer
   carries `"writtenType": true` beside its `uri` and `range` (an `anytype` or generic

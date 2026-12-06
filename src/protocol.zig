@@ -25,6 +25,8 @@ pub const Code = enum(i32) {
     server_not_initialized = -32002,
     request_cancelled = -32800,
     content_modified = -32801,
+    /// A request understood and refused: a rename that could leave a use behind.
+    request_failed = -32803,
 };
 
 /// `$/cancelRequest`'s params: the id of the request to cancel, a number or a string.
@@ -64,6 +66,8 @@ pub const InitializeResult = struct {
         hoverProvider: bool = true,
         /// A member after `.`, an `@import` string's file as it opens and after each `/`.
         completionProvider: struct { triggerCharacters: []const []const u8 = &.{ ".", "\"", "/" } } = .{},
+        /// Rename, asked first whether the name may be renamed (`textDocument/prepareRename`).
+        renameProvider: struct { prepareProvider: bool = true } = .{},
     },
     serverInfo: struct { name: []const u8, version: []const u8 },
 };
@@ -112,6 +116,31 @@ pub const Hover = struct {
     range: Range,
     writtenType: bool = false,
     pub const strand = .{ .fields = .{ .writtenType = .{ .omit = .default_value } } };
+};
+
+pub const RenameParams = struct {
+    textDocument: TextDocumentIdentifier,
+    position: Position,
+    newName: []const u8,
+};
+
+/// `textDocument/prepareRename`'s answer: the name's range, and the name as the editor offers it.
+pub const PrepareRename = struct { range: Range, placeholder: []const u8 };
+
+/// `textDocument/rename`'s answer: each document's edits, by its URI.
+pub const WorkspaceEdit = struct {
+    changes: Changes,
+
+    /// A JSON object keyed by URI.
+    pub const Changes = struct {
+        entries: []const Entry,
+
+        pub const Entry = struct { key: []const u8, value: []const TextEdit };
+
+        pub fn strandSerialize(self: Changes, access: anytype) @TypeOf(access.*).Error!void {
+            return access.writePairs(self.entries);
+        }
+    };
 };
 
 /// Text that replaces a range.
@@ -165,7 +194,7 @@ pub const PublishDiagnosticsParams = struct {
 };
 
 /// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
-const outgoing = .{ Location, Hover, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
+const outgoing = .{ Location, Hover, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
 
 /// How strand reads every body: an editor sends members comlink never reads.
 pub const parse_options: strand.json.ParseOptions = .{ .ignore_unknown_fields = true };

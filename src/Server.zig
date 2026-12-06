@@ -62,7 +62,7 @@ pub const Event = union(enum) {
 
 /// A request answered from the workspace by a task, or an open document's lint, which no one
 /// asked and which runs only when no request waits.
-pub const Query = enum { definition, references, hover, completion, lint };
+pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, lint };
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
 /// lint's id and params empty, its document `file`.
@@ -447,6 +447,10 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .hover
     else if (std.mem.eql(u8, method, "textDocument/completion"))
         .completion
+    else if (std.mem.eql(u8, method, "textDocument/prepareRename"))
+        .prepare_rename
+    else if (std.mem.eql(u8, method, "textDocument/rename"))
+        .rename
     else
         return self.fail(a, id, .method_not_found, method);
     var pending: Pending = .{ .id = try self.gpa.dupe(u8, id.bytes), .query = query, .params = undefined };
@@ -572,6 +576,30 @@ fn compose(self: *Server, pending: Pending) Answer {
                 else => return self.encode(failure(id, .internal_error, @errorName(err))),
             };
             return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
+        },
+        .prepare_rename => {
+            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.parse_options) catch
+                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
+            const found = self.prepareRename(a, given) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |halt| return halt,
+                else => return self.encode(failure(id, .internal_error, @errorName(err))),
+            };
+            return switch (found) {
+                .answer => |answer_of| self.encode(protocol.Reply(@TypeOf(answer_of)){ .id = id, .result = answer_of }),
+                .refused => |why| self.encode(failure(id, .request_failed, why)),
+            };
+        },
+        .rename => {
+            const given = strand.json.parseLeaky(protocol.RenameParams, a, pending.params, protocol.parse_options) catch
+                return self.encode(failure(id, .invalid_params, "the params are no rename params"));
+            const found = self.rename(a, given) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |halt| return halt,
+                else => return self.encode(failure(id, .internal_error, @errorName(err))),
+            };
+            return switch (found) {
+                .answer => |answer_of| self.encode(protocol.Reply(@TypeOf(answer_of)){ .id = id, .result = answer_of }),
+                .refused => |why| self.encode(failure(id, .request_failed, why)),
+            };
         },
         .references => {
             const given = strand.json.parseLeaky(protocol.ReferenceParams, a, pending.params, protocol.parse_options) catch
@@ -973,6 +1001,56 @@ fn completion(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentP
         .textEdit = .{ .range = range, .newText = offered.label },
     };
     return .{ .items = items, .writtenType = found.written };
+}
+
+/// An answer, or why the request is refused (`RequestFailed`, the reason shown to whoever asked).
+fn Refusable(comptime T: type) type {
+    return union(enum) { answer: T, refused: []const u8 };
+}
+
+fn prepareRename(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !Refusable(?protocol.PrepareRename) {
+    const id = try self.document(a, given.textDocument.uri) orelse return .{ .answer = null };
+    if (!try self.workspace.ensureRead(id)) return .{ .answer = null };
+    const text = self.workspace.current(id).?.parse.source;
+    const at = position.offset(text, given.position, self.encoding);
+    const found = try self.workspace.renaming(a, id, at, self.root orelse "") orelse return .{ .answer = null };
+    return switch (found) {
+        .refused => |why| .{ .refused = why },
+        .name => |span| .{ .answer = .{ .range = .{
+            .start = position.position(text, span[0], self.encoding),
+            .end = position.position(text, span[1], self.encoding),
+        }, .placeholder = text[span[0]..span[1]] } },
+    };
+}
+
+fn rename(self: *Server, a: std.mem.Allocator, given: protocol.RenameParams) !Refusable(?protocol.WorkspaceEdit) {
+    const id = try self.document(a, given.textDocument.uri) orelse return .{ .answer = null };
+    if (!try self.workspace.ensureRead(id)) return .{ .answer = null };
+    const text = self.workspace.current(id).?.parse.source;
+    const at = position.offset(text, given.position, self.encoding);
+    const found = try self.workspace.rename(a, id, at, given.newName, self.root orelse "") orelse return .{ .answer = null };
+    const edits = switch (found) {
+        .refused => |why| return .{ .refused = why },
+        .edits => |each| each,
+    };
+    // Each file's edits, the files in the order their first edit comes.
+    var entries: std.ArrayList(protocol.WorkspaceEdit.Changes.Entry) = .empty;
+    var files: std.ArrayList(Workspace.FileId) = .empty;
+    for (edits) |edit| {
+        for (files.items) |known| {
+            if (std.meta.eql(known, edit.file)) break;
+        } else try files.append(a, edit.file);
+    }
+    for (files.items) |file_id| {
+        const source = self.workspace.current(file_id).?.parse.source;
+        var changes: std.ArrayList(protocol.TextEdit) = .empty;
+        for (edits) |edit| if (std.meta.eql(edit.file, file_id)) try changes.append(a, .{ .range = .{
+            .start = position.position(source, edit.start, self.encoding),
+            .end = position.position(source, edit.end, self.encoding),
+        }, .newText = given.newName });
+        try entries.append(a, .{ .key = try uri.fromPath(a, self.workspace.path(file_id)), .value = changes.items });
+    }
+    return .{ .answer = .{ .changes = .{ .entries = entries.items } } };
 }
 
 fn location(self: *Server, a: std.mem.Allocator, found: Workspace.Location) !protocol.Location {
