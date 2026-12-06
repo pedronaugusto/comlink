@@ -1208,11 +1208,12 @@ test "a lint gives way to a request and runs again after it; an edit cancels it;
     // Ungated, a request makes it give way once more; answered, the lints finish: the
     // harness's a.zig, outside the package, with nothing to write, then this one: the
     // manifest's problems (none), then the document's diagnostics for the version it read.
+    // How many events that takes is the scheduler's (a lint that ran past the gate before it
+    // was taken away ends with an event the dispatcher drops as stale): each is taken until
+    // nothing runs, as a running task always ends with one.
     harness.server.gate = null;
     try harness.define("2");
-    try harness.take();
-    try harness.take();
-    try harness.take();
+    while (harness.server.running != null) try harness.take();
     try harness.expect(&.{
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":*",
         try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"diagnostics\":[]}}}}", .{manifest_uri}),
