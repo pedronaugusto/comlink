@@ -5,6 +5,7 @@
 //! messages could be stopped before the edit only after about two preemptions per message. A lost wake shows as a deadlock or a reply that never comes,
 //! a late or doubled reply as a reply out of place: a failing seed, not a timing.
 const std = @import("std");
+const builtin = @import("builtin");
 const shakedown = @import("shakedown");
 const aegis = @import("aegis");
 const Server = @import("Server.zig");
@@ -269,8 +270,12 @@ const GiveWay = struct {
 
 fn giveWay(protocol: GiveWay.Protocol, c: *shakedown.Case) !void {
     // A lint's task reads the package's policy and lowers its files: the stack the program
-    // gives such a task (`main.zig`'s `answer_stack`), not the simulation's default.
-    const sim = try c.sim(.{ .fs = .{}, .stack_size = .fromRaw(16 << 20) });
+    // gives such a task (`main.zig`'s `answer_stack`), not the simulation's default. Its disk
+    // names files as this system does: the server joins paths with the host's separator, which
+    // the simulation's default (POSIX) names would read as one file named `p\build.zig.zon`.
+    const os = builtin.target.os.tag;
+    const names = if (os == .windows) .windows else if (os.isDarwin()) .darwin else .posix;
+    const sim = try c.sim(.{ .fs = .{ .names = names }, .stack_size = .fromRaw(16 << 20) });
     try sim.fs().write("/p/build.zig.zon", ".{ .name = .pkg, .version = \"0.1.0\", .fingerprint = 0x1c0ffee, .paths = .{\"src\"} }\n");
     var session: GiveWay = .{ .out = .init(t.allocator), .arena = .init(t.allocator), .protocol = protocol };
     defer session.out.deinit();
