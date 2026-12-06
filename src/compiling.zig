@@ -68,6 +68,8 @@ pub const Options = struct {
     /// prune: a configuration the build cached there and reads back (`c/<digest>`) went
     /// missing under it on CI.
     cache: []const u8,
+    /// The build's environment; null inherits the server's, as an editor's session does.
+    environ: ?*const std.process.Environ.Map = null,
 };
 
 /// The command that serves a package's build protocol: `bay dev` when its manifest declares
@@ -105,6 +107,7 @@ pub fn watch(gpa: std.mem.Allocator, io: std.Io, options: Options, sink: anytype
     var child = try conduit.Child.spawn(gpa, io, .{
         .argv = argv.items,
         .cwd = options.root,
+        .environ = options.environ,
         .descendants = .contain,
         .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .pipe } },
     });

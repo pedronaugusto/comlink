@@ -118,10 +118,20 @@ test "a member only a type function's instance types is found from the compiled 
     defer gpa.free(source);
     const cache = try std.Io.Dir.path.join(gpa, &.{ root, "cache" });
     defer gpa.free(cache);
+    // The global cache of the build that compiled this test, where Zig's build runner already
+    // is: one the environment names may hold none, and compiling it takes minutes on a hosted
+    // runner, past `build_deadline`. `--verbose` names each command the build runs, so a build
+    // that fails names, in the session's log, the last one it reached.
+    const global_cache = try std.Io.Dir.cwd().realPathFileAlloc(io, test_paths.global_cache, gpa);
+    defer gpa.free(global_cache);
+    var environ = try std.testing.environ.createMap(gpa);
+    defer environ.deinit();
+    try environ.put("ZIG_GLOBAL_CACHE_DIR", global_cache);
 
     var storage: [8]compiling.Update = undefined;
     var queue: std.Io.Queue(compiling.Update) = .init(&storage);
-    const options: compiling.Options = .{ .argv = &.{ test_paths.zig, "build", "--listen=-" }, .root = root, .prefix = prefix, .cache = cache };
+    const argv: []const []const u8 = &.{ test_paths.zig, "build", "--verbose", "--listen=-" };
+    const options: compiling.Options = .{ .argv = argv, .root = root, .prefix = prefix, .cache = cache, .environ = &environ };
     var task = try io.concurrent(watched, .{ gpa, io, options, Sink{ .queue = &queue, .io = io } });
     var ended = false;
     defer {
