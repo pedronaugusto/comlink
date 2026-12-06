@@ -534,7 +534,13 @@ pub fn viewWith(self: *Workspace, roots: []const FileId, describe: anytype) !Vie
         }
     }
     var options = project_options;
-    options.store = &self.store;
+    // A describer whose bytes are no generation's (`Completed`) reads the store without writing to
+    // it: no generation would ever take that parse out again.
+    const Describer = switch (@typeInfo(@TypeOf(describe))) {
+        .pointer => |pointer| pointer.child,
+        else => @TypeOf(describe),
+    };
+    if (@hasDecl(Describer, "unshared")) options.base = &self.store else options.store = &self.store;
     options.files = order.items.len;
     var project = try glint.Project.init(self.gpa, inputs.items, edges.items, options);
     errdefer project.deinit();
@@ -772,6 +778,284 @@ fn containerName(a: std.mem.Allocator, project: *const glint.Project, container:
     }
     const stem = std.Io.Dir.path.stem(owner.input.name);
     return a.dupe(u8, stem);
+}
+
+/// One name `completion` offers: what it names, its declaration's first line, its doc comment.
+pub const Completion = struct {
+    label: []const u8,
+    kind: Kind,
+    detail: ?[]const u8 = null,
+    documentation: ?[]const u8 = null,
+
+    pub const Kind = enum { function, field, variable, constant, type, module, file, enum_member };
+};
+
+/// What `completion` offers at a place: the names, and the span of the name being written that
+/// the one chosen replaces. `written`: a holder's type came from what the source writes.
+pub const Completions = struct { start: u32, end: u32, items: []const Completion, written: bool = false };
+
+const Model = @FieldType(glint.Project.Source, "model");
+const Declaration = @typeInfo(@FieldType(Model, "declarations")).pointer.child;
+const DeclarationId = @FieldType(glint.binding.Decl, "index");
+const ScopeId = @FieldType(Declaration, "scope");
+
+/// The name written at the cursor where the text has none yet (`x.` before its member), so the
+/// place is a name of the tree.
+const placeholder = "comlink_completion";
+/// What may close the expression at the cursor so that the text parses, tried in order after the
+/// name: a text that does not parse has no scopes or declarations to offer from.
+const closers = [_][]const u8{ "", ";", ")", ");", ",", "}", "};", "))", "));" };
+
+/// The names that may be written at byte `at` of `id`: the members of the value or type before a
+/// `.` (by the type the compiled roots give it, else the one its source writes), an enum literal's
+/// tags by the type of its place, the declarations in scope, or the spellings an `@import` takes.
+/// The text is completed at the cursor until it parses; a text so completed has lines and columns
+/// no compilation holds, and reads written types alone.
+pub fn completion(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (ViewError || glint.Typed.Error)!?Completions {
+    const text = (self.current(id) orelse return null).parse.source;
+    const cursor = @min(at, text.len);
+    if (try self.importSpellings(a, id, text, cursor)) |offered| return offered;
+    var start = cursor;
+    while (start > 0 and nameByte(text[start - 1])) start -= 1;
+    var end = cursor;
+    while (end < text.len and nameByte(text[end])) end += 1;
+    const completed = try parsing(a, text, start, end) orelse return null;
+    var projected = try self.viewWith(&.{id}, Completed{ .id = id, .bytes = completed });
+    defer projected.deinit(self.gpa);
+    const project = &projected.project;
+    const here = projected.idOf(id).?;
+    const source = project.at(here);
+    const tree = &source.file.tree;
+    const token = tokenAt(tree, start) orelse return null;
+    const tags = tree.tokens.items(.tag);
+    if (tags[token] != .identifier or tree.tokens.items(.start)[token] != start) return null;
+    var types = self.reader(&projected, a);
+    defer types.deinit();
+    if (completed.len != text.len) types.compiled = &.{};
+    const before = types.written_reads;
+    var offered: Offered = .{ .a = a, .project = project, .here = here };
+    if (token > 0 and tags[token - 1] == .period) {
+        for (tree.nodes.items(.tag), 0..) |tag, position| {
+            const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(position));
+            switch (tag) {
+                .field_access => if (tree.nodeData(node).node_and_token[1] == token)
+                    try offered.members(&types, try types.resolve(here, tree.nodeData(node).node_and_token[0])),
+                .enum_literal => if (tree.nodeMainToken(node) == token) try offered.tags(&types, try types.placeType(here, node)),
+                else => {},
+            }
+        }
+    } else try offered.inScope(&source.model, tree, token);
+    return .{ .start = @intCast(start), .end = @intCast(end), .items = offered.items.items, .written = types.written_reads != before };
+}
+
+fn nameByte(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_';
+}
+
+/// `text` with the name at `start..end` (the placeholder where none is written) and the first of
+/// `closers` after it that makes it parse; `text` itself where it parses with the name it has.
+/// Null where none does.
+fn parsing(a: std.mem.Allocator, text: []const u8, start: usize, end: usize) std.mem.Allocator.Error!?[:0]const u8 {
+    const name = if (start == end) placeholder else "";
+    for (closers) |closer| {
+        const candidate = try std.mem.concatWithSentinel(a, u8, &.{ text[0..end], name, closer, text[end..] }, 0);
+        var tree = try std.zig.Ast.parse(a, candidate, .{ .mode = .zig });
+        defer tree.deinit(a);
+        if (tree.errors.len == 0) return candidate;
+    }
+    return null;
+}
+
+/// Each file as `Plain` gives it, but `id`, whose bytes are `bytes`.
+const Completed = struct {
+    id: FileId,
+    bytes: []const u8,
+
+    /// Its project reads the workspace's store and keeps the completed text's parse to itself.
+    pub const unshared = true;
+
+    pub fn input(self: Completed, each: FileId, given: glint.Project.Input) ViewError!glint.Project.Input {
+        var made = given;
+        if (std.meta.eql(each, self.id)) made.bytes = self.bytes;
+        return made;
+    }
+};
+
+/// The names a completion has offered, each once.
+const Offered = struct {
+    a: std.mem.Allocator,
+    project: *const glint.Project,
+    /// The file being written: its own declarations are offered whether public or not.
+    here: glint.Project.FileId,
+    items: std.ArrayList(Completion) = .empty,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+
+    /// The members of `holder`: a type's declarations (an enum's tags among them), a value's
+    /// fields and functions, through one pointer.
+    fn members(offered: *Offered, types: *glint.Typed, holder: glint.Typed.Value) Error!void {
+        switch (holder) {
+            .container => |held_type| try offered.ofContainer(types, held_type, .type),
+            .instance => |held_type| try offered.ofContainer(types, held_type, .value),
+            .pointer => |pointer| switch (pointer.child.*) {
+                .instance => |held_type| try offered.ofContainer(types, held_type, .value),
+                else => {},
+            },
+            .alternatives => |each| for (each) |one| try offered.members(types, one),
+            else => {},
+        }
+    }
+
+    /// The tags of the enum or tagged union an enum literal's place is of.
+    fn tags(offered: *Offered, types: *glint.Typed, place: glint.Typed.Value) Error!void {
+        const value = switch (place) {
+            .optional => |payload| payload.*,
+            else => place,
+        };
+        var held: std.ArrayList(glint.Typed.Container) = .empty;
+        try types.containersOf(value, &held);
+        for (held.items) |each| switch (types.kindOf(each) orelse continue) {
+            .keyword_enum, .keyword_union => for (try offered.inOrder(each)) |index| {
+                const decl: glint.binding.Decl = .{ .file = each.file, .index = index };
+                if (offered.declaration(decl).kind == .field) try offered.add(decl, .enum_member);
+            },
+            else => {},
+        };
+    }
+
+    const Error = glint.Typed.Error;
+
+    fn ofContainer(offered: *Offered, types: *glint.Typed, each: glint.Typed.Container, as: enum { type, value }) Error!void {
+        const tagged = types.kindOf(each) == .keyword_enum;
+        for (try offered.inOrder(each)) |index| {
+            const decl: glint.binding.Decl = .{ .file = each.file, .index = index };
+            const declared = offered.declaration(decl);
+            if (each.file != offered.here and !declared.public and declared.kind != .field) continue;
+            const wanted = switch (declared.kind) {
+                // An enum's tags are its type's; any other container's fields are its values'.
+                .field => if (tagged) as == .type else as == .value,
+                .function => true,
+                .variable => as == .type,
+                .parameter, .capture => false,
+            };
+            if (wanted) try offered.add(decl, if (declared.kind == .field and tagged) .enum_member else completionKind(offered.project, decl));
+        }
+    }
+
+    /// The declarations of a scope, its fields among them (a scope's names are not), in the order
+    /// they are written.
+    fn inOrder(offered: *Offered, each: glint.Typed.Container) Error![]const DeclarationId {
+        const model = &offered.project.at(each.file).model;
+        var out: std.ArrayList(DeclarationId) = .empty;
+        for (model.declarations, 0..) |declared, index| if (declared.scope == each.scope)
+            try out.append(offered.a, @fromBackingInt(@intCast(index)));
+        std.mem.sort(DeclarationId, out.items, model, struct {
+            fn less(held: *const Model, left: DeclarationId, right: DeclarationId) bool {
+                return held.declarations[@backingInt(left)].token < held.declarations[@backingInt(right)].token;
+            }
+        }.less);
+        return out.items;
+    }
+
+    /// The declarations a name at `token` may refer to: each scope's from the innermost out, a
+    /// block's only those written before it, and none whose own declaration holds it.
+    fn inScope(offered: *Offered, model: *const Model, tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) Error!void {
+        var scope: ?ScopeId = model.scopeOf(token);
+        while (scope) |current_scope| {
+            const each = &model.scopes[@backingInt(current_scope)];
+            const ordered = each.kind == .file or each.kind == .container;
+            for (try offered.inOrder(.{ .file = offered.here, .scope = current_scope })) |index| {
+                const declared = model.declarations[@backingInt(index)];
+                if (declared.kind == .field) continue;
+                if (!ordered and (declared.token >= token or (tree.firstToken(declared.node) <= token and token <= tree.lastToken(declared.node)))) continue;
+                try offered.add(.{ .file = offered.here, .index = index }, completionKind(offered.project, .{ .file = offered.here, .index = index }));
+            }
+            scope = each.parent;
+        }
+    }
+
+    fn declaration(offered: *const Offered, decl: glint.binding.Decl) Declaration {
+        return offered.project.at(decl.file).model.declarations[@backingInt(decl.index)];
+    }
+
+    fn add(offered: *Offered, decl: glint.binding.Decl, kind: Completion.Kind) Error!void {
+        const declared = offered.declaration(decl);
+        if ((try offered.seen.getOrPut(offered.a, declared.name)).found_existing) return;
+        try offered.items.append(offered.a, .{
+            .label = declared.name,
+            .kind = kind,
+            .detail = switch (declared.kind) {
+                .parameter, .capture => null,
+                .variable, .function, .field => signature(offered.project, decl),
+            },
+            .documentation = try docComment(offered.a, offered.project, decl),
+        });
+    }
+};
+
+/// What a declaration is as an editor names it: a `const` of a container a type, of an
+/// `@import` a module.
+fn completionKind(project: *const glint.Project, decl: glint.binding.Decl) Completion.Kind {
+    const owner = project.at(decl.file);
+    const tree = &owner.file.tree;
+    const declared = owner.model.declarations[@backingInt(decl.index)];
+    switch (declared.kind) {
+        .function => return .function,
+        .field => return .field,
+        .parameter, .capture => return .variable,
+        .variable => {},
+    }
+    const variable = tree.fullVarDecl(declared.node) orelse return .constant;
+    if (tree.tokenTag(variable.ast.mut_token) == .keyword_var) return .variable;
+    const value = variable.ast.init_node.unwrap() orelse return .constant;
+    var buffer: [2]std.zig.Ast.Node.Index = undefined;
+    if (tree.fullContainerDecl(&buffer, value) != null) return .type;
+    switch (tree.nodeTag(value)) {
+        .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(value)), "@import")) return .module,
+        else => {},
+    }
+    return .constant;
+}
+
+/// Inside an `@import("…")`'s string: `std`, the modules `id`'s module imports, and the Zig files
+/// beside it (those on disk and those the workspace knows). Null anywhere else.
+fn importSpellings(self: *Workspace, a: std.mem.Allocator, id: FileId, text: []const u8, cursor: usize) (ViewError || glint.Typed.Error)!?Completions {
+    const line = if (std.mem.findScalarLast(u8, text[0..cursor], '\n')) |newline| newline + 1 else 0;
+    const quote = line + (std.mem.findScalarLast(u8, text[line..cursor], '"') orelse return null);
+    if (!std.mem.endsWith(u8, text[0..quote], "@import(")) return null;
+    var end = cursor;
+    while (end < text.len and text[end] != '"' and text[end] != '\n') end += 1;
+    var items: std.ArrayList(Completion) = .empty;
+    if (self.std_root) |root| try items.append(a, .{ .label = "std", .kind = .module, .detail = self.names.get(root) });
+    if (self.record(id).module) |module| for (self.modules[module].imports) |binding| try items.append(a, .{
+        .label = binding.name,
+        .kind = .module,
+        .detail = if (self.modules[binding.module].root) |root| self.names.get(root) else null,
+    });
+    const own = self.path(id);
+    const directory = std.Io.Dir.path.dirname(own) orelse own;
+    var beside: std.array_hash_map.String(void) = .empty;
+    // A directory that cannot be listed has no files on disk to offer; the workspace's still are.
+    const listed = seam.directoryFiles(self.io, directory, a, ".zig") catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => &.{},
+    };
+    for (listed) |each| try beside.put(a, each, {});
+    var known = self.paths.keyIterator();
+    while (known.next()) |name| {
+        const each = self.names.get(name.*);
+        const parent = std.Io.Dir.path.dirname(each) orelse continue;
+        if (std.mem.eql(u8, parent, directory) and std.mem.endsWith(u8, each, ".zig")) try beside.put(a, each, {});
+    }
+    const files = beside.keys();
+    std.mem.sort([]const u8, files, {}, struct {
+        fn less(_: void, left: []const u8, right: []const u8) bool {
+            return std.mem.order(u8, left, right) == .lt;
+        }
+    }.less);
+    for (files) |each| if (!std.mem.eql(u8, each, own))
+        try items.append(a, .{ .label = std.Io.Dir.path.basename(each), .kind = .file, .detail = each });
+    return .{ .start = @intCast(quote + 1), .end = @intCast(end), .items = items.items };
 }
 
 /// Every place that names the declaration the name at byte `at` of `id` names, the declaration
