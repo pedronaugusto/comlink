@@ -65,13 +65,37 @@ const Sink = struct {
     }
 };
 
+/// The session, whose end ends any wait for its next build: a build that exits or never
+/// configures fails the test (its stderr logged by the session) rather than hangs it.
 fn watched(gpa: std.mem.Allocator, io: std.Io, options: compiling.Options, sink: Sink) anyerror!void {
+    defer sink.queue.close(io);
     return compiling.watch(gpa, io, options, sink);
 }
 
-/// The next build's roots, past its start.
+/// How long one build may take: a cold cache builds the build runner first.
+const build_deadline: std.Io.Duration = .fromSeconds(100);
+
+/// Ends the waits for builds once a build has taken past `build_deadline`.
+const Deadline = struct {
+    queue: *std.Io.Queue(compiling.Update),
+    passed: bool = false,
+
+    fn run(deadline: *Deadline, io: std.Io) std.Io.Cancelable!void {
+        try io.sleep(build_deadline, .awake);
+        deadline.passed = true;
+        deadline.queue.close(io);
+    }
+};
+
+/// The next build's roots, past its start, within `build_deadline`.
 fn nextBuilt(queue: *std.Io.Queue(compiling.Update), io: std.Io) !*compiling.Compilation {
-    while (true) switch (try queue.getOne(io)) {
+    var deadline: Deadline = .{ .queue = queue };
+    var timing = try io.concurrent(Deadline.run, .{ &deadline, io });
+    defer timing.cancel(io) catch {};
+    while (true) switch (queue.getOne(io) catch |err| switch (err) {
+        error.Closed => return if (deadline.passed) error.BuildPastDeadline else error.BuildSessionEnded,
+        error.Canceled => return error.Canceled,
+    }) {
         .started => {},
         .built => |compilation| return compilation,
         .failed => return error.CompiledRootsFailed,
@@ -158,4 +182,22 @@ test "a member only a type function's instance types is found from the compiled 
     // Ended with the session: cancelled, which is no failure of the build's to report.
     ended = true;
     try std.testing.expectError(error.Canceled, task.cancel(io));
+}
+
+test "a build that exits at once ends the wait for its next build, rather than hangs it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const prefix = try std.Io.Dir.path.join(gpa, &.{ root, "prefix" });
+    defer gpa.free(prefix);
+    var storage: [8]compiling.Update = undefined;
+    var queue: std.Io.Queue(compiling.Update) = .init(&storage);
+    // No build: `zig version` writes its version, less than one message, and exits.
+    const options: compiling.Options = .{ .argv = &.{ test_paths.zig, "version" }, .root = root, .prefix = prefix };
+    var task = try io.concurrent(watched, .{ gpa, io, options, Sink{ .queue = &queue, .io = io } });
+    try std.testing.expectError(error.BuildSessionEnded, nextBuilt(&queue, io));
+    try std.testing.expectError(error.EndOfStream, task.await(io));
 }

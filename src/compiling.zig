@@ -101,7 +101,7 @@ pub fn watch(gpa: std.mem.Allocator, io: std.Io, options: Options, sink: anytype
         .argv = argv.items,
         .cwd = options.root,
         .descendants = .contain,
-        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } },
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .pipe } },
     });
     // The build, and every compiler it started, ends with the session, however it ends.
     defer child.deinit(io);
@@ -109,17 +109,69 @@ pub fn watch(gpa: std.mem.Allocator, io: std.Io, options: Options, sink: anytype
     defer stdin.deinit(io);
     var stdout = child.takeStdout() orelse return error.BuildProtocolPipe;
     defer stdout.deinit(io);
+    var stderr = child.takeStderr() orelse return error.BuildProtocolPipe;
+    defer stderr.deinit(io);
+    // What the build writes to stderr is why it did not configure, build or go on: its end is
+    // kept, and logged where the session says so.
+    var said: Said = .{};
+    var draining = try io.concurrent(drain, .{ stderr.borrow().*, io, &said });
+    defer draining.cancel(io);
     var in_buffer: [64 * 1024]u8 = undefined;
     var from = seam.build(io, stdout.borrow().*, &in_buffer);
     const r = &from.interface;
     var out_buffer: [64]u8 = undefined;
     var to = stdin.borrow().writerStreaming(io, &out_buffer);
-    var session: Session = .{ .gpa = gpa, .io = io, .options = options, .to = &to.interface };
+    var session: Session = .{ .gpa = gpa, .io = io, .options = options, .to = &to.interface, .said = &said };
     // A read that fails says why on the reader (`error.Canceled` as the session ends), not in
     // the error it returns.
     while (true) {
-        const header = r.takeStruct(std.zig.Server.Message.Header, .little) catch |err| return from.err orelse err;
-        session.message(r, header, sink) catch |err| return from.err orelse err;
+        const header = r.takeStruct(std.zig.Server.Message.Header, .little) catch |err| return session.ended(from.err orelse err);
+        session.message(r, header, sink) catch |err| return session.ended(from.err orelse err);
+    }
+}
+
+/// The end of what the build wrote to stderr, kept as it writes it.
+const Said = struct {
+    kept: aegis.Guarded(Tail) = .init(.{}),
+
+    const size = 8 * 1024;
+    /// The last bytes written, the oldest first.
+    const Tail = struct { bytes: [size]u8 = undefined, len: usize = 0 };
+
+    fn keep(said: *Said, io: std.Io, chunk: []const u8) void {
+        var guard = said.kept.acquireYieldingUncancelable(io);
+        defer guard.deinit();
+        const tail = guard.value();
+        const fresh = chunk[chunk.len -| size..];
+        const kept = @min(tail.len, size - fresh.len);
+        @memmove(tail.bytes[0..kept], tail.bytes[tail.len - kept .. tail.len]);
+        @memcpy(tail.bytes[kept..][0..fresh.len], fresh);
+        tail.len = kept + fresh.len;
+    }
+
+    /// What is kept, copied to `out`.
+    fn copy(said: *Said, io: std.Io, out: *[size]u8) []const u8 {
+        var guard = said.kept.acquireYieldingUncancelable(io);
+        defer guard.deinit();
+        const tail = guard.value();
+        @memcpy(out[0..tail.len], tail.bytes[0..tail.len]);
+        return out[0..tail.len];
+    }
+};
+
+/// Reads the build's stderr into `said` until it ends.
+fn drain(file: std.Io.File, io: std.Io, said: *Said) void {
+    var buffer: [4096]u8 = undefined;
+    var reader = seam.buildErrors(io, file, &buffer);
+    while (true) {
+        const got = reader.interface.peekGreedy(1) catch |err| switch (err) {
+            // The build closed it as it ended.
+            error.EndOfStream => return,
+            // Cancelled with the session, or not readable: nothing more of it is kept.
+            error.ReadFailed => return log.debug("the build's stderr is read no further: {t}", .{reader.err orelse err}),
+        };
+        said.keep(io, got);
+        reader.interface.toss(got.len);
     }
 }
 
@@ -136,6 +188,23 @@ const Session = struct {
     status: ?std.zig.Server.Message.BuildStepCompleted.Status = null,
     /// When the build running began: each build's time and its roots' reading are logged.
     began: ?std.Io.Timestamp = null,
+    said: *Said,
+
+    /// Logs what the build last wrote to stderr, after `why`.
+    fn tell(s: *Session, comptime why: []const u8, args: anytype) void {
+        var out: [Said.size]u8 = undefined;
+        log.warn(why ++ "; the build wrote:\n{s}", args ++ .{s.said.copy(s.io, &out)});
+    }
+
+    /// The session's end with `err`: a cancel is the caller's, and a build without the step is
+    /// no failure of the build's; any other is said with what the build wrote.
+    fn ended(s: *Session, err: anyerror) anyerror {
+        switch (err) {
+            error.Canceled, error.NoCompiledRootsStep => {},
+            else => s.tell("the build's session ended ({t})", .{err}),
+        }
+        return err;
+    }
 
     fn message(s: *Session, r: *std.Io.Reader, header: std.zig.Server.Message.Header, sink: anytype) !void {
         switch (header.tag) {
@@ -157,7 +226,7 @@ const Session = struct {
             .bsp_configuration_failed => {
                 // The build waits for build.zig to change, and configures again.
                 try r.discardAll(header.bytes_len);
-                log.warn("the build did not configure: the compiled roots wait for build.zig to change", .{});
+                s.tell("the build did not configure: the compiled roots wait for build.zig to change", .{});
             },
             .bsp_build_started => {
                 try r.discardAll(header.bytes_len);
@@ -178,7 +247,7 @@ const Session = struct {
                 const status = s.status orelse .skipped;
                 s.status = null;
                 if (status != .success) {
-                    log.warn("the compiled roots did not build ({t}): types stay as the last build left them", .{status});
+                    s.tell("the compiled roots did not build ({t}): types stay as the last build left them", .{status});
                     return sink.update(.failed);
                 }
                 const built: Elapsed = .fromIoDuration(if (s.began) |began| began.untilNow(s.io, .awake) else .zero, .exact);
