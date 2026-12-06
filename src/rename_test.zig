@@ -83,6 +83,18 @@ const Fixture = struct {
         return text.items;
     }
 
+    /// A third file of the project, `/w/c.zig`.
+    fn c(self: *Fixture) !Workspace.FileId {
+        return self.workspace.file("/w/c.zig");
+    }
+
+    /// `rest` after the path of the project's file `name` as the workspace keeps it, which a
+    /// message names: `/w/c.zig` here, `\\w\\c.zig` on Windows.
+    fn kept(self: *Fixture, name: []const u8, rest: []const u8) ![]const u8 {
+        const id = (try self.workspace.find(try self.arena.allocator().print("/w/{s}", .{name}))) orelse return error.TestUnexpectedResult;
+        return self.arena.allocator().print("{s}{s}", .{ self.workspace.path(id), rest });
+    }
+
     fn refused(self: *Fixture, id: Workspace.FileId, needle: []const u8, skip: usize, new_name: []const u8, why: []const u8) !void {
         const renamed = try self.rename(id, needle, skip, new_name);
         switch (renamed) {
@@ -221,16 +233,16 @@ test "a file that spells the name and does not parse refuses the rename" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    try fixture.workspace.update(try fixture.workspace.file("/w/c.zig"), "const b = @import(\"b.zig\");\nconst x = count +;\n");
-    try fixture.refused(fixture.b, "count", 0, "tally", "/w/c.zig does not parse");
+    try fixture.workspace.update(try fixture.c(), "const b = @import(\"b.zig\");\nconst x = count +;\n");
+    try fixture.refused(fixture.b, "count", 0, "tally", try fixture.kept("c.zig", " does not parse"));
 }
 
 test "a member spelled where no type says what it names refuses a member's rename, and no local's" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    try fixture.workspace.update(try fixture.workspace.file("/w/c.zig"), "pub fn read(holder: anytype) u32 {\n    return holder.count + holder.total;\n}\n");
-    try fixture.refused(fixture.b, "count", 0, "tally", "/w/c.zig:2:19 spells `count`");
+    try fixture.workspace.update(try fixture.c(), "pub fn read(holder: anytype) u32 {\n    return holder.count + holder.total;\n}\n");
+    try fixture.refused(fixture.b, "count", 0, "tally", try fixture.kept("c.zig", ":2:19 spells `count`"));
     const renamed = try fixture.rename(fixture.a, "total", 0, "sum");
     try t.expectEqual(@as(usize, 2), renamed.edits.len);
     for (renamed.edits) |edit| try t.expect(std.meta.eql(edit.file, fixture.a));
@@ -240,6 +252,6 @@ test "a struct literal at a place only a compile types refuses its field's renam
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    try fixture.workspace.update(try fixture.workspace.file("/w/c.zig"), "const b = @import(\"b.zig\");\nvar held: b.Counter = .{ .count = 3 };\n");
-    try fixture.refused(fixture.b, "count", 0, "tally", "/w/c.zig:2:27 spells `count`");
+    try fixture.workspace.update(try fixture.c(), "const b = @import(\"b.zig\");\nvar held: b.Counter = .{ .count = 3 };\n");
+    try fixture.refused(fixture.b, "count", 0, "tally", try fixture.kept("c.zig", ":2:27 spells `count`"));
 }
