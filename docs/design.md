@@ -11,7 +11,7 @@ own.
 
 | Request | Answer | Where it comes from |
 |---|---|---|
-| `textDocument/definition` | The declaration a name or a member access names | glint's binder (`glint.binding.definition`), with no compile |
+| `textDocument/definition` | The declaration a name or a member access names | glint's binder (`glint.binding.definition`), with no compile; a member of a value by `glint.Typed` (`.types = .compiled_or_written`): the compilation's type first, else the container type the source writes, marked `writtenType` |
 | `textDocument/references` | Every name and member access that binds to that declaration | the reference index (below), checked by the binder |
 | `textDocument/publishDiagnostics` | Parse and AstGen errors as you type, then glint's findings | `std.zig.Ast` and `std.zig.AstGen` in-process, then `glint.run` |
 | `textDocument/hover` | The declaration's type from the open module's incremental compile | `glint.Compiled` (the compiled root's DWARF), refreshed after each update |

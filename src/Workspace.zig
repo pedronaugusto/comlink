@@ -502,8 +502,17 @@ pub fn view(self: *Workspace, roots: []const FileId) ViewError!View {
     return .{ .project = project, .files = try order.toOwnedSlice(self.gpa) };
 }
 
-/// A span of a file: where a definition or a reference is.
-pub const Location = struct { file: FileId, start: u32, end: u32 };
+/// A span of a file: where a definition or a reference is. `written`: a member access found it
+/// through a type the source writes (a parameter's, a field's or a variable's), where the
+/// compilation gave none; an editor says so beside the answer.
+pub const Location = struct { file: FileId, start: u32, end: u32, written: bool = false };
+
+/// The project's reader of types for a query: the compilation's first, else the type a
+/// parameter, field or variable writes (`Typed.Types.compiled_or_written`), so a member of
+/// `self` is found in code no compile has reached. Ended with `deinit`.
+fn reader(project: *const glint.Project, a: std.mem.Allocator) glint.Typed {
+    return .{ .project = project, .gpa = a, .types = .compiled_or_written };
+}
 
 /// The token of `tree` the byte offset `at` is in or ends, a name before anything else: a
 /// cursor just past a name is on it, even where the next token starts at once (`x;`).
@@ -537,9 +546,10 @@ fn tokenSpan(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) struct { u
     return .{ start, start + @as(u32, @intCast(tree.tokenSlice(token).len)) };
 }
 
-/// The declaration the name at byte `at` of `id` names, as binding alone finds it: an identifier,
-/// a member access, a declaration's own name, or an `@import` string's file.
-pub fn definition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (ViewError || glint.binding.Error)!?Location {
+/// The declaration the name at byte `at` of `id` names: an identifier, a member access (by
+/// binding, else by its holder's type: `reader`), a declaration's own name, or an `@import`
+/// string's file.
+pub fn definition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (ViewError || glint.Typed.Error)!?Location {
     var projected = try self.view(&.{id});
     defer projected.deinit(self.gpa);
     const project = &projected.project;
@@ -570,21 +580,24 @@ pub fn definition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize)
         return .{ .file = id, .start = span[0], .end = span[1] };
     };
     const node = nodeOf(tree, model, token) orelse return null;
-    const bound = try glint.binding.definition(a, project, here, node);
-    const found = switch (bound) {
+    var types = reader(project, a);
+    defer types.deinit();
+    const sourced = try types.definitionSourced(here, node);
+    const found = switch (sourced.named) {
         .decl => |decl| decl,
         else => return null,
     };
     const owner = project.at(found.file);
     const declared = owner.model.declarations[@backingInt(found.index)];
     const span = tokenSpan(&owner.file.tree, declared.token);
-    return .{ .file = projected.fileOf(found.file), .start = span[0], .end = span[1] };
+    return .{ .file = projected.fileOf(found.file), .start = span[0], .end = span[1], .written = sourced.written };
 }
 
 /// Every place that names the declaration the name at byte `at` of `id` names, the declaration
 /// itself first when `declaration` says so. The reference index gives the places that spell its
-/// name; the binder keeps those that bind to it, so a name that only matches costs one binding.
-pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, declaration: bool) (ViewError || glint.binding.Error)![]const Location {
+/// name; the binder, and the reader of types for a member of a value, keeps those that name it,
+/// so a name that only matches costs one binding.
+pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, declaration: bool) (ViewError || glint.Typed.Error)![]const Location {
     const target = try self.definition(a, id, at) orelse return &.{};
     if (target.start == target.end) return &.{}; // A file, not a declaration.
     const spelling = self.current(target.file).?.parse.source[target.start..target.end];
@@ -602,6 +615,9 @@ pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize,
     var projected = try self.view(candidates.items);
     defer projected.deinit(self.gpa);
     const project = &projected.project;
+    // One reader for every spot: what it learns of one file's types serves the next.
+    var types = reader(project, a);
+    defer types.deinit();
     var out: std.ArrayList(Location) = .empty;
     if (declaration) try out.append(a, target);
     // Each file's member accesses by the token they end at, made once per file.
@@ -619,15 +635,15 @@ pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize,
             if (!found.found_existing) found.value_ptr.* = try memberAccesses(a, tree);
             break :node found.value_ptr.get(spot.token) orelse continue;
         };
-        const bound = try glint.binding.definition(a, project, here, node);
-        const decl = switch (bound) {
+        const sourced = try types.definitionSourced(here, node);
+        const decl = switch (sourced.named) {
             .decl => |each| each,
             else => continue,
         };
         const owner = project.at(decl.file);
         const declared = tokenSpan(&owner.file.tree, owner.model.declarations[@backingInt(decl.index)].token);
         if (!std.meta.eql(projected.fileOf(decl.file), target.file) or declared[0] != target.start) continue;
-        try out.append(a, .{ .file = file_id, .start = span[0], .end = span[1] });
+        try out.append(a, .{ .file = file_id, .start = span[0], .end = span[1], .written = sourced.written });
     }
     return out.items;
 }
@@ -725,4 +741,67 @@ test "references are the names and member accesses that bind to the declaration,
     try workspace.update(a, "pub const x = 1;\n");
     try std.testing.expectEqual(@as(usize, 2), (try workspace.references(arena.allocator(), b, 10, true)).len);
     try std.testing.expectEqual(@as(usize, 1), (try workspace.references(arena.allocator(), b, 10, false)).len);
+}
+
+test "a member of a value the compilation never typed is found through the type its source writes, and says so" {
+    var workspace: Workspace = undefined;
+    try workspace.init(std.testing.allocator, std.testing.io);
+    defer workspace.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = try workspace.file("/w/a.zig");
+    const b = try workspace.file("/w/b.zig");
+    const b_text =
+        \\pub const Index = struct {
+        \\    count: u32 = 0,
+        \\    pub fn update(self: *Index) void {
+        \\        self.count += 1;
+        \\    }
+        \\    pub fn twice(self: *Index) void {
+        \\        self.update();
+        \\        self.update();
+        \\    }
+        \\};
+        \\
+    ;
+    const a_text =
+        \\const b = @import("b.zig");
+        \\fn touch(index: *b.Index) void {
+        \\    index.update();
+        \\}
+        \\fn other(thing: anytype) void {
+        \\    thing.update();
+        \\}
+        \\
+    ;
+    try workspace.update(b, b_text);
+    try workspace.update(a, a_text);
+    const declared = std.mem.find(u8, b_text, "update").?;
+    // `self.update`: the parameter writes `*Index`, so its `update`; the answer says so.
+    const member = (try workspace.definition(arena.allocator(), b, std.mem.find(u8, b_text, "self.update").? + "self.".len)).?;
+    try std.testing.expect(std.meta.eql(member.file, b));
+    try std.testing.expectEqual(declared, member.start);
+    try std.testing.expect(member.written);
+    // Through an import, `index: *b.Index`.
+    const across = (try workspace.definition(arena.allocator(), a, std.mem.find(u8, a_text, "index.update").? + "index.".len)).?;
+    try std.testing.expect(std.meta.eql(across.file, b));
+    try std.testing.expectEqual(declared, across.start);
+    try std.testing.expect(across.written);
+    // An `anytype` parameter writes no type: nothing is guessed.
+    try std.testing.expect(try workspace.definition(arena.allocator(), a, std.mem.find(u8, a_text, "thing.update").? + "thing.".len) == null);
+    // A name binding finds alone needs no written type.
+    const field = (try workspace.definition(arena.allocator(), b, std.mem.find(u8, b_text, "*Index").? + 1)).?;
+    try std.testing.expect(!field.written);
+    // References: the declaration, both `self.update`s and `index.update`, not `thing.update`.
+    const found = try workspace.references(arena.allocator(), b, declared, true);
+    try std.testing.expectEqual(@as(usize, 4), found.len);
+    try std.testing.expect(!found[0].written);
+    var in_a: usize = 0;
+    for (found[1..]) |each| {
+        try std.testing.expect(each.written);
+        if (!std.meta.eql(each.file, a)) continue;
+        in_a += 1;
+        try std.testing.expectEqual(std.mem.find(u8, a_text, "index.update").? + "index.".len, each.start);
+    }
+    try std.testing.expectEqual(@as(usize, 1), in_a);
 }

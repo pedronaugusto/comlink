@@ -87,7 +87,15 @@ pub const ReferenceParams = struct {
     context: struct { includeDeclaration: bool = false } = .{},
 };
 
-pub const Location = struct { uri: []const u8, range: Range };
+/// A place in a document. `writtenType`, comlink's own member, left out unless true: the answer
+/// came through a type the source writes, not one the compilation established (a member of
+/// `self` in code no compile reached), which an editor may show beside it.
+pub const Location = struct {
+    uri: []const u8,
+    range: Range,
+    writtenType: bool = false,
+    pub const strand = .{ .fields = .{ .writtenType = .{ .omit = .default_value } } };
+};
 
 pub const Diagnostic = struct {
     range: Range,
@@ -119,4 +127,15 @@ test "an envelope reads a request, a notification and a reply, each member it la
     try std.testing.expectEqualStrings("{\"x\":[1]}", notification.params.bytes);
     const reply = try strand.json.parseLeaky(Envelope, a, "{\"id\":\"a\",\"result\":null}", parse_options);
     try std.testing.expect(reply.method == null);
+}
+
+test "a location carries writtenType only when a written type gave it" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const range: Range = .{ .start = .{ .line = 1, .character = 2 }, .end = .{ .line = 1, .character = 8 } };
+    try strand.json.write(&out.writer, Location{ .uri = "file:///w/b.zig", .range = range }, .{});
+    try std.testing.expectEqualStrings("{\"uri\":\"file:///w/b.zig\",\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":8}}}", out.written());
+    out.clearRetainingCapacity();
+    try strand.json.write(&out.writer, Location{ .uri = "file:///w/b.zig", .range = range, .writtenType = true }, .{});
+    try std.testing.expectEqualStrings("{\"uri\":\"file:///w/b.zig\",\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":8}},\"writtenType\":true}", out.written());
 }

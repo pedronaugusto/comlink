@@ -305,7 +305,7 @@ fn location(self: *Server, a: std.mem.Allocator, found: Workspace.Location) !pro
     return .{ .uri = try uri.fromPath(a, self.workspace.path(found.file)), .range = .{
         .start = position.position(text, found.start, self.encoding),
         .end = position.position(text, found.end, self.encoding),
-    } };
+    }, .writtenType = found.written };
 }
 
 /// Publishes the parse and AstGen errors of the file's current generation, for the version the

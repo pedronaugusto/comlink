@@ -9,6 +9,10 @@ It answers today:
 - `textDocument/definition`: the declaration a name, a member access or an `@import` names,
   through `std`, relative imports and the build's modules (`zig build --listen=-`);
 - `textDocument/references`: every name and member access that binds to that declaration;
+- members of a value (`self.update`) through the type its source writes: a parameter's, a
+  field's or a variable's container type, where no compile has typed it yet. Such an answer
+  carries `"writtenType": true` beside its `uri` and `range` (an `anytype` or generic
+  parameter writes no type, and gets no answer);
 - diagnostics as you type: parse and AstGen errors, as `zig ast-check` reports them.
 
 ## Install
