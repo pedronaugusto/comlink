@@ -1,5 +1,8 @@
 {
   "compile_step": "check",
+  "suite_args": {
+    "ci": ["-Dtranscripts-optimize=Debug"]
+  },
   "targets": [
     "x86_64-linux-gnu",
     "aarch64-linux-gnu",

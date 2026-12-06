@@ -52,9 +52,9 @@ pub fn dev(b: *std.Build, _: type) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const test_filter = b.option([]const u8, "test-filter", "Select tests by name");
+    const transcripts_optimize = b.option(std.lang.Optimize, "transcripts-optimize", "The mode of the program the transcripts drive, and of their driver: the build's unless given (the ci tier's suite_args give Debug)") orelse optimize;
     const package = b.dependency(name, .{ .target = target, .optimize = optimize });
     const p = package.builder;
-    const module = package.module(name);
     const server = package.artifact(name);
     const tests_module = b.createModule(.{ .root_source_file = p.path("src/comlink.zig"), .target = target, .optimize = optimize });
     addImports(tests_module, p, target, optimize);
@@ -73,18 +73,21 @@ pub fn dev(b: *std.Build, _: type) void {
     });
     const test_step = b.step("test", "Run the tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
-    // The transcripts: the program over pipes, each reply compared byte for byte.
+    // The transcripts: the program over pipes, each reply compared byte for byte. The ci tier
+    // drives it in Debug, every safety check kept for a compile that fits a cold job; the
+    // release and nightly tiers drive it in their legs' modes.
+    const driven = if (transcripts_optimize == optimize) package else b.dependency(name, .{ .target = target, .optimize = transcripts_optimize });
     const transcripts = b.addExecutable(.{ .name = name ++ "-transcripts", .root_module = b.createModule(.{
         .root_source_file = p.path("test/transcripts.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = transcripts_optimize,
         .imports = &.{
-            .{ .name = name, .module = module },
-            .{ .name = "conduit", .module = p.dependency("conduit", .{ .target = target, .optimize = optimize }).module("conduit") },
+            .{ .name = name, .module = driven.module(name) },
+            .{ .name = "conduit", .module = driven.builder.dependency("conduit", .{ .target = target, .optimize = transcripts_optimize }).module("conduit") },
         },
     }) });
     const replay = b.addRunArtifact(transcripts);
-    replay.addArtifactArg2(server, .{});
+    replay.addArtifactArg2(driven.artifact(name), .{});
     replay.addArg(b.graph.zig_exe);
     replay.addArg(zon.version);
     replay.addDirectoryArg2(p.path("test/transcripts"), .{});
