@@ -31,16 +31,44 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `relatedInformation`.
 - `src/input.zig`, the input seam (`glint.json`): the editor's messages, the workspace's and a
   package's files, and the build's protocol and configuration are read there, each to a limit.
-- Compiled types: the package's build stays open over the build protocol (`bay dev --listen=-`
-  for a package with development dependencies, `zig build --listen=-` otherwise; `--bay`
-  names bay), configured for x86_64 Linux and asked for preflight's `preflight-compiled-roots`
-  step with its files watched. Each build's roots, the objects the gate's lint reads, are what
-  definition, references and hover read types from first. A query over a file with unsaved
-  edits, or saved since the last build began, reads the types its source writes; a build that
-  fails keeps the last roots. A package without the step reads written types only.
+- Compiled types: the package's build of preflight's `preflight-compiled-roots` step (`bay dev`
+  for a package with development dependencies, `zig build` otherwise; `--bay` names bay),
+  configured for x86_64 Linux, runs as the session starts and again after each save, one build
+  at a time and the saves made during one asking for one more. Each build's roots, the objects
+  the gate's lint reads, are what definition, references and hover read types from first. A
+  query over a file with unsaved edits, or saved since the running build began, or in a build
+  that failed, reads the types its source writes; a failed build keeps the last roots. A
+  package whose build has no such step reads written types only, and is built no more. Each
+  build is a process of its own, not one watched build session: Zig 0.17's build runner panics
+  when its watch is asked to stop mid-build (Linux) and missed a save's rebuild (Windows).
 - `textDocument/hover`: the declaration's first line, the type the compiled roots give a value
   (else the one its source writes, said with `"writtenType": true`), and its doc comment.
 - `textDocument/didSave` (`textDocumentSync.save`): a save is what the next build compiles.
+- `textDocument/completion`: the members of a value or type after `.` (by the compiled roots'
+  type, else the one its source writes), an enum literal's tags by its place's type, the
+  declarations in scope, and the files and modules an `@import` string may name, each with its
+  declaration's first line and doc comment. The text is completed at the cursor until it
+  parses, so a name half written, or a `.` with nothing after it, is offered for.
+- `textDocument/rename` and `textDocument/prepareRename`: the declaration and every place
+  `references` finds, across the project's files. A rename that could leave a use behind or
+  write code Zig refuses is refused with where and why (RequestFailed): a declaration outside
+  the project, a file spelling the name that does not parse, a new name that is no identifier,
+  a primitive or `_`, a declaration it would collide with or shadow, and, for a container's
+  member, a place spelling it as a member that no type places.
+- `textDocument/references` and `textDocument/definition` read a struct literal's field
+  (`.{ .count = 1 }`) and an enum literal (`.slow`) by the type of their place, or the type the
+  literal writes.
+- `textDocument/formatting`: the document as `zig fmt` writes it, byte for byte, rendered
+  in-process by the same `std.zig.Ast.render`, replacing only the lines that differ (a line
+  diff), so the cursor and folds elsewhere stay put. A document that does not parse is left as
+  it is.
+- `textDocument/codeAction`: a glint finding's fix as a quick fix. The fix rides on the
+  published diagnostic as its `data`, with the version linted, and is offered only while the
+  document is still that version.
+- Editors: a VS Code extension (`editors/vscode`) that only starts `comlink` (from
+  `comlink.path` or `PATH`; `comlink.zig` and `comlink.bay` pass `--zig` and `--bay`), and the
+  configuration for Neovim, Helix, Zed and Emacs (eglot) in `editors/README.md`, each marked
+  checked against comlink or not.
 
 ### Fixed
 

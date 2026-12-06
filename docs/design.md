@@ -7,7 +7,7 @@ every table. One binary, `comlink`, speaks the Language Server Protocol (3.17) o
 and stdout. Every editor runs that same binary through a thin client with no logic of its
 own.
 
-## What v1 answers
+## What it answers
 
 | Request | Answer | Where it comes from |
 |---|---|---|
@@ -297,8 +297,9 @@ There is one binary, and a client per editor that only launches it:
 - **VS Code:** an extension in `editors/vscode`. It is a launcher on
   `vscode-languageclient`, the JavaScript VS Code requires and nothing more. It is published
   to the Marketplace and Open VSX only on the owner's word.
-- **Neovim, Helix and Zed:** configs documented in the README. A Zed extension is Rust/WASM,
-  so it comes later, and only if wanted.
+- **Neovim, Helix, Zed and Emacs (eglot):** configurations in `editors/README.md`, each marked
+  checked against comlink or not. Zed takes comlink as its Zig extension's server binary; a Zed
+  extension of comlink's own is Rust/WASM, so it comes later, and only if wanted.
 
 ## Tests
 
@@ -346,7 +347,13 @@ Each change lands in its own package, on its own branch, through its owner:
 
 ## Next
 
-- **Unsaved buffers in types.** comlink would point the compiled roots' build at a mirror of the
-  package in its own cache, writing each open document's buffer there, so types follow typing and
-  not only saving.
-- **Incremental builds** once glint reads the incremental linker's DWARF (above).
+- **Types while typing, through incremental builds.** Once glint reads the incremental linker's
+  DWARF (above), comlink keeps the compiler's own server open (`zig build-obj --listen=-`,
+  `std.zig.Server`) and gives it each open document's unsaved text, so an edit's build, like a
+  save's, takes milliseconds and types follow typing. Until then a build is whole (22 s on warp),
+  so a build at each pause in typing, or a mirror of the package to build unsaved text in, would
+  be a full rebuild at every pause: not done.
+- **Written types at a variable's place** (glint): `placeType` reads a variable's place from the
+  compilation alone, so before the compiled roots build a field rename meeting
+  `var x: T = .{ .f = 1 }` is refused and `const m: Mode = .` completes nothing. glint reading
+  the type the variable writes lifts both.
