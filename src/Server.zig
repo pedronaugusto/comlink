@@ -62,7 +62,7 @@ pub const Event = union(enum) {
 
 /// A request answered from the workspace by a task, or an open document's lint, which no one
 /// asked and which runs only when no request waits.
-pub const Query = enum { definition, references, hover, lint };
+pub const Query = enum { definition, references, hover, completion, lint };
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
 /// lint's id and params empty, its document `file`.
@@ -445,6 +445,8 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .references
     else if (std.mem.eql(u8, method, "textDocument/hover"))
         .hover
+    else if (std.mem.eql(u8, method, "textDocument/completion"))
+        .completion
     else
         return self.fail(a, id, .method_not_found, method);
     var pending: Pending = .{ .id = try self.gpa.dupe(u8, id.bytes), .query = query, .params = undefined };
@@ -557,6 +559,15 @@ fn compose(self: *Server, pending: Pending) Answer {
             const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.parse_options) catch
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
             const found = self.hover(a, given) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |halt| return halt,
+                else => return self.encode(failure(id, .internal_error, @errorName(err))),
+            };
+            return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
+        },
+        .completion => {
+            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.parse_options) catch
+                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
+            const found = self.completion(a, given) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
                 else => return self.encode(failure(id, .internal_error, @errorName(err))),
             };
@@ -932,6 +943,36 @@ fn hover(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositi
         .start = position.position(text, found.start, self.encoding),
         .end = position.position(text, found.end, self.encoding),
     }, .writtenType = found.written };
+}
+
+fn completion(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !?protocol.CompletionList {
+    const id = try self.document(a, given.textDocument.uri) orelse return null;
+    if (!try self.workspace.ensureRead(id)) return null;
+    const text = self.workspace.current(id).?.parse.source;
+    const at = position.offset(text, given.position, self.encoding);
+    const found = try self.workspace.completion(a, id, at) orelse return null;
+    const range: protocol.Range = .{
+        .start = position.position(text, found.start, self.encoding),
+        .end = position.position(text, found.end, self.encoding),
+    };
+    const items = try a.alloc(protocol.CompletionItem, found.items.len);
+    for (items, found.items) |*item, offered| item.* = .{
+        .label = offered.label,
+        .kind = switch (offered.kind) {
+            .function => 3,
+            .field => 5,
+            .variable => 6,
+            .module => 9,
+            .file => 17,
+            .enum_member => 20,
+            .constant => 21,
+            .type => 22,
+        },
+        .detail = offered.detail,
+        .documentation = if (offered.documentation) |text_of| .{ .value = text_of } else null,
+        .textEdit = .{ .range = range, .newText = offered.label },
+    };
+    return .{ .items = items, .writtenType = found.written };
 }
 
 fn location(self: *Server, a: std.mem.Allocator, found: Workspace.Location) !protocol.Location {

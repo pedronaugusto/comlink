@@ -1,6 +1,6 @@
 # Navigation across the fixtures' files and into Zig's library, each document open.
 > {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"rootUri":"$ROOT/basic","capabilities":{"general":{"positionEncodings":["utf-8"]}}}}
-< {"jsonrpc":"2.0","id":0,"result":{"capabilities":{"positionEncoding":"utf-8","textDocumentSync":{"openClose":true,"change":2,"save":true},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true},"serverInfo":{"name":"comlink","version":"$VERSION"}}}
+< {"jsonrpc":"2.0","id":0,"result":{"capabilities":{"positionEncoding":"utf-8","textDocumentSync":{"openClose":true,"change":2,"save":true},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".","\"","/"]}},"serverInfo":{"name":"comlink","version":"$VERSION"}}}
 > {"jsonrpc":"2.0","method":"initialized","params":{}}
 > {"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"$ROOT/basic/a.zig","languageId":"zig","version":1,"text":"const std = @import(\"std\");\nconst b = @import(\"b.zig\");\n\npub fn main() void {\n    var counter: b.Counter = .{ .count = b.start };\n    counter.bump();\n    std.debug.assert(counter.count == 2);\n}\n"}}}
 < {"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"$ROOT/basic/a.zig","version":1,"diagnostics":[]}}
@@ -28,6 +28,9 @@
 < {"jsonrpc":"2.0","id":8,"result":{"contents":{"kind":"markdown","value":"```zig\nvar counter: b.Counter = .{ .count = b.start }\n```\n\n`Counter`"},"range":{"start":{"line":5,"character":4},"end":{"line":5,"character":11}},"writtenType":true}}
 > {"jsonrpc":"2.0","id":9,"method":"textDocument/hover","params":{"textDocument":{"uri":"$ROOT/basic/a.zig"},"position":{"line":5,"character":13}}}
 < {"jsonrpc":"2.0","id":9,"result":{"contents":{"kind":"markdown","value":"```zig\npub fn bump(self: *Counter) void\n```"},"range":{"start":{"line":5,"character":12},"end":{"line":5,"character":16}},"writtenType":true}}
+# Completion: a member after the dot, by the variable's written type, each replacing the name written.
+> {"jsonrpc":"2.0","id":10,"method":"textDocument/completion","params":{"textDocument":{"uri":"$ROOT/basic/a.zig"},"position":{"line":5,"character":12}}}
+< {"jsonrpc":"2.0","id":10,"result":{"isIncomplete":false,"items":[{"label":"count","kind":5,"detail":"count: u32 = 0","textEdit":{"range":{"start":{"line":5,"character":12},"end":{"line":5,"character":16}},"newText":"count"}},{"label":"bump","kind":3,"detail":"pub fn bump(self: *Counter) void","textEdit":{"range":{"start":{"line":5,"character":12},"end":{"line":5,"character":16}},"newText":"bump"}}],"writtenType":true}}
 > {"jsonrpc":"2.0","id":7,"method":"shutdown"}
 < {"jsonrpc":"2.0","id":7,"result":null}
 > {"jsonrpc":"2.0","method":"exit"}

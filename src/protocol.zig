@@ -62,6 +62,8 @@ pub const InitializeResult = struct {
         definitionProvider: bool = true,
         referencesProvider: bool = true,
         hoverProvider: bool = true,
+        /// A member after `.`, an `@import` string's file as it opens and after each `/`.
+        completionProvider: struct { triggerCharacters: []const []const u8 = &.{ ".", "\"", "/" } } = .{},
     },
     serverInfo: struct { name: []const u8, version: []const u8 },
 };
@@ -112,6 +114,32 @@ pub const Hover = struct {
     pub const strand = .{ .fields = .{ .writtenType = .{ .omit = .default_value } } };
 };
 
+/// Text that replaces a range.
+pub const TextEdit = struct { range: Range, newText: []const u8 };
+
+/// `textDocument/completion`'s answer: the names that may be written, each replacing the name
+/// being written (`textEdit`). `writtenType` as a `Location`'s: a holder's type came from what
+/// the source writes, not the compilation.
+pub const CompletionList = struct {
+    isIncomplete: bool = false,
+    items: []const CompletionItem,
+    writtenType: bool = false,
+    pub const strand = .{ .fields = .{ .writtenType = .{ .omit = .default_value } } };
+};
+
+/// One name offered: its LSP kind, its declaration's first line (`detail`) and its doc comment
+/// (`documentation`, markdown), where it has them.
+pub const CompletionItem = struct {
+    label: []const u8,
+    /// LSP's CompletionItemKind: 3 function, 5 field, 6 variable, 9 module, 17 file, 20 enum
+    /// member, 21 constant, 22 struct (any type).
+    kind: u8,
+    detail: ?[]const u8 = null,
+    documentation: ?struct { kind: []const u8 = "markdown", value: []const u8 } = null,
+    textEdit: TextEdit,
+    pub const strand = .{ .fields = .{ .detail = .{ .omit = .null_value }, .documentation = .{ .omit = .null_value } } };
+};
+
 pub const Diagnostic = struct {
     range: Range,
     /// 1 error, 2 warning, 3 information, 4 hint.
@@ -137,7 +165,7 @@ pub const PublishDiagnosticsParams = struct {
 };
 
 /// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
-const outgoing = .{ Location, Hover, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
+const outgoing = .{ Location, Hover, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
 
 /// How strand reads every body: an editor sends members comlink never reads.
 pub const parse_options: strand.json.ParseOptions = .{ .ignore_unknown_fields = true };
