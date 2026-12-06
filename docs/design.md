@@ -250,8 +250,11 @@ indentation stripped from every line or every seventh.
 A glint finding with a fix (`Report.Edit`: a span and its replacement, Z034's two parentheses
 being two edits) is offered as a quick fix on its range, with its edits as a `WorkspaceEdit`.
 Overlapping edits keep the first, as `glint.Fix.apply` does. A finding without a fix offers
-nothing. Each action is tied to the generation the finding was made for, and an action for an
-older generation isn't offered.
+nothing. The edits ride on the published diagnostic as its `data` (`Diagnostic.Fix`), with the
+document version the lint read; `textDocument/codeAction` reads them back from the diagnostics
+the editor sends, so the server keeps no fixes. A fix for a version the document has moved past
+isn't offered: its positions hold only in the text it was made for. A diagnostic of a shape
+comlink doesn't write (another server's) is passed over.
 
 ## The protocol
 
