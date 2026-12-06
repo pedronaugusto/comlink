@@ -53,6 +53,8 @@ pub fn dev(b: *std.Build, tools: type) void {
     const server = package.artifact(name);
     const tests_module = b.createModule(.{ .root_source_file = p.path("src/comlink.zig"), .target = target, .optimize = optimize });
     addImports(tests_module, p, target, optimize);
+    // The dispatcher's schedules are explored on shakedown's simulated `Io`.
+    tests_module.addImport("shakedown", b.dependency("shakedown", .{ .target = target, .optimize = optimize }).module("shakedown"));
     const tests = b.addTest(.{
         .name = name ++ "-tests",
         .filters = if (test_filter) |filter| &.{filter} else &.{},

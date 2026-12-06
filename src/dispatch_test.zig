@@ -1,0 +1,184 @@
+//! The dispatcher's interleavings under shakedown's simulated `Io`: a session of queries, a
+//! cancel and an edit, run in every schedule a bounded search reaches (two preemptions, CHESS's
+//! bound), each schedule one seed. A lost wake shows as a deadlock or a reply that never comes,
+//! a late or doubled reply as a reply out of place: a failing seed, not a timing.
+const std = @import("std");
+const shakedown = @import("shakedown");
+const Server = @import("Server.zig");
+const rpc = @import("rpc.zig");
+const Io = std.Io;
+const t = std.testing;
+
+/// What may answer each request of the session: a query asked before the edit is answered on the
+/// first text or refused, one asked after it on the second text alone.
+const Expected = struct {
+    id: []const u8,
+    /// Replies this request may get, each a whole body.
+    allowed: []const []const u8,
+    /// What each allowed reply means: a point the search must reach in some schedule.
+    meaning: []const []const u8,
+};
+
+const first = "const x = 1;\\nconst y = x;\\n";
+const second = "const zz = 2;\\nconst w = zz;\\n";
+const uri = "file:///w/a.zig";
+
+fn request(comptime id: []const u8, comptime method: []const u8, comptime params: []const u8) []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ ",\"method\":\"" ++ method ++ "\",\"params\":" ++ params ++ "}";
+}
+
+fn notification(comptime method: []const u8, comptime params: []const u8) []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method ++ "\",\"params\":" ++ params ++ "}";
+}
+
+/// `y`'s use (line 1, character 10): `x` on the first text, `zz` on the second.
+const at_use = "{\"textDocument\":{\"uri\":\"" ++ uri ++ "\"},\"position\":{\"line\":1,\"character\":10}}";
+
+fn found(comptime id: []const u8, comptime end: []const u8) []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ ",\"result\":{\"uri\":\"" ++ uri ++ "\",\"range\":{\"start\":{\"line\":0,\"character\":6},\"end\":{\"line\":0,\"character\":" ++ end ++ "}}}}";
+}
+
+fn refused(comptime id: []const u8, comptime code: []const u8, comptime message: []const u8) []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ ",\"error\":{\"code\":" ++ code ++ ",\"message\":\"" ++ message ++ "\"}}";
+}
+
+const cancelled = "the request was cancelled";
+const modified = "the document changed before the answer";
+
+/// The session, in the order the editor sends it.
+const asked = [_][]const u8{
+    request("0", "initialize", "{\"capabilities\":{}}"),
+    notification("textDocument/didOpen", "{\"textDocument\":{\"uri\":\"" ++ uri ++ "\",\"languageId\":\"zig\",\"version\":1,\"text\":\"" ++ first ++ "\"}}"),
+    request("1", "textDocument/definition", at_use),
+    notification("$/cancelRequest", "{\"id\":1}"),
+    request("2", "textDocument/definition", at_use),
+    request("4", "textDocument/references", "{\"textDocument\":{\"uri\":\"" ++ uri ++ "\"},\"position\":{\"line\":0,\"character\":6},\"context\":{\"includeDeclaration\":false}}"),
+    notification("textDocument/didChange", "{\"textDocument\":{\"uri\":\"" ++ uri ++ "\",\"version\":2},\"contentChanges\":[{\"text\":\"" ++ second ++ "\"}]}"),
+    request("3", "textDocument/definition", at_use),
+};
+
+const expected = [_]Expected{
+    // Cancelled before the edit is read: its answer, or RequestCancelled.
+    .{ .id = "1", .allowed = &.{ found("1", "7"), refused("1", "-32800", cancelled) }, .meaning = &.{ "1 answered before its cancel", "1 cancelled" } },
+    // Asked before the edit: on the first text, or ContentModified.
+    .{ .id = "2", .allowed = &.{ found("2", "7"), refused("2", "-32801", modified) }, .meaning = &.{ "2 answered before the edit", "2 refused by the edit" } },
+    .{ .id = "4", .allowed = &.{ "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":[{\"uri\":\"" ++ uri ++ "\",\"range\":{\"start\":{\"line\":1,\"character\":10},\"end\":{\"line\":1,\"character\":11}}}]}", refused("4", "-32801", modified) }, .meaning = &.{ "4 answered before the edit", "4 refused by the edit" } },
+    // Asked after the edit: on the second text, always.
+    .{ .id = "3", .allowed = &.{found("3", "8")}, .meaning = &.{"3 answered on the new text"} },
+};
+
+const shutdown_reply = "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":null}";
+
+const Session = struct {
+    server: Server = undefined,
+    out: Io.Writer.Allocating,
+    storage: [64]Server.Event = undefined,
+    status: ?u8 = null,
+    /// Whether the editor waits before its edit, so the queries asked before it may end first.
+    pause: bool,
+
+    /// The editor: every message of the session, then a wait for an answer to every query,
+    /// then shutdown and exit.
+    fn drive(s: *Session, io: Io) !void {
+        try s.server.init(t.allocator, io, &s.out.writer, .{});
+        defer s.server.deinit();
+        s.server.events = .init(&s.storage);
+        var serving = try io.concurrent(Server.serve, .{&s.server});
+        errdefer _ = serving.cancel(io) catch 0;
+        for (asked) |message| {
+            if (s.pause and std.mem.find(u8, message, "didChange") != null) try io.sleep(.fromMilliseconds(1), .awake);
+            try s.put(io, message);
+        }
+        // Every query is answered without a shutdown pushing it: one that is not, after a
+        // simulated second, was lost.
+        var waited: usize = 0;
+        while (!s.answeredAll()) : (waited += 1) {
+            if (waited == 1000) return error.ReplyNeverCame;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        try s.put(io, request("99", "shutdown", "null"));
+        try s.put(io, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}");
+        s.status = try serving.await(io);
+    }
+
+    fn put(s: *Session, io: Io, message: []const u8) !void {
+        try s.server.events.putOne(io, .{ .message = try t.allocator.dupe(u8, message) });
+    }
+
+    fn answeredAll(s: *Session) bool {
+        var input: Io.Reader = .fixed(s.out.written());
+        var count: usize = 0;
+        while (rpc.read(&input, t.allocator)) |body| {
+            defer t.allocator.free(body);
+            const id = idOf(body) orelse continue;
+            for (expected) |each| {
+                if (std.mem.eql(u8, id, each.id)) count += 1;
+            }
+        } else |_| {}
+        return count >= expected.len;
+    }
+};
+
+/// The id a reply's body names.
+fn idOf(body: []const u8) ?[]const u8 {
+    const key = "\"id\":";
+    const start = (std.mem.find(u8, body, key) orelse return null) + key.len;
+    const end = std.mem.findAnyPos(u8, body, start, ",}") orelse return null;
+    return body[start..end];
+}
+
+/// One schedule: the session runs to its end, and every reply is one its request allows, once,
+/// before the shutdown's reply, which comes last.
+fn schedule(_: void, c: *shakedown.Case) !void {
+    // An editor that sends at once, or one that waits before its edit: the search makes both.
+    const pause = c.source.belowIndex(2) == 1;
+    const sim = try c.sim(.{});
+    var session: Session = .{ .out = .init(t.allocator), .pause = pause };
+    defer session.out.deinit();
+    switch (sim.run(Session.drive, .{ &session, sim.io() })) {
+        .finished => {},
+        .failed => |err| return err,
+        else => return error.SessionDidNotEnd,
+    }
+    try t.expectEqual(@as(?u8, 0), session.status);
+    var input: Io.Reader = .fixed(session.out.written());
+    var seen: [expected.len]bool = @splat(false);
+    var shut = false;
+    while (rpc.read(&input, t.allocator)) |body| {
+        defer t.allocator.free(body);
+        if (shut) return error.ReplyAfterShutdown;
+        const id = idOf(body) orelse continue; // A notification: diagnostics.
+        if (std.mem.eql(u8, id, "0")) continue;
+        if (std.mem.eql(u8, id, "99")) {
+            try t.expectEqualStrings(shutdown_reply, body);
+            shut = true;
+            continue;
+        }
+        const at = for (expected, 0..) |each, index| {
+            if (std.mem.eql(u8, each.id, id)) break index;
+        } else return error.ReplyToNothingAsked;
+        if (seen[at]) return error.ReplyTwice;
+        seen[at] = true;
+        for (expected[at].allowed, expected[at].meaning) |allowed, meaning| {
+            if (std.mem.eql(u8, allowed, body)) break c.reached(meaning);
+        } else {
+            std.debug.print("request {s} answered {s}\n", .{ id, body });
+            return error.AnswerNotAllowed;
+        }
+    } else |_| {}
+    try t.expect(shut);
+    for (seen) |each| try t.expect(each);
+}
+
+/// Every answer a query may get, each reached by some schedule: the search spans the orders
+/// that matter, not only the one a quiet machine runs.
+const meanings = blk: {
+    var all: []const []const u8 = &.{};
+    for (expected) |each| all = all ++ each.meaning;
+    break :blk all;
+};
+
+test "every schedule of a session with a cancel and an edit answers each query once, as its place in the session allows" {
+    const result = try shakedown.explore(t.allocator, {}, schedule, .{ .preemptions = 2, .reach = meanings });
+    try t.expect(result.complete);
+}

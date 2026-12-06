@@ -26,7 +26,7 @@ pub const Options = struct {
 
 /// What the dispatcher takes, in the order it arrived: the editor's messages from the reader
 /// task, and the build's modules from the configuring task.
-const Event = union(enum) {
+pub const Event = union(enum) {
     /// A message's body, on the server's allocator.
     message: []u8,
     /// The stream ended, or its framing was lost (the error).
@@ -107,6 +107,12 @@ pub fn run(self: *Server, input: *std.Io.Reader) !u8 {
     var reading = try self.io.concurrent(readMessages, .{ self, input });
     defer self.drain();
     defer reading.cancel(self.io);
+    return self.serve();
+}
+
+/// The dispatcher's loop: each event from `events` in order until the session ends, and the
+/// status the process ends with. `run` feeds it from stdin; a test may feed it itself.
+pub fn serve(self: *Server) !u8 {
     defer if (self.configuring) |*task| task.cancel(self.io);
     defer self.abandon();
     var arena: std.heap.ArenaAllocator = .init(self.gpa);

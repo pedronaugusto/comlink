@@ -22,4 +22,5 @@ pub const Server = @import("Server.zig");
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("dispatch_test.zig");
 }
