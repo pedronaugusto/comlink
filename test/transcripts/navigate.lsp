@@ -1,6 +1,6 @@
 # Navigation across the fixtures' files and into Zig's library, each document open.
 > {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"rootUri":"$ROOT/basic","capabilities":{"general":{"positionEncodings":["utf-8"]}}}}
-< {"jsonrpc":"2.0","id":0,"result":{"capabilities":{"positionEncoding":"utf-8","textDocumentSync":{"openClose":true,"change":2,"save":true},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".","\"","/"]},"renameProvider":{"prepareProvider":true}},"serverInfo":{"name":"comlink","version":"$VERSION"}}}
+< {"jsonrpc":"2.0","id":0,"result":{"capabilities":{"positionEncoding":"utf-8","textDocumentSync":{"openClose":true,"change":2,"save":true},"definitionProvider":true,"referencesProvider":true,"hoverProvider":true,"completionProvider":{"triggerCharacters":[".","\"","/"]},"renameProvider":{"prepareProvider":true},"documentFormattingProvider":true},"serverInfo":{"name":"comlink","version":"$VERSION"}}}
 > {"jsonrpc":"2.0","method":"initialized","params":{}}
 > {"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"$ROOT/basic/a.zig","languageId":"zig","version":1,"text":"const std = @import(\"std\");\nconst b = @import(\"b.zig\");\n\npub fn main() void {\n    var counter: b.Counter = .{ .count = b.start };\n    counter.bump();\n    std.debug.assert(counter.count == 2);\n}\n"}}}
 < {"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"$ROOT/basic/a.zig","version":1,"diagnostics":[]}}
@@ -38,6 +38,11 @@
 < {"jsonrpc":"2.0","id":13,"result":{"changes":{"$ROOT/basic/b.zig":[{"range":{"start":{"line":0,"character":10},"end":{"line":0,"character":17}},"newText":"Tally"},{"range":{"start":{"line":3,"character":23},"end":{"line":3,"character":30}},"newText":"Tally"}],"$ROOT/basic/a.zig":[{"range":{"start":{"line":4,"character":19},"end":{"line":4,"character":26}},"newText":"Tally"}]}}}
 > {"jsonrpc":"2.0","id":14,"method":"textDocument/rename","params":{"textDocument":{"uri":"$ROOT/basic/a.zig"},"position":{"line":4,"character":20},"newName":"u8"}}
 < {"jsonrpc":"2.0","id":14,"error":{"code":-32803,"message":"`u8` is no name Zig takes for a declaration"}}
+# Formatting: a document as zig fmt writes it, by its lines that differ.
+> {"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"$ROOT/basic/loose.zig","languageId":"zig","version":1,"text":"pub fn f()   void {}\n\npub const g=1;\n"}}}
+< {"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"$ROOT/basic/loose.zig","version":1,"diagnostics":[]}}
+> {"jsonrpc":"2.0","id":15,"method":"textDocument/formatting","params":{"textDocument":{"uri":"$ROOT/basic/loose.zig"},"options":{"tabSize":4,"insertSpaces":true}}}
+< {"jsonrpc":"2.0","id":15,"result":[{"range":{"start":{"line":0,"character":0},"end":{"line":1,"character":0}},"newText":"pub fn f() void {}\n"},{"range":{"start":{"line":2,"character":0},"end":{"line":3,"character":0}},"newText":"pub const g = 1;\n"}]}
 > {"jsonrpc":"2.0","id":7,"method":"shutdown"}
 < {"jsonrpc":"2.0","id":7,"result":null}
 > {"jsonrpc":"2.0","method":"exit"}
