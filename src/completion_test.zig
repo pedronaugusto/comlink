@@ -92,7 +92,7 @@ test "a member access with no member yet offers the value's fields and functions
     try t.expectEqual(at, found.end);
     const sum = found.items[2];
     try t.expectEqual(Workspace.Completion.Kind.function, sum.kind);
-    try t.expectEqualStrings("pub fn sum(p: Point) i32 {", sum.detail.?);
+    try t.expectEqualStrings("pub fn sum(p: Point) i32", sum.detail.?);
     try t.expectEqualStrings("Both coordinates added.", sum.documentation.?);
     try t.expectEqual(Workspace.Completion.Kind.field, found.items[0].kind);
 }
