@@ -199,6 +199,24 @@ test "a declaration outside the project is refused" {
     try t.expectEqual([2]u32{ @intCast(std.mem.find(u8, a_text, "counter.count").? + 8), @intCast(std.mem.find(u8, a_text, "counter.count").? + 13) }, allowed.name);
 }
 
+test "a project's root spelled otherwise than its files' paths holds them: a rename there is no rename outside it" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const at = std.mem.find(u8, b_text, "count").?;
+    for ([_][]const u8{ "/w/", "/w/.", "/w/./", "/x/../w" }) |root| {
+        switch ((try fixture.workspace.rename(a, fixture.b, at, "tally", root)).?) {
+            .edits => |edits| try t.expectEqual(@as(usize, 5), edits.len),
+            .refused => |why| {
+                std.debug.print("{s}: refused for \"{s}\"\n", .{ root, why });
+                return error.TestUnexpectedResult;
+            },
+        }
+        try t.expect((try fixture.workspace.renaming(a, fixture.b, at, root)).? == .name);
+    }
+}
+
 test "a file that spells the name and does not parse refuses the rename" {
     var fixture: Fixture = undefined;
     try fixture.init();

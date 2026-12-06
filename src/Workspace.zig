@@ -4,6 +4,7 @@
 //! Queries (definition, references) build a `glint.Project` over the parses they reach: a view
 //! made of lookups in the store, never a re-parse.
 const std = @import("std");
+const builtin = @import("builtin");
 const aegis = @import("aegis");
 const glint = @import("glint");
 const gantry = @import("gantry");
@@ -173,7 +174,25 @@ pub fn find(self: *Workspace, file_path: []const u8) std.mem.Allocator.Error!?Fi
 /// `C:\x\a.zig` from an import on Windows, or `/w/./a.zig` and `/w/a.zig` anywhere, name one
 /// file. Every path the workspace takes in comes through `file`.
 fn canonical(a: std.mem.Allocator, file_path: []const u8) std.mem.Allocator.Error![]u8 {
-    return std.Io.Dir.path.resolveAlloc(a, &.{file_path});
+    return canonicalIn(host, a, file_path);
+}
+
+/// How a system spells paths: Windows takes `\` and `/` and a drive letter in either case.
+const Style = enum { posix, windows };
+const host: Style = if (builtin.target.os.tag == .windows) .windows else .posix;
+
+fn canonicalIn(style: Style, a: std.mem.Allocator, file_path: []const u8) std.mem.Allocator.Error![]u8 {
+    return switch (style) {
+        .posix => std.Io.Dir.path.resolveAllocPosix(a, &.{file_path}),
+        .windows => std.Io.Dir.path.resolveAllocWindows(a, &.{file_path}),
+    };
+}
+
+/// The project's root in the spelling its files are kept in (`canonical`), so a root from
+/// initialize's URI (`D:/w`) holds the files an import names (`D:\w\b.zig`). No root ("")
+/// stays none.
+fn projectRoot(a: std.mem.Allocator, given: []const u8) std.mem.Allocator.Error![]const u8 {
+    return if (given.len == 0) given else canonical(a, given);
 }
 
 /// The record of a file comlink knows of.
@@ -416,7 +435,9 @@ pub fn configure(self: *Workspace, modules: []const Module) (std.mem.Allocator.E
 /// Reads the project's own files, from each module root under `project_root` through their
 /// imports, so each knows its module; then every file read before resolves its imports again
 /// with the modules known. A dependency's files are read only as a query reaches them.
-pub fn indexProject(self: *Workspace, project_root: []const u8) ReadError!void {
+pub fn indexProject(self: *Workspace, given_root: []const u8) ReadError!void {
+    const project_root = try projectRoot(self.gpa, given_root);
+    defer if (project_root.ptr != given_root.ptr) self.gpa.free(project_root);
     var pending: std.ArrayList(FileId) = .empty;
     defer pending.deinit(self.gpa);
     var seen: std.AutoHashMapUnmanaged(FileId, void) = .empty;
@@ -441,12 +462,26 @@ pub fn indexProject(self: *Workspace, project_root: []const u8) ReadError!void {
 }
 
 /// Whether `file_path` is the project's own: under its root, outside the copies of its
-/// dependencies (`zig-pkg`) and its caches.
+/// dependencies (`zig-pkg`) and its caches. Both paths are canonical (`projectRoot`, `file`).
 fn within(project_root: []const u8, file_path: []const u8) bool {
+    return withinIn(host, project_root, file_path);
+}
+
+fn withinIn(style: Style, project_root: []const u8, file_path: []const u8) bool {
+    const separators = switch (style) {
+        .posix => "/",
+        .windows => "\\/",
+    };
     if (!std.mem.startsWith(u8, file_path, project_root)) return false;
     const rest = file_path[project_root.len..];
-    if (rest.len == 0 or !std.Io.Dir.path.isSep(rest[0])) return false;
-    return std.mem.find(u8, rest, "/zig-pkg/") == null and std.mem.find(u8, rest, "/.zig-cache/") == null;
+    // A root that ends in its separator (`/`, `D:\`) holds what follows it whole.
+    const rooted = project_root.len > 0 and std.mem.findScalar(u8, separators, project_root[project_root.len - 1]) != null;
+    if (rest.len == 0 or (!rooted and std.mem.findScalar(u8, separators, rest[0]) == null)) return false;
+    var parts = std.mem.tokenizeAny(u8, rest, separators);
+    while (parts.next()) |part| {
+        if (std.mem.eql(u8, part, "zig-pkg") or std.mem.eql(u8, part, ".zig-cache")) return false;
+    }
+    return true;
 }
 
 /// Each import of the file's current generation resolved as the modules now say.
@@ -1189,7 +1224,7 @@ pub fn renaming(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, p
 /// Why the declaration at `target` may not be renamed whatever the new name, if it may not.
 fn refusal(self: *Workspace, a: std.mem.Allocator, target: Location, project_root: []const u8) std.mem.Allocator.Error!?[]const u8 {
     if (target.start == target.end) return "an @import's file is renamed by moving the file";
-    if (!within(project_root, self.path(target.file)))
+    if (!within(try projectRoot(a, project_root), self.path(target.file)))
         return try a.print("it is declared in {s}, outside the project", .{self.path(target.file)});
     const spelling = self.current(target.file).?.parse.source[target.start..target.end];
     // A file that does not parse binds no name for certain: a use there could be left behind.
@@ -1434,4 +1469,32 @@ test "every spelling of a path names one file: an editor's URI and an import's r
     const found = (try workspace.definition(arena.allocator(), a, std.mem.find(u8, a_text, "b.y").? + 2)).?;
     try std.testing.expect(std.meta.eql(found.file, b));
     try std.testing.expectEqualStrings("y", b_text[found.start..found.end]);
+}
+
+test "a project holds its files however the root and the file spell the path: Windows's separators and drive letter, a root ending in its separator" {
+    const a = std.testing.allocator;
+    const root = try canonicalIn(.windows, a, "d:/a/comlink/test/fixtures/basic");
+    defer a.free(root);
+    const cases = [_]struct { []const u8, bool }{
+        .{ "D:\\a\\comlink\\test\\fixtures\\basic\\b.zig", true },
+        .{ "d:/a/comlink/test/fixtures/basic/sub/c.zig", true },
+        .{ "D:\\a\\comlink\\test\\fixtures\\basicx\\b.zig", false },
+        .{ "D:\\a\\comlink\\test\\fixtures\\basic\\zig-pkg\\dep\\x.zig", false },
+        .{ "d:/a/comlink/test/fixtures/basic/.zig-cache/o/x.zig", false },
+        .{ "C:\\a\\comlink\\test\\fixtures\\basic\\b.zig", false },
+    };
+    for (cases) |case| {
+        const held = try canonicalIn(.windows, a, case[0]);
+        defer a.free(held);
+        std.testing.expectEqual(case[1], withinIn(.windows, root, held)) catch |err| {
+            std.debug.print("{s} under {s}\n", .{ held, root });
+            return err;
+        };
+    }
+    const drive = try canonicalIn(.windows, a, "d:/");
+    defer a.free(drive);
+    try std.testing.expect(withinIn(.windows, drive, "D:\\b.zig"));
+    try std.testing.expect(withinIn(.posix, "/", "/w/b.zig"));
+    try std.testing.expect(!withinIn(.posix, "/w", "/w/zig-pkg/dep/x.zig"));
+    try std.testing.expect(withinIn(.posix, "/w", "/w/zig-pkgs/x.zig"));
 }
