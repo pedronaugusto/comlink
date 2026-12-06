@@ -32,4 +32,5 @@ test {
     _ = @import("index_test.zig");
     _ = @import("request_fuzz_test.zig");
     _ = @import("compiling_test.zig");
+    _ = @import("completion_test.zig");
 }
