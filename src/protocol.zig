@@ -68,6 +68,8 @@ pub const InitializeResult = struct {
         completionProvider: struct { triggerCharacters: []const []const u8 = &.{ ".", "\"", "/" } } = .{},
         /// Rename, asked first whether the name may be renamed (`textDocument/prepareRename`).
         renameProvider: struct { prepareProvider: bool = true } = .{},
+        /// The document as `zig fmt` writes it.
+        documentFormattingProvider: bool = true,
     },
     serverInfo: struct { name: []const u8, version: []const u8 },
 };
@@ -117,6 +119,9 @@ pub const Hover = struct {
     writtenType: bool = false,
     pub const strand = .{ .fields = .{ .writtenType = .{ .omit = .default_value } } };
 };
+
+/// `textDocument/formatting`'s params: the editor's options are not read, as `zig fmt` has none.
+pub const DocumentFormattingParams = struct { textDocument: TextDocumentIdentifier };
 
 pub const RenameParams = struct {
     textDocument: TextDocumentIdentifier,

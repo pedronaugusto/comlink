@@ -239,9 +239,11 @@ for `references` and `definition` too.
 `textDocument/formatting` renders the document's current generation with `std.zig.Ast.render`,
 the renderer `zig fmt` runs, over the parse glint's `File` already holds. No child process runs.
 The reply is the edits between the document and the rendered text (a line diff, so the cursor
-and folds outside the changes stay put). A document with parse errors isn't formatted, as
-`zig fmt` refuses it too. Tests hold the output to `zig fmt`'s byte for byte, over std's sources
-and relic's.
+and folds outside the changes stay put): Myers' shortest edit over the lines between those both
+texts begin and end with, and past 1500 lines inserted and deleted those lines as one
+replacement (`src/diff.zig`). A document with parse errors isn't formatted, as `zig fmt` refuses
+it too. Tests hold the output to `zig fmt --stdin`'s byte for byte, over std's sources with their
+indentation stripped from every line or every seventh.
 
 ## Code actions
 
