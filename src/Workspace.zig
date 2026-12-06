@@ -980,13 +980,15 @@ const Offered = struct {
     fn add(offered: *Offered, decl: glint.binding.Decl, kind: Completion.Kind) Error!void {
         const declared = offered.declaration(decl);
         if ((try offered.seen.getOrPut(offered.a, declared.name)).found_existing) return;
+        // The view's project is freed as the completion returns: the item's text is copied out.
+        const detail = switch (declared.kind) {
+            .parameter, .capture => null,
+            .variable, .function, .field => signature(offered.project, decl),
+        };
         try offered.items.append(offered.a, .{
-            .label = declared.name,
+            .label = try offered.a.dupe(u8, declared.name),
             .kind = kind,
-            .detail = switch (declared.kind) {
-                .parameter, .capture => null,
-                .variable, .function, .field => signature(offered.project, decl),
-            },
+            .detail = if (detail) |text| try offered.a.dupe(u8, text) else null,
             .documentation = try docComment(offered.a, offered.project, decl),
         });
     }
