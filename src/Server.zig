@@ -112,8 +112,11 @@ package: bool = false,
 tickets: u64 = 0,
 /// The build's modules, read while a query ran: taken once it ends, so no query sees them change.
 held: ?(anyerror!configured.Configured) = null,
-/// The build that keeps the package's compiled roots current, while it runs.
+/// The builds that keep the package's compiled roots current, while they run.
 watching: ?std.Io.Future(void) = null,
+/// The saves the compiled roots' builds have yet to take (`compiling.run`), and its one slot.
+saves: std.Io.Queue(compiling.Saved) = undefined,
+saves_slot: [1]compiling.Saved = undefined,
 /// The compiled roots the workspace reads, and the newer ones a query was running when they came:
 /// taken, as the build's modules are, once it ends.
 compilation: ?*compiling.Compilation = null,
@@ -129,6 +132,7 @@ gate: ?*aegis.Signal(void) = null,
 
 pub fn init(self: *Server, gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options: Options) (Workspace.InitError || @import("Names.zig").InternError)!void {
     self.* = .{ .gpa = gpa, .io = io, .out = out, .options = options, .workspace = undefined };
+    self.saves = .init(&self.saves_slot);
     try self.workspace.init(gpa, io);
     if (options.zig_lib) |lib| {
         const root = try std.Io.Dir.path.join(gpa, &.{ lib, "std", "std.zig" });
@@ -280,8 +284,9 @@ fn configure(self: *Server, root: []const u8) void {
     };
 }
 
-/// The compiled roots' task: the package's build, watched, until the session ends. A package
-/// whose build has no `preflight-compiled-roots` reads the types its source writes.
+/// The compiled roots' task: the package's build, once and after each save, until the session
+/// ends. A package whose build has no `preflight-compiled-roots` reads the types its source
+/// writes.
 fn watchBuild(self: *Server, root: []const u8) void {
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
@@ -302,7 +307,7 @@ fn compiledRoots(self: *Server, a: std.mem.Allocator, root: []const u8) !void {
     const argv = try compiling.command(a, manifest, self.options.zig, self.options.bay);
     const prefix = try std.Io.Dir.path.join(a, &.{ root, ".zig-cache", "comlink", "compiled-roots" });
     const cache = try std.Io.Dir.path.join(a, &.{ root, ".zig-cache", "comlink", "cache" });
-    try compiling.watch(self.gpa, self.io, .{ .argv = argv, .root = root, .prefix = prefix, .cache = cache }, Sink{ .server = self });
+    try compiling.run(self.gpa, self.io, .{ .argv = argv, .root = root, .prefix = prefix, .cache = cache }, &self.saves, Sink{ .server = self });
 }
 
 /// Where the compiled roots' build reports: the dispatcher's queue.
@@ -866,6 +871,8 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         const id = try self.document(a, given.textDocument.uri) orelse return;
         _ = self.unsaved.remove(id);
         try self.uncompiled.put(self.gpa, id, {});
+        // The builds take it after the one running, if one is: one more however many come.
+        _ = self.saves.putUncancelable(self.io, &.{.saved}, 0) catch 0;
         return;
     }
     if (std.mem.eql(u8, method, "textDocument/didClose")) {

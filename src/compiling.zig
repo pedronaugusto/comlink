@@ -1,15 +1,16 @@
-//! The package's compiled roots, kept current as its files are saved: one build that stays open
-//! (`bay dev --listen=-` for a package bay develops, `zig build --listen=-` for another),
-//! configured for x86_64 Linux, asked once over the build protocol for the
-//! package's `preflight-compiled-roots` step with its files watched. The step is the gate's own:
-//! preflight declares it, and its lint reads the same objects, so a type the editor shows is the
-//! type the lint decides with. Each build the session completes installs the roots under
-//! `prefix/compiled-roots`, each read into a `glint.Compiled`; a build.zig change configures the
-//! build again, and the session asks again. A package whose build has no such step has no
-//! compiled roots: its types are the ones its source writes. The build is not incremental
-//! (`-fincremental`): Zig's incremental linker lays DWARF out apart (units with gaps between
-//! them, names by `strx` index), which glint does not read, and the gate's objects are not
-//! incremental either.
+//! The package's compiled roots, kept current as its files are saved: the package's build
+//! (`bay dev` for a package bay develops, `zig build` for another) run for its
+//! `preflight-compiled-roots` step, configured for x86_64 Linux, once as the session starts and
+//! again after each save, each run to its end. The step is the gate's own: preflight declares
+//! it, and its lint reads the same objects, so a type the editor shows is the type the lint
+//! decides with. Each build that succeeds installs the roots under `prefix/compiled-roots`, each
+//! read into a `glint.Compiled`; a build.zig saved configures again in the next build, cached
+//! otherwise. A package whose build has no such step has no compiled roots: its types are the
+//! ones its source writes. Why one build a save and not the build protocol's watched session,
+//! and the condition for going back to one: `docs/design.md`, "The compiled roots' builds".
+//! The build is not incremental (`-fincremental`): Zig's incremental linker lays DWARF out apart
+//! (units with gaps between them, names by `strx` index), which glint does not read, and the
+//! gate's objects are not incremental either.
 const std = @import("std");
 const aegis = @import("aegis");
 const conduit = @import("conduit");
@@ -45,7 +46,7 @@ pub const Compilation = struct {
     }
 };
 
-/// What the session reports, in the order the build does.
+/// What the session reports, in the order its builds run.
 pub const Update = union(enum) {
     /// A build began: it compiles each file as it was saved before now.
     started,
@@ -56,14 +57,14 @@ pub const Update = union(enum) {
 };
 
 pub const Options = struct {
-    /// The build that serves its protocol on standard output: `bay dev --listen=-`, or `zig
-    /// build --listen=-`.
+    /// The package's build, to which the session adds the step and its options: `bay dev`, or
+    /// `zig build`.
     argv: []const []const u8,
     /// The package's directory, absolute: where the build runs, and what the roots name files under.
     root: []const u8,
-    /// The install prefix, absolute: the session's own, cleared as it starts.
+    /// The install prefix, absolute: the session's own, cleared as each build starts.
     prefix: []const u8,
-    /// The build's local cache, absolute (`--cache-dir`): the session's, kept from one session
+    /// The build's local cache, absolute (`--cache-dir`): the session's, kept from one build
     /// to the next. Not the one `ZIG_LOCAL_CACHE_DIR` names, which other builds write and
     /// prune: a configuration the build cached there and reads back (`c/<digest>`) went
     /// missing under it on CI.
@@ -72,11 +73,18 @@ pub const Options = struct {
     environ: ?*const std.process.Environ.Map = null,
 };
 
-/// The command that serves a package's build protocol: `bay dev` when its manifest declares
-/// development dependencies (bay's, where preflight is one), else `zig build`.
+/// A save told to the session: a queue of one holds as many as came while a build ran.
+pub const Saved = enum(u8) { saved };
+
+/// The most of a build's standard output and error kept: what it wrote last is logged when it
+/// fails, and its configuration's path is read from its output.
+const max_output: aegis.units.Bytes(usize) = .fromRaw(64 * 1024);
+
+/// The command that builds a package: `bay dev` when its manifest declares development
+/// dependencies (bay's, where preflight is one), else `zig build`.
 pub fn command(a: std.mem.Allocator, manifest: ?[]const u8, zig: []const u8, bay: []const u8) ![]const []const u8 {
     const developed = if (manifest) |bytes| try developedWithBay(a, bytes) else false;
-    return if (developed) a.dupe([]const u8, &.{ bay, "dev", "--listen=-" }) else a.dupe([]const u8, &.{ zig, "build", "--listen=-" });
+    return if (developed) a.dupe([]const u8, &.{ bay, "dev" }) else a.dupe([]const u8, &.{ zig, "build" });
 }
 
 /// Whether the manifest `bytes` declares `.dev_dependencies`.
@@ -93,93 +101,19 @@ pub fn developedWithBay(a: std.mem.Allocator, bytes: []const u8) !bool {
     return false;
 }
 
-/// Runs the session until it is cancelled or the build ends, telling `sink.update(Update)`
-/// each build. `error.NoCompiledRootsStep`: the build declares no `preflight-compiled-roots`.
-pub fn watch(gpa: std.mem.Allocator, io: std.Io, options: Options, sink: anytype) !void {
-    std.Io.Dir.cwd().deleteTree(io, options.prefix) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => log.warn("the compiled roots' prefix {s} was not cleared ({t}): a root since removed may load", .{ options.prefix, err }),
-    };
-    var argv: std.ArrayList([]const u8) = .empty;
-    defer argv.deinit(gpa);
-    try argv.appendSlice(gpa, options.argv);
-    try argv.appendSlice(gpa, &.{ "-Dtarget=x86_64-linux", "--prefix", options.prefix, "--cache-dir", options.cache });
-    var child = try conduit.Child.spawn(gpa, io, .{
-        .argv = argv.items,
-        .cwd = options.root,
-        .environ = options.environ,
-        .descendants = .contain,
-        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .pipe } },
-    });
-    // The build, and every compiler it started, ends with the session, however it ends.
-    defer child.deinit(io);
-    var stdin = child.takeStdin() orelse return error.BuildProtocolPipe;
-    defer stdin.deinit(io);
-    var stdout = child.takeStdout() orelse return error.BuildProtocolPipe;
-    defer stdout.deinit(io);
-    var stderr = child.takeStderr() orelse return error.BuildProtocolPipe;
-    defer stderr.deinit(io);
-    // What the build writes to stderr is why it did not configure, build or go on: its end is
-    // kept, and logged where the session says so.
-    var said: Said = .{};
-    var draining = try io.concurrent(drain, .{ stderr.borrow().*, io, &said });
-    defer draining.cancel(io);
-    var in_buffer: [64 * 1024]u8 = undefined;
-    var from = seam.build(io, stdout.borrow().*, &in_buffer);
-    const r = &from.interface;
-    var out_buffer: [64]u8 = undefined;
-    var to = stdin.borrow().writerStreaming(io, &out_buffer);
-    var session: Session = .{ .gpa = gpa, .io = io, .options = options, .to = &to.interface, .said = &said };
-    // A read that fails says why on the reader (`error.Canceled` as the session ends), not in
-    // the error it returns.
+/// Builds the roots now, and again after the saves `saves` tells of, telling
+/// `sink.update(Update)` each build, until cancelled or `saves` closes. The saves made while a
+/// build runs ask for one build after it, however many they are: `saves` holds one.
+/// `error.NoCompiledRootsStep`: the build declares no `preflight-compiled-roots`.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options, saves: *std.Io.Queue(Saved), sink: anytype) !void {
+    const session: Session = .{ .gpa = gpa, .io = io, .options = options };
     while (true) {
-        const header = r.takeStruct(std.zig.Server.Message.Header, .little) catch |err| return session.ended(from.err orelse err);
-        session.message(r, header, sink) catch |err| return session.ended(from.err orelse err);
-    }
-}
-
-/// The end of what the build wrote to stderr, kept as it writes it.
-const Said = struct {
-    kept: aegis.Guarded(Tail) = .init(.{}),
-
-    const size = 8 * 1024;
-    /// The last bytes written, the oldest first.
-    const Tail = struct { bytes: [size]u8 = undefined, len: usize = 0 };
-
-    fn keep(said: *Said, io: std.Io, chunk: []const u8) void {
-        var guard = said.kept.acquireYieldingUncancelable(io);
-        defer guard.deinit();
-        const tail = guard.value();
-        const fresh = chunk[chunk.len -| size..];
-        const kept = @min(tail.len, size - fresh.len);
-        @memmove(tail.bytes[0..kept], tail.bytes[tail.len - kept .. tail.len]);
-        @memcpy(tail.bytes[kept..][0..fresh.len], fresh);
-        tail.len = kept + fresh.len;
-    }
-
-    /// What is kept, copied to `out`.
-    fn copy(said: *Said, io: std.Io, out: *[size]u8) []const u8 {
-        var guard = said.kept.acquireYieldingUncancelable(io);
-        defer guard.deinit();
-        const tail = guard.value();
-        @memcpy(out[0..tail.len], tail.bytes[0..tail.len]);
-        return out[0..tail.len];
-    }
-};
-
-/// Reads the build's stderr into `said` until it ends.
-fn drain(file: std.Io.File, io: std.Io, said: *Said) void {
-    var buffer: [4096]u8 = undefined;
-    var reader = seam.buildErrors(io, file, &buffer);
-    while (true) {
-        const got = reader.interface.peekGreedy(1) catch |err| switch (err) {
-            // The build closed it as it ended.
-            error.EndOfStream => return,
-            // Cancelled with the session, or not readable: nothing more of it is kept.
-            error.ReadFailed => return log.debug("the build's stderr is read no further: {t}", .{reader.err orelse err}),
+        sink.update(.started);
+        if (try session.buildOnce()) |compilation| sink.update(.{ .built = compilation }) else sink.update(.failed);
+        _ = saves.getOne(io) catch |err| switch (err) {
+            error.Closed => return,
+            error.Canceled => |e| return e,
         };
-        said.keep(io, got);
-        reader.interface.toss(got.len);
     }
 }
 
@@ -187,119 +121,86 @@ const Session = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     options: Options,
-    to: *std.Io.Writer,
-    /// Whether the build watches files (its handshake says): without, each build is asked for.
-    watching: bool = false,
-    /// The step asked for, in the configuration the build last named.
-    step: ?C.Step.Index = null,
-    /// How the step ended in the build running, once it has.
-    status: ?std.zig.Server.Message.BuildStepCompleted.Status = null,
-    /// When the build running began: each build's time and its roots' reading are logged.
-    began: ?std.Io.Timestamp = null,
-    said: *Said,
 
-    /// Logs what the build last wrote to stderr, after `why`.
-    fn tell(s: *Session, comptime why: []const u8, args: anytype) void {
-        var out: [Said.size]u8 = undefined;
-        log.warn(why ++ "; the build wrote:\n{s}", args ++ .{s.said.copy(s.io, &out)});
-    }
-
-    /// The session's end with `err`: a cancel is the caller's, and a build without the step is
-    /// no failure of the build's; any other is said with what the build wrote.
-    fn ended(s: *Session, err: anyerror) anyerror {
-        switch (err) {
-            error.Canceled, error.NoCompiledRootsStep => {},
-            else => s.tell("the build's session ended ({t})", .{err}),
+    /// One build of the step: its roots, or null where it failed (said, with what it wrote).
+    fn buildOnce(s: Session) !?*Compilation {
+        std.Io.Dir.cwd().deleteTree(s.io, s.options.prefix) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => log.warn("the compiled roots' prefix {s} was not cleared ({t}): a root since removed may load", .{ s.options.prefix, err }),
+        };
+        const began: std.Io.Timestamp = .now(s.io, .awake);
+        var ran = try s.runBuild(&.{step_name});
+        defer ran.deinit();
+        if (!ran.succeeded) {
+            // A build without the step fails as any other does: its configuration says which.
+            if (try s.declaresStep()) |declared| if (!declared) return error.NoCompiledRootsStep;
+            ran.tell("the compiled roots did not build ({f}): types stay as the last build left them", .{ran.term()});
+            return null;
         }
-        return err;
+        const built: Elapsed = .fromIoDuration(began.untilNow(s.io, .awake), .exact);
+        const reading: std.Io.Timestamp = .now(s.io, .awake);
+        const compilation = s.load() catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => |e| return e,
+            else => {
+                log.warn("the compiled roots did not load ({t}): types stay as the last build left them", .{err});
+                return null;
+            },
+        };
+        const read: Elapsed = .fromIoDuration(reading.untilNow(s.io, .awake), .exact);
+        log.info("compiled roots: {d} built in {f}, read in {f}", .{ compilation.roots.len, built, read });
+        return compilation;
     }
 
-    fn message(s: *Session, r: *std.Io.Reader, header: std.zig.Server.Message.Header, sink: anytype) !void {
-        switch (header.tag) {
-            .bsp_handshake => {
-                if (header.bytes_len < @sizeOf(std.zig.Server.Message.Handshake)) return error.MalformedBuildHandshake;
-                const hello = try r.takeStruct(std.zig.Server.Message.Handshake, .little);
-                if (hello.version != std.zig.Server.build_system_version) return error.UnsupportedBuildProtocol;
-                s.watching = hello.flags.file_system_watch_supported;
-                try r.discardAll(header.bytes_len - @sizeOf(std.zig.Server.Message.Handshake));
-            },
-            // The first configuration, or one made again after build.zig changed: the build
-            // waits to be asked for steps.
-            .bsp_configuration => {
-                if (header.bytes_len == 0 or header.bytes_len > max_path) return error.MalformedConfigurationPath;
-                const named = try r.take(header.bytes_len);
-                s.step = try s.configured(named);
-                try s.ask();
-            },
-            .bsp_configuration_failed => {
-                // The build waits for build.zig to change, and configures again.
-                try r.discardAll(header.bytes_len);
-                s.tell("the build did not configure: the compiled roots wait for build.zig to change", .{});
-            },
-            .bsp_build_started => {
-                try r.discardAll(header.bytes_len);
-                s.status = null;
-                s.began = .now(s.io, .awake);
-                sink.update(.started);
-            },
-            .bsp_step_completed => {
-                if (header.bytes_len < @sizeOf(std.zig.Server.Message.BuildStepCompleted)) return error.MalformedStepCompleted;
-                const completed = try r.takeStruct(std.zig.Server.Message.BuildStepCompleted, .little);
-                try r.discardAll(header.bytes_len - @sizeOf(std.zig.Server.Message.BuildStepCompleted));
-                if (s.step) |step| if (completed.step_index == step) {
-                    s.status = completed.status;
-                };
-            },
-            .bsp_build_completed => {
-                try r.discardAll(header.bytes_len);
-                const status = s.status orelse .skipped;
-                s.status = null;
-                if (status != .success) {
-                    s.tell("the compiled roots did not build ({t}): types stay as the last build left them", .{status});
-                    return sink.update(.failed);
-                }
-                const built: Elapsed = .fromIoDuration(if (s.began) |began| began.untilNow(s.io, .awake) else .zero, .exact);
-                const reading: std.Io.Timestamp = .now(s.io, .awake);
-                const compilation = s.load() catch |err| switch (err) {
-                    error.Canceled, error.OutOfMemory => |e| return e,
-                    else => {
-                        log.warn("the compiled roots did not load ({t}): types stay as the last build left them", .{err});
-                        return sink.update(.failed);
-                    },
-                };
-                const read: Elapsed = .fromIoDuration(reading.untilNow(s.io, .awake), .exact);
-                log.info("compiled roots: {d} built in {f}, read in {f}", .{ compilation.roots.len, built, read });
-                sink.update(.{ .built = compilation });
-            },
-            else => try r.discardAll(header.bytes_len),
-        }
-    }
-
-    /// The step's index in the configuration at `named` (from the package's directory).
-    fn configured(s: *Session, named: []const u8) !C.Step.Index {
+    /// Whether the build's configuration declares the step; null where it did not configure,
+    /// which the build's own failure says.
+    fn declaresStep(s: Session) !?bool {
+        var ran = try s.runBuild(&.{"--print-configuration-path"});
+        defer ran.deinit();
+        if (!ran.succeeded) return null;
         var arena: std.heap.ArenaAllocator = .init(s.gpa);
         defer arena.deinit();
         const a = arena.allocator();
+        const named = std.mem.trim(u8, ran.stdout.written(), " \t\r\n");
+        if (named.len == 0 or named.len > max_path) return error.MalformedConfigurationPath;
         const path = try std.Io.Dir.path.resolveAlloc(a, &.{ s.options.root, named });
         const bytes = try seam.file(s.io, path, a, .fromRaw(256 * 1024 * 1024));
         const configuration = try build.load(a, bytes);
-        return stepNamed(&configuration, step_name) orelse error.NoCompiledRootsStep;
+        return stepNamed(&configuration, step_name) != null;
     }
 
-    /// Asks the build for the step, watched where it can watch.
-    fn ask(s: *Session) !void {
-        const step = s.step.?;
-        try s.to.writeStruct(std.zig.Client.Message.Header{
-            .tag = .bsp_build_steps,
-            .bytes_len = @sizeOf(std.zig.Client.Message.BuildSteps) + @sizeOf(C.Step.Index),
-        }, .little);
-        try s.to.writeStruct(std.zig.Client.Message.BuildSteps{ .step_count = 1, .flags = .{ .watch = s.watching } }, .little);
-        try s.to.writeInt(u32, @backingInt(step), .little);
-        try s.to.flush();
+    /// The build run to its end with `extra` after its command, and the session's options. A
+    /// run cancelled is said, with what the build wrote, before the cancel goes on.
+    fn runBuild(s: Session, extra: []const []const u8) !Ran {
+        var argv: std.ArrayList([]const u8) = .empty;
+        defer argv.deinit(s.gpa);
+        try argv.appendSlice(s.gpa, s.options.argv);
+        try argv.appendSlice(s.gpa, extra);
+        try argv.appendSlice(s.gpa, &.{ "-Dtarget=x86_64-linux", "--prefix", s.options.prefix, "--cache-dir", s.options.cache });
+        var child = try conduit.Child.spawn(s.gpa, s.io, .{
+            .argv = argv.items,
+            .cwd = s.options.root,
+            .environ = s.options.environ,
+            // The build, and every compiler it started, ends with the run, however it ends.
+            .descendants = .contain,
+            // Piped, all three: the server's own are the editor's.
+            .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .pipe } },
+        });
+        defer child.deinit(s.io);
+        var ran: Ran = .{ .stdout = .init(s.gpa), .stderr = .init(s.gpa), .ended = undefined };
+        errdefer ran.deinit();
+        ran.ended = child.exchangeInto(s.io, "", .{ .stdout = &ran.stdout.writer, .stderr = &ran.stderr.writer }, .{ .max_bytes = max_output }) catch |err| {
+            if (err == error.Canceled) ran.tell("the compiled roots' build was cancelled", .{});
+            return err;
+        };
+        ran.succeeded = switch (ran.ended.term) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        return ran;
     }
 
     /// The roots the build installed, each read.
-    fn load(s: *Session) !*Compilation {
+    fn load(s: Session) !*Compilation {
         var arena: std.heap.ArenaAllocator = .init(s.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -323,6 +224,45 @@ const Session = struct {
     }
 };
 
+/// One run of the build: what it wrote, and how it ended.
+const Ran = struct {
+    stdout: std.Io.Writer.Allocating,
+    stderr: std.Io.Writer.Allocating,
+    ended: conduit.Child.Ended,
+    succeeded: bool = false,
+
+    fn deinit(ran: *Ran) void {
+        ran.stdout.deinit();
+        ran.stderr.deinit();
+    }
+
+    /// How the build ended, as said.
+    fn term(ran: *const Ran) Term {
+        return .{ .term = ran.ended.term };
+    }
+
+    /// Logs `why` and what the build wrote to stderr: the end of it, where it wrote more than
+    /// is kept.
+    fn tell(ran: *Ran, comptime why: []const u8, args: anytype) void {
+        const said = ran.stderr.written();
+        log.warn(why ++ "; the build wrote:\n{s}", args ++ .{said});
+    }
+};
+
+/// A build's end, as a log line says it.
+const Term = struct {
+    term: conduit.Child.Term,
+
+    pub fn format(t: Term, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (t.term) {
+            .exited => |code| try w.print("exit {d}", .{code}),
+            .signal => |signal| try w.print("signal {t}", .{signal}),
+            .stopped => |signal| try w.print("stopped by {t}", .{signal}),
+            .unknown => |code| try w.print("ended {d}", .{code}),
+        }
+    }
+};
+
 /// The top-level step of `c` named `wanted`.
 fn stepNamed(c: *const C, wanted: []const u8) ?C.Step.Index {
     for (c.steps, 0..) |step, index| {
@@ -339,6 +279,8 @@ test "a manifest with development dependencies is bay's" {
     const argv = try command(a, ".{ .dev_dependencies = .{} }", "zig", "bay");
     defer a.free(argv);
     try std.testing.expectEqualStrings("bay", argv[0]);
+    try std.testing.expectEqualStrings("dev", argv[1]);
+    try std.testing.expectEqual(2, argv.len);
     const plain = try command(a, null, "zig", "bay");
     defer a.free(plain);
     try std.testing.expectEqualStrings("zig", plain[0]);

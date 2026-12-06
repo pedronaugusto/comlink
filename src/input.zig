@@ -17,12 +17,6 @@ pub fn editor(io: std.Io, buffer: []u8) std.Io.File.Reader {
     return std.Io.File.stdin().readerStreaming(io, buffer);
 }
 
-/// The build's stderr: read as a stream, its end kept to say why the build stopped
-/// (`compiling`); nothing is parsed from it.
-pub fn buildErrors(io: std.Io, stderr: std.Io.File, buffer: []u8) std.Io.File.Reader {
-    return stderr.readerStreaming(io, buffer);
-}
-
 /// The build's protocol: the configuring build's standard output, read as a stream; each frame
 /// is bounded where it is read (`configured.read`).
 pub fn build(io: std.Io, stdout: std.Io.File, buffer: []u8) std.Io.File.Reader {
