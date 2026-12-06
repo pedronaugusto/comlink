@@ -6,6 +6,7 @@
 //! a late or doubled reply as a reply out of place: a failing seed, not a timing.
 const std = @import("std");
 const shakedown = @import("shakedown");
+const aegis = @import("aegis");
 const Server = @import("Server.zig");
 const rpc = @import("rpc.zig");
 const Io = std.Io;
@@ -178,5 +179,110 @@ const meanings = blk: {
 
 test "every schedule of a session with a cancel and an edit answers each query once, as its place in the session allows" {
     const result = try shakedown.explore(t.allocator, {}, schedule, .{ .preemptions = 2, .reach = meanings });
+    try t.expect(result.complete);
+}
+
+/// A lint that gives way to a request in every schedule a bounded search reaches: the server
+/// stepped as `Server.zig`'s harness steps it, a package at `/p` on the simulated disk. Each
+/// query waits on a gate until the test takes it away; the lint started by the edit may run
+/// past the gate before then and end with an event the dispatcher drops as stale, so how many
+/// events the last give-way takes is the schedule's. `protocol` says how the test takes them:
+/// as many as a quiet schedule takes (two here, the definition's and the lint's), as the
+/// give-way test counted its three (a schedule fails it), or until nothing runs.
+const GiveWay = struct {
+    server: Server = undefined,
+    out: Io.Writer.Allocating,
+    storage: [64]Server.Event = undefined,
+    arena: std.heap.ArenaAllocator,
+    gate: aegis.Signal(void) = .init(),
+    protocol: Protocol,
+
+    const Protocol = enum { counted, until_idle };
+    const root = "file:///p";
+    const file = root ++ "/src/a.zig";
+    const manifest = root ++ "/build.zig.zon";
+
+    fn send(g: *GiveWay, body: []const u8) !void {
+        _ = try g.server.step(g.arena.allocator(), .{ .message = try t.allocator.dupe(u8, body) });
+    }
+
+    fn take(g: *GiveWay, io: Io) !void {
+        _ = try g.server.step(g.arena.allocator(), try g.server.events.getOne(io));
+    }
+
+    /// Every message written since the last check is `expected`'s, in order; a `*` ending one
+    /// matches any rest.
+    fn expect(g: *GiveWay, expected_bodies: []const []const u8) !void {
+        var input: Io.Reader = .fixed(g.out.written());
+        for (expected_bodies) |want| {
+            const body = try rpc.read(&input, t.allocator);
+            defer t.allocator.free(body);
+            if (std.mem.endsWith(u8, want, "*")) {
+                try t.expectStringStartsWith(body, want[0 .. want.len - 1]);
+            } else try t.expectEqualStrings(want, body);
+        }
+        try t.expectEqual(@as(usize, 0), input.bufferedLen());
+        g.out.clearRetainingCapacity();
+    }
+
+    fn drive(g: *GiveWay, io: Io) !void {
+        try g.server.init(t.allocator, io, &g.out.writer, .{ .pause = .fromRaw(0) });
+        defer g.server.deinit();
+        g.server.events = .init(&g.storage);
+        defer g.server.drain();
+        // However the test ends, the session ends as the dispatcher's loop ends it: what runs
+        // is cancelled and what is held is freed.
+        defer {
+            g.server.events.putOne(io, .{ .message = t.allocator.dupe(u8, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}") catch @panic("OOM") }) catch {};
+            _ = g.server.serve() catch {};
+        }
+        g.server.gate = &g.gate;
+        try g.send("{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"rootUri\":\"" ++ root ++ "\",\"capabilities\":{}}}");
+        try g.send(notification("initialized", "{}"));
+        g.out.clearRetainingCapacity();
+        // Opened: AstGen's diagnostics at once, and its lint runs, held at the gate.
+        try g.send(notification("textDocument/didOpen", "{\"textDocument\":{\"uri\":\"" ++ file ++ "\",\"languageId\":\"zig\",\"version\":1,\"text\":\"const x = 1;\\n\"}}"));
+        try g.expect(&.{"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" ++ file ++ "\",\"version\":1,\"diagnostics\":[]}}"});
+        // A request: the lint gives way, writing nothing; cancelled, the lint runs again.
+        try g.send(request("1", "textDocument/definition", "{\"textDocument\":{\"uri\":\"" ++ file ++ "\"},\"position\":{\"line\":0,\"character\":6}}"));
+        try g.send(notification("$/cancelRequest", "{\"id\":1}"));
+        try g.expect(&.{refused("1", "-32800", cancelled)});
+        // An edit cancels it: the new version's AstGen diagnostics alone, and its lint runs.
+        try g.send(notification("textDocument/didChange", "{\"textDocument\":{\"uri\":\"" ++ file ++ "\",\"version\":2},\"contentChanges\":[{\"text\":\"pub const x = 1;\\n\"}]}"));
+        try g.expect(&.{"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" ++ file ++ "\",\"version\":2,\"diagnostics\":[]}}"});
+        // Ungated, a request makes it give way once more; answered, the lint finishes: the
+        // manifest's problems (none), then the document's diagnostics for the version it read.
+        g.server.gate = null;
+        try g.send(request("2", "textDocument/definition", "{\"textDocument\":{\"uri\":\"" ++ file ++ "\"},\"position\":{\"line\":0,\"character\":10}}"));
+        switch (g.protocol) {
+            .counted => for (0..2) |_| try g.take(io),
+            .until_idle => while (g.server.running != null) try g.take(io),
+        }
+        try g.expect(&.{
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":*",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" ++ manifest ++ "\",\"diagnostics\":[]}}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" ++ file ++ "\",\"version\":2,*",
+        });
+        try t.expect(g.server.running == null and g.server.linting.items.len == 0);
+    }
+};
+
+fn giveWay(protocol: GiveWay.Protocol, c: *shakedown.Case) !void {
+    // A lint's task reads the package's policy and lowers its files: the stack the program
+    // gives such a task (`main.zig`'s `answer_stack`), not the simulation's default.
+    const sim = try c.sim(.{ .fs = .{}, .stack_size = .fromRaw(16 << 20) });
+    try sim.fs().write("/p/build.zig.zon", ".{ .name = .pkg, .version = \"0.1.0\", .fingerprint = 0x1c0ffee, .paths = .{\"src\"} }\n");
+    var session: GiveWay = .{ .out = .init(t.allocator), .arena = .init(t.allocator), .protocol = protocol };
+    defer session.out.deinit();
+    defer session.arena.deinit();
+    switch (sim.run(GiveWay.drive, .{ &session, sim.io() })) {
+        .finished => {},
+        .failed => |err| return err,
+        else => return error.SessionDidNotEnd,
+    }
+}
+
+test "in every schedule, a lint gives way to a request and finishes after it, the test taking events until nothing runs" {
+    const result = try shakedown.explore(t.allocator, GiveWay.Protocol.until_idle, giveWay, .{ .preemptions = 2 });
     try t.expect(result.complete);
 }
