@@ -62,7 +62,7 @@ pub const Event = union(enum) {
 
 /// A request answered from the workspace by a task, or an open document's lint, which no one
 /// asked and which runs only when no request waits.
-pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, lint };
+pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, lint };
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
 /// lint's id and params empty, its document `file`.
@@ -453,6 +453,8 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .rename
     else if (std.mem.eql(u8, method, "textDocument/formatting"))
         .formatting
+    else if (std.mem.eql(u8, method, "textDocument/codeAction"))
+        .code_action
     else
         return self.fail(a, id, .method_not_found, method);
     var pending: Pending = .{ .id = try self.gpa.dupe(u8, id.bytes), .query = query, .params = undefined };
@@ -579,6 +581,12 @@ fn compose(self: *Server, pending: Pending) Answer {
             };
             return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
         },
+        .code_action => {
+            const given = strand.json.parseLeaky(protocol.CodeActionParams, a, pending.params, protocol.parse_options) catch
+                return self.encode(failure(id, .invalid_params, "the params are no code action params"));
+            const found = try self.codeActions(a, given);
+            return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
+        },
         .formatting => {
             const given = strand.json.parseLeaky(protocol.DocumentFormattingParams, a, pending.params, protocol.parse_options) catch
                 return self.encode(failure(id, .invalid_params, "the params are no formatting params"));
@@ -702,7 +710,7 @@ fn lint(self: *Server, a: std.mem.Allocator, file: Workspace.FileId) Answer {
     var problems: lint_policy.Problems = .{ .a = a };
     var findings: std.ArrayList(protocol.Diagnostic) = .empty;
     if (lint_policy.read(&problems, .{ .config = config, .glint = glint_json, .manifest = manifest })) |chosen| {
-        if (chosen) |policy| try self.lintFindings(a, &problems, policy, file, relative, root, &findings);
+        if (chosen) |policy| try self.lintFindings(a, &problems, policy, file, version, relative, root, &findings);
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => try problems.list.append(a, .{ .kind = .refusal, .file = .config, .message = try a.print("glint: {s}: a setting is of the wrong type ({t})", .{ lint_policy.config_path, err }) }),
@@ -732,7 +740,7 @@ fn lint(self: *Server, a: std.mem.Allocator, file: Workspace.FileId) Answer {
 /// glint's findings in `file`, `relative` its path in the package, with the gate's policy:
 /// none where the gate does not read the file, or its policy is refused once the packages'
 /// rules are read (`problems` says why).
-fn lintFindings(self: *Server, a: std.mem.Allocator, problems: *lint_policy.Problems, chosen: lint_policy.Policy, file: Workspace.FileId, relative: []const u8, root: []const u8, out: *std.ArrayList(protocol.Diagnostic)) !void {
+fn lintFindings(self: *Server, a: std.mem.Allocator, problems: *lint_policy.Problems, chosen: lint_policy.Policy, file: Workspace.FileId, version: i32, relative: []const u8, root: []const u8, out: *std.ArrayList(protocol.Diagnostic)) !void {
     var policy = chosen;
     if (try policy.selects(relative, Builds{ .io = self.io, .a = a, .root = root }) == null) return;
     var describe: Describe = .{ .server = self, .a = a, .root = root, .policy = &policy, .target = file };
@@ -769,8 +777,26 @@ fn lintFindings(self: *Server, a: std.mem.Allocator, problems: *lint_policy.Prob
             .code = try a.dupe(u8, d.name),
             .source = "glint",
             .message = try a.dupe(u8, d.message),
+            .data = if (d.fix.len == 0) null else .{ .version = version, .edits = try fixEdits(a, text, d.fix, self.encoding) },
         });
     }
+}
+
+/// A finding's edits in the editor's positions, copied out of the report. Of edits that
+/// overlap, the first is kept, as `glint.Fix.apply` keeps it.
+fn fixEdits(a: std.mem.Allocator, text: []const u8, fix: []const glint.Report.Edit, encoding: position.Encoding) ![]const protocol.TextEdit {
+    var kept: std.ArrayList(glint.Report.Edit) = .empty;
+    for (fix) |each| {
+        for (kept.items) |held| {
+            if (each.start < held.end and held.start < each.end) break;
+        } else try kept.append(a, each);
+    }
+    const out = try a.alloc(protocol.TextEdit, kept.items.len);
+    for (out, kept.items) |*edit, each| edit.* = .{ .range = .{
+        .start = position.position(text, each.start, encoding),
+        .end = position.position(text, each.end, encoding),
+    }, .newText = try a.dupe(u8, each.text) }; // The report's memory goes with it.
+    return out;
 }
 
 /// Each file of a lint's project as the gate gives it to glint: named by its path in the
@@ -1012,6 +1038,35 @@ fn completion(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentP
         .textEdit = .{ .range = range, .newText = offered.label },
     };
     return .{ .items = items, .writtenType = found.written };
+}
+
+/// A quick fix for each glint finding the editor sends that has one, made for the document's
+/// current version, and whose range meets the range asked for.
+fn codeActions(self: *Server, a: std.mem.Allocator, given: protocol.CodeActionParams) ![]const protocol.CodeAction {
+    var out: std.ArrayList(protocol.CodeAction) = .empty;
+    const id = try self.document(a, given.textDocument.uri) orelse return out.items;
+    const version = self.workspace.record(id).version orelse return out.items;
+    for (given.context.diagnostics) |raw| {
+        const seen = strand.json.parseLeaky(protocol.CodeActionParams.Seen, a, raw.bytes, protocol.parse_options) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // A shape comlink does not read is another server's diagnostic: it has no fix here.
+            else => continue,
+        };
+        const fix = seen.data orelse continue;
+        if (!std.mem.eql(u8, seen.source orelse "", "glint") or fix.version != version) continue;
+        if (precedes(given.range.end, seen.range.start) or precedes(seen.range.end, given.range.start)) continue;
+        const one = try a.alloc(strand.json.Raw, 1);
+        one[0] = raw;
+        const entries = try a.alloc(protocol.WorkspaceEdit.Changes.Entry, 1);
+        entries[0] = .{ .key = given.textDocument.uri, .value = fix.edits };
+        try out.append(a, .{ .title = try a.print("Fix: {s}", .{seen.message}), .diagnostics = one, .edit = .{ .changes = .{ .entries = entries } } });
+    }
+    return out.items;
+}
+
+/// Whether `left` comes before `right`.
+fn precedes(left: protocol.Position, right: protocol.Position) bool {
+    return left.line < right.line or (left.line == right.line and left.character < right.character);
 }
 
 /// The edits that make the document what `zig fmt` writes; null for one that does not parse.

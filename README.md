@@ -11,6 +11,8 @@ It answers today:
   through `std`, relative imports and the build's modules (`zig build --listen=-`);
 - `textDocument/references`: every name, member access, enum literal and struct literal's field
   that names that declaration;
+- `textDocument/codeAction`: a glint finding's fix as a quick fix, while the document is the
+  version the finding was made for;
 - `textDocument/formatting`: the document as `zig fmt` writes it, byte for byte, by the
   renderer `zig fmt` runs, in-process; only the lines that differ are replaced. A document that
   does not parse is left as it is;
