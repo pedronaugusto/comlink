@@ -15,7 +15,7 @@ It answers today:
   parameter writes no type, and gets no answer);
 - `textDocument/hover`: the declaration's first line, the type of a value and its doc comment;
 - compiled types: where the package's build has preflight's `preflight-compiled-roots` step,
-  comlink keeps it building as files are saved (`bay dev`, or `zig build`, `--listen=-`) and
+  comlink builds it as the session starts and after each save (`bay dev`, or `zig build`) and
   reads types from the objects the gate lints, so a member reached through a generic instance
   is found; a file with unsaved edits reads the types its source writes until saved and built;
 - diagnostics as you type: parse and AstGen errors, as `zig ast-check` reports them;

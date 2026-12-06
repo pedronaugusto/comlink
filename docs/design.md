@@ -149,18 +149,22 @@ which the reverse import graph above is kept.
 
 ## Types (hover)
 
-comlink keeps the package's build open: `bay dev --listen=-` for a package that declares
-development dependencies, `zig build --listen=-` for another, configured for x86_64 Linux
-(`-Dtarget=x86_64-linux`, the target glint reads) with an install prefix of its own
-(`.zig-cache/comlink/compiled-roots`). Over the build protocol it asks once for preflight's
-`preflight-compiled-roots` step, with files watched (`bsp_build_steps`, `watch`). The step is the
+comlink builds the package's compiled roots as the session starts and again after each save: `bay
+dev` for a package that declares development dependencies, `zig build` for another, run for
+preflight's `preflight-compiled-roots` step to its end, configured for x86_64 Linux
+(`-Dtarget=x86_64-linux`, the target glint reads) with an install prefix and a local cache of its
+own (`.zig-cache/comlink/compiled-roots`, `.zig-cache/comlink/cache`). The step is the
 gate's own: each test, each exported module's API root, each program and the build scripts as
 objects by Zig's self-hosted backend, so the types the editor shows are the ones the lint decides
 with, and generic code nothing instantiates is the only code without them.
 
-- **Builds.** The build runner rebuilds when a file it read changes, and says so
-  (`bsp_build_started`, `bsp_step_completed`, `bsp_build_completed`). A changed build.zig makes it
-  configure again (`bsp_configuration`), and comlink asks for the step again.
+- **Builds.** A `didSave` asks for a build: the saves made while one runs ask for one build after
+  it, however many they are (`compiling.Saved`, a queue of one). Each build configures from its
+  cache, again where build.zig changed, and ends with its exit status; a failed one is logged
+  with what it wrote, as is one cancelled. A build that fails and whose configuration has no
+  `preflight-compiled-roots` step ends the builds (`--print-configuration-path`): the package's
+  types are the ones its source writes. A file changed outside the editor is built at the next
+  save.
 - **Types.** After a build whose step succeeded, every installed root is read
   (`glint.Compiled.load`) and the set replaces the last. A failed build keeps the last set.
   Definition, references and hover read types from it first (`Typed.Types.compiled_or_written`).
@@ -168,8 +172,8 @@ with, and generic code nothing instantiates is the only code without them.
   unsaved edits, or saved since the running build began, or in a build that failed, reads no
   compiled type at all and falls back to written types: the compilation's lines are not that
   text's. Unsaved buffers are "Next".
-- **The process.** The build is a conduit child whose descendants end with it (`.contain`). It
-  ends with the session.
+- **The process.** Each build is a conduit child whose descendants end with it (`.contain`), its
+  three streams piped (the server's own are the editor's). The one running ends with the session.
 
 **Measured** (12-06, aarch64-macos host, warp with preflight 20bfc53's step: 36 roots, 1.1 GiB of
 objects): with the build cache warm, a build took 0.8 s and reading the roots 1.4 s, and the
@@ -182,6 +186,31 @@ small program: 0.01 s per update), but Zig 0.17's incremental linker lays DWARF 
 with zero-filled gaps between them, names through `.debug_str_offsets` (`strx`), addresses through
 `.debug_addr`. glint's reader refuses it (`InvalidDebugInfo`), and `llvm-dwarfdump` warns at the
 first gap. Reading that layout is glint's to add; then comlink passes `-fincremental`.
+
+**The compiled roots' builds: one a save, not a watched session.** comlink first kept one
+`zig build --listen=-` open, asked once for the step with files watched, and took each build
+the build runner made as a file changed. Zig 0.17's build runner (`lib/compiler/Maker.zig`) does
+not keep such a session reliably:
+
+- *Linux: the serve loop races itself.* Each `bsp_build_steps` message calls
+  `select.cancelDiscard()` and then goes on awaiting the same `Io.Select`. `cancelDiscard` closes
+  the select's queue whenever the group still counts a running task, and in `Io.Threaded` a
+  group's task puts its result in the queue before it takes itself off the group's running count.
+  When the build runner's main thread wakes on the message first, the queue is closed: the next
+  task's result is dropped (`error.Closed => {}`), and the `await` after the first build reads a
+  closed, empty queue, which `Select.await` takes for `error.Closed => unreachable`. The build
+  runner panics ("attempt to unwrap error: Closed") right after its first install. It depends on
+  the threads' timing: CI on ubuntu-latest, run 47684475399, where an earlier run passed.
+- *Windows: a missed rebuild.* The first build came in 7 s; after a save the build runner stayed
+  alive and built nothing for 100 s (windows-latest, ReleaseSafe, the same run).
+
+A build a save is the same on every system, needs no protocol and no watcher, and costs a
+configure from the cache (0.3 to 3 s warm) beside the build itself, which was never incremental.
+Restarting a session that died would only hide the race. **Revisit** when glint reads incremental
+DWARF: the persistent compile is then the compiler's own server (`zig build-obj --listen=-`,
+`std.zig.Server`), not the build runner's serve loop, whose watch is what fails here. The
+configuring build (`configured.zig`) still reads the build runner's configuration over
+`--listen=-`: it asks for no steps, so the race is not reached.
 
 ## Formatting
 
@@ -226,7 +255,7 @@ older generation isn't offered.
 | gantry | The build's modules (the configured-build reader) and the import graph |
 | strand | Every JSON body, both ways |
 | reactor | The evented `std.Io`: stdin, timers, cancellation |
-| conduit | The configuring build and the watched build of the compiled roots, as children whose descendants end with them |
+| conduit | The configuring build and each build of the compiled roots, as children whose descendants end with them |
 | ensign | The command line (`comlink`, `comlink --log <file>`, `comlink --version`) |
 | blackbox | Logs |
 | shakedown | Simulated `Io` for the protocol tests, properties on the index, fuzzing the request path, the benchmarks |

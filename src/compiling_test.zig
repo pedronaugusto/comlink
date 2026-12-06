@@ -1,5 +1,6 @@
 //! The compiled roots' build against a real Zig: a package whose build declares the step as
-//! preflight's does, watched, its roots read into the workspace's types.
+//! preflight's does, built as the session starts and after a save, its roots read into the
+//! workspace's types.
 const std = @import("std");
 const compiling = @import("compiling.zig");
 const Workspace = @import("Workspace.zig");
@@ -65,11 +66,23 @@ const Sink = struct {
     }
 };
 
-/// The session, whose end ends any wait for its next build: a build that exits or never
-/// configures fails the test (its stderr logged by the session) rather than hangs it.
-fn watched(gpa: std.mem.Allocator, io: std.Io, options: compiling.Options, sink: Sink) anyerror!void {
+/// The session, whose end ends any wait for its next build: a session that ends fails the test
+/// (what the build wrote logged by the session) rather than hangs it.
+fn session(gpa: std.mem.Allocator, io: std.Io, options: compiling.Options, saves: *std.Io.Queue(compiling.Saved), sink: Sink) anyerror!void {
     defer sink.queue.close(io);
-    return compiling.watch(gpa, io, options, sink);
+    return compiling.run(gpa, io, options, saves, sink);
+}
+
+/// The environment the tests' builds take: this one, with the global cache of the build that
+/// compiled the test, where Zig's build runner already is. One the environment names may hold
+/// none, and compiling it takes minutes on a hosted runner, past `build_deadline`.
+fn buildEnviron(gpa: std.mem.Allocator, io: std.Io) !std.process.Environ.Map {
+    const global_cache = try std.Io.Dir.cwd().realPathFileAlloc(io, test_paths.global_cache, gpa);
+    defer gpa.free(global_cache);
+    var environ = try std.testing.environ.createMap(gpa);
+    errdefer environ.deinit();
+    try environ.put("ZIG_GLOBAL_CACHE_DIR", global_cache);
+    return environ;
 }
 
 /// How long one build may take: a cold cache builds the build runner first.
@@ -118,21 +131,18 @@ test "a member only a type function's instance types is found from the compiled 
     defer gpa.free(source);
     const cache = try std.Io.Dir.path.join(gpa, &.{ root, "cache" });
     defer gpa.free(cache);
-    // The global cache of the build that compiled this test, where Zig's build runner already
-    // is: one the environment names may hold none, and compiling it takes minutes on a hosted
-    // runner, past `build_deadline`. `--verbose` names each command the build runs, so a build
-    // that fails names, in the session's log, the last one it reached.
-    const global_cache = try std.Io.Dir.cwd().realPathFileAlloc(io, test_paths.global_cache, gpa);
-    defer gpa.free(global_cache);
-    var environ = try std.testing.environ.createMap(gpa);
+    var environ = try buildEnviron(gpa, io);
     defer environ.deinit();
-    try environ.put("ZIG_GLOBAL_CACHE_DIR", global_cache);
 
     var storage: [8]compiling.Update = undefined;
     var queue: std.Io.Queue(compiling.Update) = .init(&storage);
-    const argv: []const []const u8 = &.{ test_paths.zig, "build", "--verbose", "--listen=-" };
+    var slot: [1]compiling.Saved = undefined;
+    var saves: std.Io.Queue(compiling.Saved) = .init(&slot);
+    // `--verbose` names each command the build runs, so a build that fails names, in the
+    // session's log, the last one it reached.
+    const argv: []const []const u8 = &.{ test_paths.zig, "build", "--verbose" };
     const options: compiling.Options = .{ .argv = argv, .root = root, .prefix = prefix, .cache = cache, .environ = &environ };
-    var task = try io.concurrent(watched, .{ gpa, io, options, Sink{ .queue = &queue, .io = io } });
+    var task = try io.concurrent(session, .{ gpa, io, options, &saves, Sink{ .queue = &queue, .io = io } });
     var ended = false;
     defer {
         if (!ended) task.cancel(io) catch {};
@@ -185,9 +195,10 @@ test "a member only a type function's instance types is found from the compiled 
     try std.testing.expect(try workspace.definition(a, id, use) == null);
     _ = workspace.stale.remove(id);
 
-    // A save: the build compiles it again, and the new roots hold the moved lines.
+    // A save: the session builds again, and the new roots hold the moved lines.
     const moved = "//! Moved down a line.\n" ++ root_text;
     try tmp.dir.writeFile(io, .{ .sub_path = "src/root.zig", .data = moved });
+    try saves.putOne(io, .saved);
     const second = try nextBuilt(&queue, io);
     defer second.destroy();
     workspace.compiled = second.roots;
@@ -201,20 +212,26 @@ test "a member only a type function's instance types is found from the compiled 
     try std.testing.expectError(error.Canceled, task.cancel(io));
 }
 
-test "a build that exits at once ends the wait for its next build, rather than hangs it" {
+test "a build without the compiled roots' step ends its session, and the wait for its build with it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "pub fn build(b: *@import(\"std\").Build) void {\n    _ = b.standardTargetOptions(.{});\n}\n" });
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
     const prefix = try std.Io.Dir.path.join(gpa, &.{ root, "prefix" });
     defer gpa.free(prefix);
+    const cache = try std.Io.Dir.path.join(gpa, &.{ root, "cache" });
+    defer gpa.free(cache);
+    var environ = try buildEnviron(gpa, io);
+    defer environ.deinit();
     var storage: [8]compiling.Update = undefined;
     var queue: std.Io.Queue(compiling.Update) = .init(&storage);
-    // No build: `zig version` writes its version, less than one message, and exits.
-    const options: compiling.Options = .{ .argv = &.{ test_paths.zig, "version" }, .root = root, .prefix = prefix, .cache = prefix };
-    var task = try io.concurrent(watched, .{ gpa, io, options, Sink{ .queue = &queue, .io = io } });
+    var slot: [1]compiling.Saved = undefined;
+    var saves: std.Io.Queue(compiling.Saved) = .init(&slot);
+    const options: compiling.Options = .{ .argv = &.{ test_paths.zig, "build" }, .root = root, .prefix = prefix, .cache = cache, .environ = &environ };
+    var task = try io.concurrent(session, .{ gpa, io, options, &saves, Sink{ .queue = &queue, .io = io } });
     try std.testing.expectError(error.BuildSessionEnded, nextBuilt(&queue, io));
-    try std.testing.expectError(error.EndOfStream, task.await(io));
+    try std.testing.expectError(error.NoCompiledRootsStep, task.await(io));
 }
