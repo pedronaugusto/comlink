@@ -12,15 +12,14 @@ own.
 | Request | Answer | Where it comes from |
 |---|---|---|
 | `textDocument/definition` | The declaration a name or a member access names | glint's binder (`glint.binding.definition`), with no compile; a member of a value by `glint.Typed` (`.types = .compiled_or_written`): the compilation's type first, else the container type the source writes, marked `writtenType` |
-| `textDocument/references` | Every name and member access that binds to that declaration | the reference index (below), checked by the binder |
+| `textDocument/references` | Every name, member access, enum literal and struct literal's field that names that declaration | the reference index (below), checked by the binder, and a literal's member by its place's type (`glint.Typed.placeType`) |
+| `textDocument/rename` | The declaration and every place `references` finds, or a refusal saying why | the same, refused where a file spelling the name does not parse, the new name would collide with or shadow a declaration, or, for a member, a place spelling it as a member has no type (below) |
 | `textDocument/publishDiagnostics` | Parse and AstGen errors as you type, then glint's findings | `std.zig.Ast` and `std.zig.AstGen` in-process, then `glint.run` |
 | `textDocument/hover` | The declaration's first line, the type the compiled roots give a value, its doc comment | `glint.Typed` over the package's compiled roots (`glint.Compiled`, the DWARF of the gate's `preflight-compiled-roots` objects), reloaded after each build |
 | `textDocument/completion` | A holder's members after `.`, an enum literal's tags, the declarations in scope, an `@import` string's files and modules | `glint.Typed` for a holder's type, glint's scopes for the rest, over the text completed at the cursor until it parses |
 | `textDocument/formatting` | The document as `zig fmt` writes it | `std.zig.Ast.render` in-process |
 | `textDocument/codeAction` | Each glint finding's fix as a quick fix | glint's fixes (`Report.Edit`, `glint.Fix`) |
 | `$/cancelRequest` | The request's task is cancelled | `std.Io` cancellation |
-
-Rename comes after v1 (in "Next" below).
 
 ## Data layout
 
@@ -213,6 +212,28 @@ DWARF: the persistent compile is then the compiler's own server (`zig build-obj 
 configuring build (`configured.zig`) still reads the build runner's configuration over
 `--listen=-`: it asks for no steps, so the race is not reached.
 
+## Rename
+
+A rename writes the new name over the declaration and every place `references` finds. That is
+only right when no place that names the declaration goes unfound, so a rename that cannot know
+that is refused, saying where and why, instead of leaving a use behind:
+
+- **Outside the project.** Zig's library and a dependency are not the project's to edit.
+- **A file that does not parse.** Its names bind to nothing for certain. Any file the reference
+  index has spelling the name must parse.
+- **A collision.** A declaration of the new name in the same scope, or, where neither is a field,
+  in a scope that holds it or that it holds: Zig refuses both, as a duplicate and as shadowing.
+- **A member placed by nothing.** For a container's member (a field, an enum's tag, a container's
+  declaration), every place that spells it as a member must have a holder or a place whose type
+  is known. `holder.count` on an `anytype` holder, or `.{ .count = 1 }` initializing a variable
+  before the compiled roots are built (glint types a variable's place only from the
+  compilation), could each name it, so either refuses. A local is reached only by its name, so
+  no member syntax can name it, and its rename is not refused this way.
+
+A struct literal's field names the field of its place's type (the literal's own type, where it
+writes one), and an enum literal the tag of its place's type: `glint.Typed.placeType`. These count
+for `references` and `definition` too.
+
 ## Formatting
 
 `textDocument/formatting` renders the document's current generation with `std.zig.Ast.render`,
@@ -324,4 +345,3 @@ Each change lands in its own package, on its own branch, through its owner:
   package in its own cache, writing each open document's buffer there, so types follow typing and
   not only saving.
 - **Incremental builds** once glint reads the incremental linker's DWARF (above).
-- **Rename.** From the reference index, with each site confirmed by the binder.
