@@ -4,6 +4,7 @@ const comlink = @import("comlink");
 const ensign = @import("ensign");
 const reactor = @import("reactor");
 const options = @import("comlink_options");
+const log = std.log.scoped(.comlink);
 
 const Cli = struct {
     zig: []const u8 = "zig",
@@ -31,7 +32,11 @@ pub fn main(init: std.process.Init) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     // Without Zig's library, `std` names nothing; everything else still answers.
-    const zig_lib = comlink.toolchain.libDir(arena.allocator(), io, cli.zig) catch null;
+    const zig_lib = comlink.toolchain.libDir(arena.allocator(), io, cli.zig) catch |err| blk: {
+        log.warn("`{s} env` named no library directory ({t}): `std` names nothing", .{ cli.zig, err });
+        break :blk null;
+    };
+    if (zig_lib) |lib| log.info("std from {s}", .{lib});
     var input_buffer: [64 * 1024]u8 = undefined;
     var input = comlink.input.editor(io, &input_buffer);
     var output_buffer: [64 * 1024]u8 = undefined;

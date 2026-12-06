@@ -11,8 +11,9 @@ const std = @import("std");
 const comlink = @import("comlink");
 const conduit = @import("conduit");
 
-/// How long one transcript may take before the program is taken as stuck.
-const deadline: std.Io.Duration = .fromSeconds(20);
+/// How long one transcript may take before the program is taken as stuck: the build's, longer
+/// for a Debug program.
+const deadline: std.Io.Duration = .fromSeconds(@import("transcript_options").deadline_seconds);
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
@@ -74,25 +75,62 @@ const Names = struct {
     }
 };
 
-/// One transcript, on a program of its own.
+/// One transcript, on a program of its own. A transcript that fails says what the program
+/// wrote to stderr, its logs: why it stopped answering, where it says.
 fn replay(gpa: std.mem.Allocator, io: std.Io, program: []const u8, zig: []const u8, names: Names, text: []const u8) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
     var child = try conduit.Child.spawn(gpa, io, .{
         .argv = &.{ program, "--zig", zig },
-        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } },
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .pipe } },
     });
     defer child.deinit(io);
-    // A transcript that fails part way leaves the program reading: it is ended and reaped here,
-    // as `deinit` leaves a child to its own end.
+    var said: Said = .{};
+    var capturing = try io.concurrent(capture, .{ child.stderrFile().?, io, &said });
     var reaped = false;
-    errdefer if (!reaped) {
-        child.kill(io, .kill) catch {};
-        _ = child.wait(io) catch {};
+    converse(a, io, &child, names, text, &reaped) catch |err| {
+        // A transcript that fails part way leaves the program reading: it is ended and reaped
+        // here, as `deinit` leaves a child to its own end; its stderr then ends.
+        if (!reaped) {
+            child.kill(io, .kill) catch {};
+            _ = child.wait(io) catch {};
+        }
+        capturing.await(io);
+        std.debug.print("the program's stderr{s}:\n{s}\n", .{ if (said.cut) " (its first 64 KiB)" else "", said.bytes[0..said.len] });
+        return err;
     };
+    capturing.await(io);
+}
+
+/// The program's stderr, as far as it fits; the rest is read and dropped, so the program never
+/// waits on a full pipe.
+const Said = struct {
+    bytes: [64 * 1024]u8 = undefined,
+    len: usize = 0,
+    cut: bool = false,
+};
+
+fn capture(file: std.Io.File, io: std.Io, said: *Said) void {
+    var buffer: [4096]u8 = undefined;
+    var reader = file.readerStreaming(io, &buffer);
+    while (true) {
+        const room = said.bytes[said.len..];
+        if (room.len == 0) {
+            said.cut = true;
+            _ = reader.interface.discardRemaining() catch return;
+            return;
+        }
+        const n = reader.interface.readSliceShort(room) catch return;
+        if (n == 0) return;
+        said.len += n;
+    }
+}
+
+/// The transcript's lines against the running program, then its end and its exit status.
+fn converse(a: std.mem.Allocator, io: std.Io, child: *conduit.Child, names: Names, text: []const u8, reaped: *bool) !void {
     // A reply that never comes ends the program, so the read below ends too.
-    var watching = try io.concurrent(watch, .{ &child, io });
+    var watching = try io.concurrent(watch, .{ child, io });
     defer watching.cancel(io) catch {};
     var in_buffer: [64 * 1024]u8 = undefined;
     var input = child.stdinWriter(io, &in_buffer).?;
@@ -133,7 +171,7 @@ fn replay(gpa: std.mem.Allocator, io: std.Io, program: []const u8, zig: []const 
         else => return err,
     }
     const term = try child.wait(io);
-    reaped = true;
+    reaped.* = true;
     const want = status orelse return error.NoExitLine;
     const code = conduit.Child.exitCode(term) orelse return error.ProgramKilled;
     if (code != want) {

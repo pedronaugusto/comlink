@@ -404,6 +404,7 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         self.state = .running;
         const root_uri = given.rootUri orelse if (given.workspaceFolders) |folders| (if (folders.len > 0) folders[0].uri else null) else null;
         if (root_uri) |given_uri| self.root = try uri.toPath(self.gpa, given_uri);
+        log.info("initialize: root {s}, positions in {t}", .{ self.root orelse "none", self.encoding });
         return self.reply(a, id, protocol.InitializeResult{
             .capabilities = .{ .positionEncoding = @tagName(self.encoding) },
             .serverInfo = .{ .name = name, .version = self.options.version },
