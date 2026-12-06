@@ -63,6 +63,11 @@ pub const Options = struct {
     root: []const u8,
     /// The install prefix, absolute: the session's own, cleared as it starts.
     prefix: []const u8,
+    /// The build's local cache, absolute (`--cache-dir`): the session's, kept from one session
+    /// to the next. Not the one `ZIG_LOCAL_CACHE_DIR` names, which other builds write and
+    /// prune: a configuration the build cached there and reads back (`c/<digest>`) went
+    /// missing under it on CI.
+    cache: []const u8,
 };
 
 /// The command that serves a package's build protocol: `bay dev` when its manifest declares
@@ -96,7 +101,7 @@ pub fn watch(gpa: std.mem.Allocator, io: std.Io, options: Options, sink: anytype
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
     try argv.appendSlice(gpa, options.argv);
-    try argv.appendSlice(gpa, &.{ "-Dtarget=x86_64-linux", "--prefix", options.prefix });
+    try argv.appendSlice(gpa, &.{ "-Dtarget=x86_64-linux", "--prefix", options.prefix, "--cache-dir", options.cache });
     var child = try conduit.Child.spawn(gpa, io, .{
         .argv = argv.items,
         .cwd = options.root,

@@ -116,10 +116,12 @@ test "a member only a type function's instance types is found from the compiled 
     defer gpa.free(prefix);
     const source = try std.Io.Dir.path.join(gpa, &.{ root, "src", "root.zig" });
     defer gpa.free(source);
+    const cache = try std.Io.Dir.path.join(gpa, &.{ root, "cache" });
+    defer gpa.free(cache);
 
     var storage: [8]compiling.Update = undefined;
     var queue: std.Io.Queue(compiling.Update) = .init(&storage);
-    const options: compiling.Options = .{ .argv = &.{ test_paths.zig, "build", "--listen=-" }, .root = root, .prefix = prefix };
+    const options: compiling.Options = .{ .argv = &.{ test_paths.zig, "build", "--listen=-" }, .root = root, .prefix = prefix, .cache = cache };
     var task = try io.concurrent(watched, .{ gpa, io, options, Sink{ .queue = &queue, .io = io } });
     var ended = false;
     defer {
@@ -133,6 +135,11 @@ test "a member only a type function's instance types is found from the compiled 
     }
     const first = try nextBuilt(&queue, io);
     defer first.destroy();
+    // The build configured into the session's own cache, whatever `ZIG_LOCAL_CACHE_DIR` names.
+    var configurations = try tmp.dir.openDir(io, "cache/c", .{ .iterate = true });
+    defer configurations.close(io);
+    var each = configurations.iterate();
+    try std.testing.expect(try each.next(io) != null);
 
     var workspace: Workspace = undefined;
     try workspace.init(gpa, io);
@@ -196,7 +203,7 @@ test "a build that exits at once ends the wait for its next build, rather than h
     var storage: [8]compiling.Update = undefined;
     var queue: std.Io.Queue(compiling.Update) = .init(&storage);
     // No build: `zig version` writes its version, less than one message, and exits.
-    const options: compiling.Options = .{ .argv = &.{ test_paths.zig, "version" }, .root = root, .prefix = prefix };
+    const options: compiling.Options = .{ .argv = &.{ test_paths.zig, "version" }, .root = root, .prefix = prefix, .cache = prefix };
     var task = try io.concurrent(watched, .{ gpa, io, options, Sink{ .queue = &queue, .io = io } });
     try std.testing.expectError(error.BuildSessionEnded, nextBuilt(&queue, io));
     try std.testing.expectError(error.EndOfStream, task.await(io));

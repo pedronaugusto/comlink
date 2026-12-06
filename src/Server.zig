@@ -301,7 +301,8 @@ fn compiledRoots(self: *Server, a: std.mem.Allocator, root: []const u8) !void {
     };
     const argv = try compiling.command(a, manifest, self.options.zig, self.options.bay);
     const prefix = try std.Io.Dir.path.join(a, &.{ root, ".zig-cache", "comlink", "compiled-roots" });
-    try compiling.watch(self.gpa, self.io, .{ .argv = argv, .root = root, .prefix = prefix }, Sink{ .server = self });
+    const cache = try std.Io.Dir.path.join(a, &.{ root, ".zig-cache", "comlink", "cache" });
+    try compiling.watch(self.gpa, self.io, .{ .argv = argv, .root = root, .prefix = prefix, .cache = cache }, Sink{ .server = self });
 }
 
 /// Where the compiled roots' build reports: the dispatcher's queue.
