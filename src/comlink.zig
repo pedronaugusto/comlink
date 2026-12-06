@@ -19,8 +19,12 @@ pub const Workspace = @import("Workspace.zig");
 pub const configured = @import("configured.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");
+/// The Zig comlink reads `std` from.
+pub const toolchain = @import("toolchain.zig");
 
 test {
     std.testing.refAllDecls(@This());
     _ = @import("dispatch_test.zig");
+    _ = @import("index_test.zig");
+    _ = @import("request_fuzz_test.zig");
 }

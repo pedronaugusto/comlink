@@ -188,8 +188,9 @@ fn readMessages(self: *Server, input: *std.Io.Reader) void {
     }
 }
 
-/// Frees what the tasks put that the dispatcher never took.
-fn drain(self: *Server) void {
+/// Frees what the tasks put that the dispatcher never took: after `serve` returns, as `run`
+/// does, and as a test that feeds `serve` must when the session ends before its input does.
+pub fn drain(self: *Server) void {
     self.events.close(self.io);
     while (self.events.getOneUncancelable(self.io)) |event| switch (event) {
         .message => |body| self.gpa.free(body),

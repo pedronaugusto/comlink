@@ -111,9 +111,14 @@ pub const Diagnostic = struct {
 
 pub const PublishDiagnosticsParams = struct {
     uri: []const u8,
+    /// The document's version, left out for a document not open (LSP's `version?: integer`).
     version: ?i32 = null,
     diagnostics: []const Diagnostic,
+    pub const strand = .{ .fields = .{ .version = .{ .omit = .null_value } } };
 };
+
+/// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
+const outgoing = .{ Location, Diagnostic, PublishDiagnosticsParams, InitializeResult, Failure };
 
 /// How strand reads every body: an editor sends members comlink never reads.
 pub const parse_options: strand.json.ParseOptions = .{ .ignore_unknown_fields = true };
@@ -142,4 +147,27 @@ test "a location carries writtenType only when a written type gave it" {
     out.clearRetainingCapacity();
     try strand.json.write(&out.writer, Location{ .uri = "file:///w/b.zig", .range = range, .writtenType = true }, .{});
     try std.testing.expectEqualStrings("{\"uri\":\"file:///w/b.zig\",\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":8}},\"writtenType\":true}", out.written());
+}
+
+test "a member LSP makes optional is left out when it has no value, never written as null" {
+    // LSP's `name?: T` is absent or a T: an editor may refuse a null there. Every optional field
+    // of every type comlink writes says so to strand.
+    inline for (outgoing) |T| {
+        const info = @typeInfo(T).@"struct";
+        inline for (info.field_names, info.field_types) |field, Field| {
+            if (@typeInfo(Field) == .optional) {
+                if (!@hasDecl(T, "strand") or !@hasField(@TypeOf(T.strand.fields), field) or
+                    @field(T.strand.fields, field).omit != .null_value)
+                    @compileError(@typeName(T) ++ "." ++ field ++ " is optional and would be written as null");
+            }
+        }
+    }
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    // A closed document's diagnostics: no version.
+    try strand.json.write(&out.writer, PublishDiagnosticsParams{ .uri = "file:///w/b.zig", .diagnostics = &.{} }, .{});
+    try std.testing.expectEqualStrings("{\"uri\":\"file:///w/b.zig\",\"diagnostics\":[]}", out.written());
+    out.clearRetainingCapacity();
+    try strand.json.write(&out.writer, PublishDiagnosticsParams{ .uri = "file:///w/b.zig", .version = 3, .diagnostics = &.{} }, .{});
+    try std.testing.expectEqualStrings("{\"uri\":\"file:///w/b.zig\",\"version\":3,\"diagnostics\":[]}", out.written());
 }

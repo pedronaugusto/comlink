@@ -249,21 +249,30 @@ There is one binary, and a client per editor that only launches it:
 
 ## Tests
 
-- **The protocol driver:** the test runs the installed program over a pipe (conduit) and
-  replays fixed transcripts: initialize, open, edit, definition, references, hover,
-  diagnostics, cancel, shutdown. Each reply is compared byte for byte.
+- **The transcripts** (`test/transcripts/*.lsp`, run by `zig build test`): the built program
+  over a pipe (conduit), as an editor drives it, each on a program of its own. A transcript
+  is the messages sent (`> `), the messages the program must write next (`< `), byte for
+  byte, and the status it must end with (`exit `). `$ROOT`, `$ZIGLIB` and `$VERSION` stand
+  for the fixtures, Zig's library and comlink's version, so one transcript holds on every
+  machine. They cover the lifecycle (refusals before `initialize` and after `shutdown`, the
+  exit status with and without one, input that ends), navigation across files and into
+  std, a written type, edits and their diagnostics, and cancels that change nothing. A
+  reply that never comes fails at a deadline rather than hanging the suite.
 - **The dispatcher's schedules** (shakedown's `explore` on its simulated `Io`): a session of
   queries, a cancel and an edit, the editor making a call per message as the reader's read is,
   run in every schedule two preemptions reach. Each query is answered once, as its place in
   the session allows, before the shutdown's reply; every kind of answer is reached by some
   schedule; a lost wake fails as a reply that never comes, on a seed that replays it.
-- **Properties on the index** (shakedown): any sequence of edits gives the same answers
-  (definition, references, diagnostics) as a fresh index of the final texts. The cases
-  include a re-export chain (`a` reads `b`'s `pub const x = @import("c.zig").y`, and `c` is
-  the one edited).
-- **Fuzzing the request path** (shakedown): arbitrary bytes into the reader, and arbitrary
-  well-framed bodies into the dispatcher. No crash, every reply well-formed, and memory
-  bounded.
+- **Properties on the index** (shakedown's `check`, `src/index_test.zig`): any sequence of
+  edits, with queries read between them, gives the same definition and references at every
+  name as a fresh index of the final texts. The cases include a re-export chain (`a` reads
+  `b`'s `pub const x = @import("c.zig").y`, and `c` is the one edited) and a text that does
+  not parse. Diagnostics join the property when they come from AstGen in-process.
+- **Fuzzing the request path** (shakedown's `check`, the fuzzer's under `zig build test
+  --fuzz`; `src/request_fuzz_test.zig`): arbitrary bytes into the reader, which takes a
+  message or refuses the stream and always ends, and mutated editor messages into the
+  dispatcher, whose session always ends and whose every message is a JSON-RPC 2.0 reply,
+  error or notification. No crash, no leak, and a body bounded by `rpc.max_body`.
 - **The benchmark harness** (shakedown.bench) replays a transcript on relic and on Zig's std
   and records per-request latency (p50, p99) and peak memory. It's built now, and its numbers
   are measured in the benchmark phase on a quiet Mac.

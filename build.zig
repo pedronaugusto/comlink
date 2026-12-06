@@ -36,7 +36,6 @@ fn program(b: *std.Build, p: *std.Build, module: *std.Build.Module, target: std.
             .{ .name = "comlink_options", .module = stamped.createModule() },
             .{ .name = "ensign", .module = p.dependency("ensign", .{ .target = target, .optimize = optimize }).module("ensign") },
             .{ .name = "reactor", .module = p.dependency("reactor", .{ .target = target, .optimize = optimize }).module("reactor") },
-            .{ .name = "conduit", .module = p.dependency("conduit", .{ .target = target, .optimize = optimize }).module("conduit") },
         },
     }) });
 }
@@ -62,10 +61,27 @@ pub fn dev(b: *std.Build, tools: type) void {
     });
     const test_step = b.step("test", "Run the tests");
     test_step.dependOn(&b.addRunArtifact(tests).step);
-    const check = b.step("check", "Compile the tests and the program without running them");
+    // The transcripts: the program over pipes, each reply compared byte for byte.
+    const transcripts = b.addExecutable(.{ .name = name ++ "-transcripts", .root_module = b.createModule(.{
+        .root_source_file = p.path("test/transcripts.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = name, .module = module },
+            .{ .name = "conduit", .module = p.dependency("conduit", .{ .target = target, .optimize = optimize }).module("conduit") },
+        },
+    }) });
+    const replay = b.addRunArtifact(transcripts);
+    replay.addArtifactArg(server);
+    replay.addArg(b.graph.zig_exe);
+    replay.addArg(zon.version);
+    replay.addDirectoryArg(p.path("test/transcripts"));
+    replay.addDirectoryArg(p.path("test/fixtures"));
+    test_step.dependOn(&replay.step);
+    const check = b.step("check", "Compile the tests, the program and the transcripts' driver without running them");
     check.dependOn(&tests.step);
     check.dependOn(&server.step);
+    check.dependOn(&transcripts.step);
     b.installArtifact(server);
-    _ = module;
     _ = tools;
 }
