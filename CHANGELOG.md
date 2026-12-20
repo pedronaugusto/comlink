@@ -73,10 +73,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Pins the family's releases: aegis 0.5.0, glint 0.9.1, strand 0.16.0, gantry 0.5.0, conduit
-  0.11.1, reactor 0.10.1, ensign 0.4.1, preflight 0.22.0 and, in development, shakedown 0.8.0.
+  0.11.1, reactor 0.10.1, ensign 0.4.1, preflight 0.23.1 and, in development, shakedown 0.8.0.
   comlink needs Zig 0.17.1 (`minimum_zig_version`), as they do. What strand accepts in every
   body is its comptime `protocol.accept`.
-- Development on preflight 0.22.0, the workflow generated for it; `site` in ci/preflight.json
+- Development on preflight 0.23.1, the workflow generated for it, its options job compiling
+  `transcripts-optimize`'s four values; `site` in ci/preflight.json
   says what the package is in a release's `site.json`.
 
 ### Fixed

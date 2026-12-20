@@ -33,8 +33,8 @@
         // diagnostics run; and its gate, in dev. One pin for both, as bay lists a package
         // shipped and used in development.
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.22.0#1952655a04bdf5456ed998f2e7f7ed5148f7cd76",
-            .hash = "preflight-0.22.0-LX1Zwp9UNwCvAY_Xc33923B3Jtk_4VCS3CVrTfEQqCWC",
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.23.1#742fcc09b4b1f5a22f22d7050bfdfb23b18ef9bb",
+            .hash = "preflight-0.23.1-LX1ZwoEuOADMu1kzfkW-04R6AAHtfDV_ctYo7WRDochB",
         },
         .ensign = .{
             .url = "git+https://github.com/pedronaugusto/ensign?ref=v0.4.1#45d8faea58d7a5c1b94367dd075007ec50bc02f1",
