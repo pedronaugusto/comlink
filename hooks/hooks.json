@@ -1,0 +1,20 @@
+{
+  "description": "comlink's hooks: the LSP guidance as a session in a Zig tree starts, and the parse and AstGen errors of the .zig files a Bash command changed",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [{ "type": "command", "command": "comlink hook session-start", "timeout": 10 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "comlink hook bash", "timeout": 30 }]
+      },
+      {
+        "matcher": "Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [{ "type": "command", "command": "comlink hook edit", "timeout": 10 }]
+      }
+    ]
+  }
+}

@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Claude Code hooks, run by the plugin (`hooks/hooks.json`) as `comlink hook <event>`, and
+  the session's watcher, `comlink watch --claude <pid> --root <dir>`. In a Zig tree a starting
+  session is told to load the deferred LSP tool and how diagnostics reach it, and its watcher
+  starts. After each Bash command the `.zig` files it changed, found by effect, never by
+  reading the command, are checked as an open document is (parse and AstGen errors), and their
+  errors come back as the Edit diagnostics do; Edit and Write drain the watcher. The watcher
+  stats the `.zig` files it holds at each question, so an edit is named there and then, however
+  far behind the system's file events are (seconds, on a loaded Mac's FSEvents); those events,
+  through lookout, only tell it of new files, named at the next question after they arrive. It
+  holds 32768 files at most, said once where a tree has more; a watcher that is missing is
+  started, and said in one line. macOS and Linux; on Windows only Edit and Write are checked.
+
 - A Zig language server over stdio: `initialize` (UTF-8 positions where the editor offers
   them, else UTF-16), open/change/close with incremental edits, parse diagnostics,
   `textDocument/definition` and `textDocument/references` across the build's modules and
@@ -72,8 +84,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Pins the family's releases: aegis 0.5.1, glint 0.9.1, strand 0.16.0, gantry 0.5.0, conduit
-  0.11.1, reactor 0.10.1, ensign 0.4.1, preflight 0.23.1 and, in development, shakedown 0.8.0.
+- Pins the family's releases: aegis 0.5.1 (its RunPool no longer loses a free span, which
+  stopped the transcripts), glint 0.9.1, strand 0.16.0, gantry 0.5.0, conduit 0.11.1, reactor
+  0.10.1, ensign 0.4.1, lookout 0.8.2 (new: the hooks' watcher), preflight 0.23.1 and, in
+  development, shakedown 0.8.0.
   comlink needs Zig 0.17.1 (`minimum_zig_version`), as they do. What strand accepts in every
   body is its comptime `protocol.accept`.
 - Development on preflight 0.23.1, the workflow generated for it, its options job compiling

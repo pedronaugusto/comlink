@@ -17,6 +17,25 @@ pub fn editor(io: std.Io, buffer: []u8) std.Io.File.Reader {
     return std.Io.File.stdin().readerStreaming(io, buffer);
 }
 
+/// What Claude Code tells a hook: standard input, read whole, at most `limit` bytes
+/// (`error.StreamTooLong` past it).
+pub fn hook(io: std.Io, a: std.mem.Allocator, limit: usize) ![]u8 {
+    var buffer: [4096]u8 = undefined;
+    var stdin = std.Io.File.stdin().readerStreaming(io, &buffer);
+    return stdin.interface.allocRemaining(a, .limited(limit));
+}
+
+/// A session's watcher and its hooks to each other: a reader of the unix socket between them.
+pub fn socket(io: std.Io, stream: std.Io.net.Stream, buffer: []u8) std.Io.net.Stream.Reader {
+    return stream.reader(io, buffer);
+}
+
+/// A session's watcher and its hooks to each other (`Watch`): what one end wrote to the socket,
+/// read to its end, at most `limit` bytes (`error.StreamTooLong` past it).
+pub fn watcher(reader: *std.Io.Reader, a: std.mem.Allocator, limit: usize) ![]u8 {
+    return reader.allocRemaining(a, .limited(limit));
+}
+
 /// The build's protocol: the configuring build's standard output, read as a stream; each frame
 /// is bounded where it is read (`configured.read`).
 pub fn build(io: std.Io, stdout: std.Io.File, buffer: []u8) std.Io.File.Reader {

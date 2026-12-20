@@ -57,7 +57,23 @@ the configuration for each, and which were checked against comlink:
 - **Neovim** (0.11+, or nvim-lspconfig), **Helix**, **Zed** and **Emacs** (eglot): a few lines of
   configuration.
 - **Claude Code:** the plugin in the gusto-plugins marketplace,
-  `claude plugin install comlink@gusto-plugins`.
+  `claude plugin install comlink@gusto-plugins`. Claude Code hands the server only what its
+  Edit and Write tools touch, so the plugin also runs comlink's hooks (`hooks/hooks.json`):
+  - `comlink hook session-start`: in a Zig tree (a `build.zig` in the session's directory, above
+    it, or up to two directories below), the session is told how to load the deferred LSP tool
+    and how diagnostics reach it, and the session's watcher starts.
+  - `comlink hook bash`, after each Bash command: the `.zig` files the command changed (sed,
+    perl, a script, git), found by the session's watcher (`comlink watch`, one per session,
+    ending with it), are checked as the server checks an open file, and their parse and AstGen
+    errors come back as the Edit diagnostics do. The watcher looks at each `.zig` file it holds
+    when asked, so an edit is found at once whatever the system's file events are doing; those
+    events tell it only of new files. Nothing changed, nothing is said; a watcher that is
+    missing, or a tree past its 32768 files, is said in one line. At most 64 files a command.
+  - `comlink hook edit`, after Edit and Write: the watcher forgets what they changed, which the
+    server checks.
+
+  The watcher runs on macOS and Linux (lookout: FSEvents, inotify); on Windows only Edit and
+  Write are checked.
 
 ## Testing
 

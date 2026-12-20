@@ -10,6 +10,26 @@ const log = std.log.scoped(.comlink);
 const Cli = struct {
     zig: []const u8 = "zig",
     bay: []const u8 = "bay",
+    command: ?union(enum) {
+        hook: struct {
+            event: comlink.hook.Event,
+            pub const spec: ensign.Spec(@This()) = .{
+                .about = "Run a Claude Code hook: its input on stdin, what the session is told on stdout",
+                .options = .{ .event = .{ .positional = true, .help = "session-start, bash (after a Bash command) or edit (after Edit or Write)" } },
+            };
+        },
+        watch: struct {
+            claude: comlink.Watch.Pid,
+            root: []const u8,
+            pub const spec: ensign.Spec(@This()) = .{
+                .about = "Watch a Claude Code session's tree for its hooks, until its claude process ends (the session-start hook starts it)",
+                .options = .{
+                    .claude = .{ .value_name = "PID", .help = "The session's claude process" },
+                    .root = .{ .value_name = "DIR", .help = "The session's directory, absolute" },
+                },
+            };
+        },
+    } = null,
     pub const spec: ensign.Spec(@This()) = .{
         .name = comlink.name,
         .version = options.version,
@@ -41,6 +61,18 @@ pub fn main(init: std.process.Init) !void {
     defer runtime.deinit();
     try runtime.start();
     const io = runtime.io();
+    if (cli.command) |command| switch (command) {
+        .hook => |h| {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            return hook(gpa, io, arena.allocator(), h.event, init.environ_map);
+        },
+        .watch => |w| {
+            var path_buffer: [comlink.Watch.max_path]u8 = undefined;
+            const path = comlink.Watch.socketPath(&path_buffer, init.environ_map.get("TMPDIR"), w.claude);
+            return comlink.Watch.serve(gpa, io, path, w.root, w.claude);
+        },
+    };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     // Without Zig's library, `std` names nothing; everything else still answers.
@@ -58,4 +90,17 @@ pub fn main(init: std.process.Init) !void {
     defer server.deinit();
     const status = try server.run(&input.interface);
     std.process.exit(status);
+}
+
+/// A Claude Code hook: what it is given on stdin, what the session is told on stdout. The
+/// session's claude process is `CLAUDE_PID`, which Claude Code gives the processes it starts.
+fn hook(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, event: comlink.hook.Event, environ: *const std.process.Environ.Map) !void {
+    const given = try comlink.input.hook(io, a, comlink.hook.max_given);
+    const claude: ?comlink.Watch.Pid = if (environ.get("CLAUDE_PID")) |text| std.fmt.parseInt(comlink.Watch.Pid, text, 10) catch null else null;
+    const program = std.process.executablePathAlloc(io, a) catch null;
+    const told = try comlink.hook.run(gpa, io, a, event, given, claude, environ.get("TMPDIR"), .{ .program = program });
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
+    try comlink.hook.write(&stdout.interface, event, told);
+    try stdout.interface.flush();
 }

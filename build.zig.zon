@@ -40,6 +40,10 @@
             .url = "git+https://github.com/pedronaugusto/ensign?ref=v0.4.1#45d8faea58d7a5c1b94367dd075007ec50bc02f1",
             .hash = "ensign-0.4.1-6eMTDzO-BQCAFlVHXFEpPg2KC6_871srsftzdW34kbQc",
         },
+        .lookout = .{
+            .url = "git+https://github.com/pedronaugusto/lookout?ref=v0.8.2#6a78bbea2d4bca78e22b2ad8239a07027ab9e9a2",
+            .hash = "lookout-0.8.2-EbT0_3_-FACWX9RY9eYXqoOR17Ubrq1g_52xJJSIAeDz",
+        },
     },
     .dev_dependencies = .{
         .shakedown = .{

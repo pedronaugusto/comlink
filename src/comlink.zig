@@ -25,6 +25,10 @@ pub const Server = @import("Server.zig");
 pub const toolchain = @import("toolchain.zig");
 /// Where bytes from outside enter the server.
 pub const input = @import("input.zig");
+/// The session's watcher, which finds the `.zig` files a Bash command changed.
+pub const Watch = @import("Watch.zig");
+/// Claude Code's hooks: the guidance as a session starts, and the errors of what Bash changed.
+pub const hook = @import("hook.zig");
 
 test {
     std.testing.refAllDecls(@This());
