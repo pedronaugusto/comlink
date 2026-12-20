@@ -1,0 +1,3 @@
+{
+  "site": {"description": "A Zig language server built on glint and gantry", "category": "development", "license": "MIT"}
+}

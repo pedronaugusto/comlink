@@ -68,7 +68,7 @@ fn index(workspace: *Workspace, io: std.Io, chosen: [paths.len][]const u8) !void
 }
 
 fn property(_: void, c: *shakedown.Case) !void {
-    const io = c.io();
+    const io = std.testing.io;
     var chosen: [paths.len][]const u8 = undefined;
     for (&chosen, texts) |*each, options| each.* = options[0];
     var edited: Workspace = undefined;
