@@ -93,6 +93,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Development on preflight 0.23.1, the workflow generated for it, its options job compiling
   `transcripts-optimize`'s four values; `site` in ci/preflight.json
   says what the package is in a release's `site.json`.
+- The Claude Code plugin names comlink's version (`.claude-plugin/plugin.json`), so its users
+  are offered releases rather than every commit on main; a test holds it to `build.zig.zon`'s.
 
 ### Fixed
 

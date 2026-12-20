@@ -65,7 +65,10 @@ pub fn dev(b: *std.Build, _: type) void {
     const test_paths = b.addOptions();
     test_paths.addOption([]const u8, "zig", b.graph.zig_exe);
     test_paths.addOptionPathUntracked("global_cache", b.graph.path(.global_cache, "."));
+    // The plugin's manifest names the package's version, which a test holds the two to.
+    test_paths.addOption([]const u8, "version", zon.version);
     tests_module.addOptions("test_paths", test_paths);
+    tests_module.addAnonymousImport("plugin.json", .{ .root_source_file = p.path(".claude-plugin/plugin.json") });
     const tests = b.addTest(.{
         .name = name ++ "-tests",
         .filters = if (test_filter) |filter| &.{filter} else &.{},

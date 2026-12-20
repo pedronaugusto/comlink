@@ -1,5 +1,6 @@
 {
   "name": "comlink",
+  "version": "0.0.0",
   "description": "Zig code intelligence from comlink, a language server for Zig: definition, references and diagnostics through the LSP tool (deferred: load it with ToolSearch \"select:LSP\"), and the parse and AstGen errors of .zig files that Edit, Write or a Bash command changed",
   "author": {
     "name": "Pedro Augusto"

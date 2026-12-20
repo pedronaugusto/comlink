@@ -40,4 +40,5 @@ test {
     _ = @import("rename_test.zig");
     _ = @import("diff.zig");
     _ = @import("format_test.zig");
+    _ = @import("plugin_test.zig");
 }
