@@ -205,6 +205,9 @@ pub const Start = struct {
     program: ?[]const u8,
 
     pub fn run(start: Start, io: std.Io, claude: Watch.Pid, root: []const u8) !void {
+        // The spawn below is POSIX's (`.pgid` is a process group): where there is no watcher,
+        // Windows among them, it is never compiled.
+        if (comptime !Watch.supported) return;
         const program = start.program orelse return;
         var pid_text: [16]u8 = undefined;
         const argv = [_][]const u8{ program, "watch", "--claude", try std.mem.print((&pid_text), "{d}", .{claude}), "--root", root };

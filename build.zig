@@ -80,6 +80,9 @@ pub fn dev(b: *std.Build, _: type) void {
     // drives it in Debug, every safety check kept for a compile that fits a cold job; the
     // release and nightly tiers drive it in their legs' modes.
     const driven = if (transcripts_optimize == optimize) package else b.dependency(name, .{ .target = target, .optimize = transcripts_optimize });
+    // A driver built for another architecture than this host's runs under an emulator.
+    const transcripts_options = b.addOptions();
+    transcripts_options.addOption(bool, "emulated", target.result.cpu.arch != b.graph.host.result.cpu.arch);
     const transcripts = b.addExecutable(.{ .name = name ++ "-transcripts", .root_module = b.createModule(.{
         .root_source_file = p.path("test/transcripts.zig"),
         .target = target,
@@ -87,6 +90,7 @@ pub fn dev(b: *std.Build, _: type) void {
         .imports = &.{
             .{ .name = name, .module = driven.module(name) },
             .{ .name = "conduit", .module = driven.builder.dependency("conduit", .{ .target = target, .optimize = transcripts_optimize }).module("conduit") },
+            .{ .name = "transcripts_options", .module = transcripts_options.createModule() },
         },
     }) });
     const replay = b.addRunArtifact(transcripts);

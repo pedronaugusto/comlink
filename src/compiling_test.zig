@@ -77,12 +77,21 @@ fn session(gpa: std.mem.Allocator, io: std.Io, options: compiling.Options, saves
 /// compiled the test, where Zig's build runner already is. One the environment names may hold
 /// none, and compiling it takes minutes on a hosted runner, past `build_deadline`.
 fn buildEnviron(gpa: std.mem.Allocator, io: std.Io) !std.process.Environ.Map {
+    try needHostZig(io);
     const global_cache = try std.Io.Dir.cwd().realPathFileAlloc(io, test_paths.global_cache, gpa);
     defer gpa.free(global_cache);
     var environ = try std.testing.environ.createMap(gpa);
     errdefer environ.deinit();
     try environ.put("ZIG_GLOBAL_CACHE_DIR", global_cache);
     return environ;
+}
+
+/// Skips a test that runs the Zig which built the tests, with its global cache, where neither is
+/// there: a run inside a virtual machine (FreeBSD under KVM, riscv64 under QEMU) reaches no host
+/// path, and the host's Zig would not run there.
+pub fn needHostZig(io: std.Io) !void {
+    std.Io.Dir.cwd().access(io, test_paths.zig, .{}) catch return error.SkipZigTest;
+    std.Io.Dir.cwd().access(io, test_paths.global_cache, .{}) catch return error.SkipZigTest;
 }
 
 /// How long one build may take: a cold cache builds the build runner first.

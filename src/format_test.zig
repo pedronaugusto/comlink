@@ -6,6 +6,7 @@ const Workspace = @import("Workspace.zig");
 const diff = @import("diff.zig");
 const toolchain = @import("toolchain.zig");
 const test_paths = @import("test_paths");
+const compiling_test = @import("compiling_test.zig");
 const t = std.testing;
 
 const Fixture = struct {
@@ -57,6 +58,7 @@ test "a formatted document is formatted by nothing, and one that does not parse 
 
 /// What `zig fmt --stdin` writes for `text`.
 fn zigFmt(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    try compiling_test.needHostZig(t.io);
     var child = try conduit.Child.spawn(a, t.io, .{ .argv = &.{ test_paths.zig, "fmt", "--stdin" }, .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .pipe } } });
     defer child.deinit(t.io);
     var output = try child.exchange(a, t.io, text, .{});
@@ -68,6 +70,7 @@ test "std's sources, their indentation taken from every line or every seventh, f
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    try compiling_test.needHostZig(t.io);
     const lib = try toolchain.libDir(a, t.io, test_paths.zig);
     const sources = [_][]const u8{ "std/array_list.zig", "std/hash_map.zig", "std/zig/tokenizer.zig", "std/mem.zig" };
     for (sources) |relative| for ([_]usize{ 1, 7 }) |every| {

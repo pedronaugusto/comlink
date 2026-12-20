@@ -11,13 +11,17 @@ const std = @import("std");
 const builtin = @import("builtin");
 const comlink = @import("comlink");
 const conduit = @import("conduit");
+const transcripts_options = @import("transcripts_options");
 
 /// How long one transcript may take before the program is taken as stuck, by the program's mode,
 /// which is this driver's (build.zig builds both in `-Dtranscripts-optimize`). Debug answers each
 /// transcript about 7 times slower: measured 12-06 on an M-series Mac, lint.lsp 11.0-13.4 s in
 /// Debug against 1.7-1.9 s in ReleaseSafe and navigate.lsp 8.4 s against 1.15 s, nearly all of it
-/// AstGen of the std files a query reads; a hosted macOS runner (3 cores) took past 20 s.
-const deadline: std.Io.Duration = .fromSeconds(if (builtin.mode == .debug) 120 else 20);
+/// AstGen of the std files a query reads; a hosted macOS runner (3 cores) took past 20 s. Built
+/// for another architecture than the build's host, the driver runs under an emulator (riscv64
+/// under QEMU), which is slower again: lint.lsp and navigate.lsp passed 20 s there in ReleaseSafe,
+/// so it takes Debug's bound.
+const deadline: std.Io.Duration = .fromSeconds(if (builtin.mode == .debug or transcripts_options.emulated) 120 else 20);
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
