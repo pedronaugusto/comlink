@@ -626,7 +626,8 @@ fn readDirectory(self: *Workspace, a: std.mem.Allocator, directory: []const u8, 
             // is; one to a directory is not followed.
             const stat = entry.dir.statFile(self.io, entry.basename, .{}) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
-                else => continue, // A link to nothing.
+                error.FileNotFound, error.SymLinkLoop => continue, // A link to nothing.
+                else => return self.miss(try std.Io.Dir.path.join(a, &.{ directory, entry.path })),
             };
             break :kind if (entry.kind == .sym_link and stat.kind == .directory) .sym_link else stat.kind;
         };
@@ -699,7 +700,7 @@ pub fn packageOf(self: *Workspace, a: std.mem.Allocator, file_path: []const u8) 
             if (package == null) scripted = at else package = at;
         }
         if (self.root) |root| if (std.mem.eql(u8, root, at) and (package != null or scripted != null)) break;
-        if ((package != null or scripted != null) and !holdsSource(std.Io.Dir.path.basename(at))) break;
+        if (!holdsSource(std.Io.Dir.path.basename(at))) break;
     }
     return package orelse scripted;
 }
