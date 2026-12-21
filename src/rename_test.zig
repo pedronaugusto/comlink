@@ -162,11 +162,11 @@ test "references find a struct literal's field and an enum literal, by the type 
     try fixture.init();
     defer fixture.deinit();
     const a = fixture.arena.allocator();
-    const count = try fixture.workspace.references(a, fixture.b, std.mem.find(u8, b_text, "count").?, false);
+    const count = (try fixture.workspace.references(a, fixture.b, std.mem.find(u8, b_text, "count").?, false)).?;
     var in_literal = false;
     for (count) |each| in_literal = in_literal or (std.meta.eql(each.file, fixture.a) and each.start == std.mem.find(u8, a_text, ".count = 2").? + 1);
     try t.expect(in_literal);
-    const slow = try fixture.workspace.references(a, fixture.b, std.mem.find(u8, b_text, "slow").?, false);
+    const slow = (try fixture.workspace.references(a, fixture.b, std.mem.find(u8, b_text, "slow").?, false)).?;
     try t.expectEqual(@as(usize, 1), slow.len);
     try t.expectEqual(std.mem.find(u8, a_text, ".slow").? + 1, slow[0].start);
 }

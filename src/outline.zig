@@ -29,11 +29,12 @@ pub const Symbol = struct {
     }
 };
 
-/// The declarations of `tree`, in the order they are written; none for one that does not parse,
-/// whose nodes are not all there. Names point into the tree's source.
+/// The declarations of `tree`, in the order they are written; of one that does not parse, whose
+/// nodes are not all there, what its tokens show (`shown`). Names point into the tree's source.
 pub fn of(a: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]Symbol {
     var out: std.ArrayList(Symbol) = .empty;
-    if (tree.errors.len != 0 or tree.mode != .zig) return out.items;
+    if (tree.mode != .zig) return out.items;
+    if (tree.errors.len != 0) return shown(a, tree);
     for (tree.rootDecls()) |member| try add(a, tree, member, null, &out);
     // Past the root, which is a container of its own and is read above.
     for (1..tree.nodes.len) |index| {
@@ -55,6 +56,70 @@ pub fn of(a: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]Symb
         try open.append(a, @intCast(index)); // safe: fewer declarations than nodes
     }
     return out.items;
+}
+
+/// The functions, constants, variables and tests a text that does not parse shows by its tokens:
+/// each `fn`, `const` or `var` before a name, and each `test`, none in another. A function or a
+/// test goes on to where the next one starts, a constant or a variable is its name.
+fn shown(a: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]Symbol {
+    var out: std.ArrayList(Symbol) = .empty;
+    const tags = tree.tokens.items(.tag);
+    const starts = tree.tokens.items(.start);
+    var open: ?usize = null;
+    for (tags, 0..) |tag, index| {
+        const token: Ast.TokenIndex = @intCast(index); // safe: a tree's tokens are counted in u32
+        const kind: Kind = switch (tag) {
+            .keyword_fn => .function,
+            .keyword_const => .constant,
+            .keyword_var => .variable,
+            .keyword_test => .@"test",
+            else => continue,
+        };
+        const named = index + 1 < tags.len and (tags[index + 1] == .identifier or (kind == .@"test" and tags[index + 1] == .string_literal));
+        if (!named and kind != .@"test") continue; // `*const u8`, `fn (u32) void`: a type.
+        // `*const T`, `[]const u8`: a pointer's, not a declaration's.
+        if (kind == .constant and index > 0) switch (tags[index - 1]) {
+            .asterisk, .asterisk_asterisk, .r_bracket, .keyword_align, .keyword_volatile, .keyword_allowzero => continue,
+            else => {},
+        };
+        const name_token = if (named) token + 1 else token;
+        const name_end = starts[name_token] + @as(u32, @intCast(tree.tokenSlice(name_token).len)); // safe: a source is under 4 GiB
+        const name_start = starts[name_token];
+        const runs = kind == .function or kind == .@"test";
+        if (runs) {
+            if (open) |last| out.items[last].end = starts[token];
+            open = out.items.len;
+        }
+        try out.append(a, .{
+            .name = tree.source[if (kind == .@"test") starts[token] else name_start..name_end],
+            .kind = kind,
+            .start = starts[token],
+            .end = if (runs) @intCast(tree.source.len) else name_end, // safe: as above
+            .name_start = name_start,
+            .name_end = name_end,
+        });
+    }
+    return out.items;
+}
+
+/// Where the last name of `symbol`'s value starts, where the value is a name or a member access
+/// (`const f = a.b.f;`): another name of what that names. Null for any other.
+pub fn aliased(tree: *const Ast, symbol: Symbol) ?u32 {
+    if (tree.errors.len != 0) return null;
+    for (tree.nodes.items(.tag), 0..) |tag, index| switch (tag) {
+        .simple_var_decl, .global_var_decl, .local_var_decl, .aligned_var_decl => {
+            const variable = tree.fullVarDecl(@fromBackingInt(@intCast(index))).?; // safe: as in `of`
+            if (tree.tokenStart(variable.ast.mut_token + 1) != symbol.name_start or tree.tokenTag(variable.ast.mut_token) != .keyword_const) continue;
+            const value = variable.ast.init_node.unwrap() orelse return null;
+            return switch (tree.nodeTag(value)) {
+                .identifier => tree.tokenStart(tree.nodeMainToken(value)),
+                .field_access => tree.tokenStart(tree.nodeData(value).node_and_token[1]),
+                else => null,
+            };
+        },
+        else => {},
+    };
+    return null;
 }
 
 /// The innermost declaration code runs in at byte `at`: a function, else a test; null in none
@@ -120,17 +185,24 @@ fn declares(tree: *const Ast, variable: Ast.full.VarDecl) Kind {
     };
 }
 
-/// Each call of `tree`, by the token of the name it calls (`f` in `f()`, `g` in `x.g()`), in the
-/// order of the tokens; a call of anything else (`table[i]()`) names no function.
+/// Each call of `tree`, by the token of the name it calls (`f` in `f()`, `g` in `x.g()`, `init` in
+/// `.init()`), in the order of the tokens; a call of anything else (`table[i]()`) names no function.
+/// Of a tree that does not parse, each name before a parenthesis but a function's own.
 pub fn calls(a: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]const Ast.TokenIndex {
     var out: std.ArrayList(Ast.TokenIndex) = .empty;
-    if (tree.errors.len != 0) return out.items;
+    if (tree.errors.len != 0) {
+        const tags = tree.tokens.items(.tag);
+        for (tags[0..tags.len -| 1], 0..) |tag, index| if (tag == .identifier and tags[index + 1] == .l_paren and (index == 0 or tags[index - 1] != .keyword_fn))
+            try out.append(a, @intCast(index)); // safe: a tree's tokens are counted in u32
+        return out.items;
+    }
     for (0..tree.nodes.len) |index| {
         var buffer: [1]Ast.Node.Index = undefined;
         const call = tree.fullCall(&buffer, @fromBackingInt(@intCast(index))) orelse continue; // safe: as in `of`
         switch (tree.nodeTag(call.ast.fn_expr)) {
             .identifier => try out.append(a, tree.nodeMainToken(call.ast.fn_expr)),
             .field_access => try out.append(a, tree.nodeData(call.ast.fn_expr).node_and_token[1]),
+            .enum_literal => try out.append(a, tree.nodeMainToken(call.ast.fn_expr)),
             else => {},
         }
     }
@@ -172,7 +244,10 @@ const sample =
     \\test "pairs" {
     \\    _ = (Pair{ .left = 1 }).sum();
     \\}
-    \\test {}
+    \\test {
+    \\    const pair: Pair = .make(1);
+    \\    _ = pair;
+    \\}
     \\
 ;
 
@@ -209,6 +284,19 @@ test "an outline is each container's members and the tests, in the order written
     , text.written());
 }
 
+test "another name of a function is a constant whose value is its name" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const source = "const f = x.y.g;\nconst h = f;\nvar v = f;\nconst n = f();\n";
+    const tree = try Ast.parse(a, source, .{});
+    const outline = try of(a, &tree);
+    try t.expectEqual(@as(?u32, std.mem.find(u8, source, "g;").?), aliased(&tree, outline[0]));
+    try t.expectEqual(@as(?u32, std.mem.find(u8, source, "f;").?), aliased(&tree, outline[1]));
+    try t.expect(aliased(&tree, outline[2]) == null);
+    try t.expect(aliased(&tree, outline[3]) == null);
+}
+
 test "a call is in the innermost function or test it is written in, and is named by what it calls" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
@@ -217,13 +305,18 @@ test "a call is in the innermost function or test it is written in, and is named
     const outline = try of(a, &tree);
     var text: std.Io.Writer.Allocating = .init(a);
     for (try calls(a, &tree)) |token| try text.writer.print("{s} in {s}\n", .{ tree.tokenSlice(token), outline[running(outline, tree.tokenStart(token)).?].name });
-    try t.expectEqualStrings("add in sum\nsum in test \"pairs\"\n", text.written());
+    try t.expectEqualStrings("add in sum\nsum in test \"pairs\"\nmake in test\n", text.written());
     try t.expect(running(outline, 0) == null);
 }
 
-test "a text that does not parse has no outline" {
+test "a text that does not parse shows the declarations and the calls its tokens do" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
-    const tree = try Ast.parse(arena.allocator(), "const a = ;\nfn b() void {}\n", .{});
-    try t.expectEqual(@as(usize, 0), (try of(arena.allocator(), &tree)).len);
+    const a = arena.allocator();
+    const tree = try Ast.parse(a, "const a = ;\nfn b(p: *const u8) void {\n    c(p);\n}\ntest \"d\" {\n    b(1);\n}\n", .{});
+    const outline = try of(a, &tree);
+    var text: std.Io.Writer.Allocating = .init(a);
+    for (outline) |symbol| try text.writer.print("{s} {t}\n", .{ symbol.name, symbol.kind });
+    for (try calls(a, &tree)) |token| try text.writer.print("{s} in {s}\n", .{ tree.tokenSlice(token), outline[running(outline, tree.tokenStart(token)).?].name });
+    try t.expectEqualStrings("a constant\nb function\ntest \"d\" test\nc in b\nb in test \"d\"\n", text.written());
 }

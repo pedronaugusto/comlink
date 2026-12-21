@@ -443,6 +443,7 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         self.state = .running;
         const root_uri = given.rootUri orelse if (given.workspaceFolders) |folders| (if (folders.len > 0) folders[0].uri else null) else null;
         if (root_uri) |given_uri| self.root = try uri.toPath(self.gpa, given_uri);
+        if (self.root) |root| self.workspace.root = self.workspace.names.get(try self.workspace.names.intern(try Workspace.canonical(a, root)));
         log.info("initialize: root {s}, positions in {t}", .{ self.root orelse "none", self.encoding });
         return self.reply(a, id, protocol.InitializeResult{
             .capabilities = .{ .positionEncoding = @tagName(self.encoding) },
@@ -701,10 +702,17 @@ fn answered(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, found: any
     return self.encode(protocol.Reply(@TypeOf(result)){ .id = id, .result = result });
 }
 
+const unfound = "nothing comlink can read says which declaration this names, so its uses cannot be told from other places that spell it";
+
 /// Why a query about a whole package failed, as whoever asked reads it.
 fn unanswered(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, err: anyerror) std.mem.Allocator.Error!protocol.Failure {
     return switch (err) {
         error.PackageTooLarge => failure(id, .request_failed, std.fmt.comptimePrint("the package holds more than {d} .zig files, so they cannot all be read, and an answer could be missing some", .{Workspace.max_package_files})),
+        error.RootTooLarge => failure(id, .request_failed, std.fmt.comptimePrint("the session's root holds more than {d} files and directories, so the packages that use this one cannot all be found", .{Workspace.max_root_entries})),
+        error.DocumentNotRead => failure(id, .request_failed, "the document cannot be read, so nothing in it can be answered about"),
+        error.DeclarationNotFound => failure(id, .request_failed, unfound),
+        error.NoPackage => failure(id, .request_failed, "no document is open and the session's root is in no package, so there is nothing to search: open a file of the package first"),
+        error.ItemMoved => failure(id, .content_modified, "the file changed since the item was prepared: ask textDocument/prepareCallHierarchy again"),
         error.PackageFileNotRead => failure(id, .request_failed, try a.print("{s} cannot be read, and an answer could be missing what it holds", .{self.workspace.names.get(self.workspace.missed.?)})),
         else => failure(id, .internal_error, @errorName(err)),
     };
@@ -964,20 +972,22 @@ fn frame(a: std.mem.Allocator, out: *std.Io.Writer, params: protocol.PublishDiag
 }
 
 fn references(self: *Server, a: std.mem.Allocator, given: protocol.ReferenceParams) ![]const protocol.Location {
-    const id = try self.document(a, given.textDocument.uri) orelse return &.{};
-    if (!try self.workspace.ensureRead(id)) return &.{};
-    const text = self.workspace.current(id).?.parse.source;
+    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return &.{};
     const at = position.offset(text, given.position, self.encoding);
-    const found = try self.workspace.references(a, id, at, given.context.includeDeclaration);
+    const found = try self.workspace.references(a, id, at, given.context.includeDeclaration) orelse
+        // No name there: nothing to find uses of. A name whose declaration is not found has uses
+        // an empty list would deny.
+        return if (self.workspace.nameAt(id, at) == null) &.{} else error.DeclarationNotFound;
     const out = try a.alloc(protocol.Location, found.len);
     for (out, found) |*each, place| each.* = try self.location(a, place);
     return out;
 }
 
-/// The document's text, read; null for one that is no file or cannot be read.
+/// The document's text, read; null for one that is no file. `error.DocumentNotRead` for a file
+/// that cannot be: an empty answer would say it holds nothing.
 fn textOf(self: *Server, a: std.mem.Allocator, document_uri: []const u8) !?struct { Workspace.FileId, []const u8 } {
     const id = try self.document(a, document_uri) orelse return null;
-    if (!try self.workspace.ensureRead(id)) return null;
+    if (!try self.workspace.ensureRead(id)) return error.DocumentNotRead;
     return .{ id, self.workspace.current(id).?.parse.source };
 }
 
@@ -1019,7 +1029,7 @@ fn symbolList(self: *Server, a: std.mem.Allocator, given: protocol.DocumentSymbo
 }
 
 fn workspaceSymbols(self: *Server, a: std.mem.Allocator, given: protocol.WorkspaceSymbolParams) ![]const protocol.SymbolInformation {
-    const found = try self.workspace.symbols(a, given.query, self.root);
+    const found = try self.workspace.symbols(a, given.query) orelse return error.NoPackage;
     const out = try a.alloc(protocol.SymbolInformation, found.len);
     for (out, found) |*each, item| each.* = .{
         .name = item.name,
@@ -1033,15 +1043,16 @@ fn workspaceSymbols(self: *Server, a: std.mem.Allocator, given: protocol.Workspa
 fn prepareCalls(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !?[]const protocol.CallHierarchyItem {
     const id, const text = try self.textOf(a, given.textDocument.uri) orelse return null;
     const found = try self.workspace.callable(a, id, position.offset(text, given.position, self.encoding)) orelse return null;
-    return try a.dupe(protocol.CallHierarchyItem, &.{try self.callItem(a, found)});
+    return try a.dupe(protocol.CallHierarchyItem, &.{try self.callItem(a, found, null)});
 }
 
 fn incomingCalls(self: *Server, a: std.mem.Allocator, given: protocol.CallsParams) ![]const protocol.IncomingCall {
-    const id, const text = try self.textOf(a, given.item.uri) orelse return &.{};
-    const found = try self.workspace.callers(a, id, position.offset(text, given.item.selectionRange.start, self.encoding));
+    const id, const text, const at = try self.itemPlace(a, given) orelse return &.{};
+    _ = text;
+    const found = try self.workspace.callers(a, id, at) orelse return error.DeclarationNotFound;
     const out = try a.alloc(protocol.IncomingCall, found.len);
     for (out, found) |*each, calls| each.* = .{
-        .from = try self.callItem(a, calls.item),
+        .from = try self.callItem(a, calls.item, if (calls.unsure) "may call it: no type says what the call names" else null),
         .fromRanges = try self.rangesOf(a, self.workspace.current(calls.item.file).?.parse.source, calls.at),
         .unsure = calls.unsure,
     };
@@ -1049,23 +1060,35 @@ fn incomingCalls(self: *Server, a: std.mem.Allocator, given: protocol.CallsParam
 }
 
 fn outgoingCalls(self: *Server, a: std.mem.Allocator, given: protocol.CallsParams) ![]const protocol.OutgoingCall {
-    const id, const text = try self.textOf(a, given.item.uri) orelse return &.{};
-    const found = try self.workspace.callees(a, id, position.offset(text, given.item.selectionRange.start, self.encoding));
+    const id, const text, const at = try self.itemPlace(a, given) orelse return &.{};
+    const found = try self.workspace.callees(a, id, at);
     const out = try a.alloc(protocol.OutgoingCall, found.len);
     for (out, found) |*each, calls| each.* = .{
-        .to = try self.callItem(a, calls.item),
+        .to = try self.callItem(a, calls.item, if (calls.unsure) "called here: no type says where it is declared" else null),
         .fromRanges = try self.rangesOf(a, text, calls.at),
         .unsure = calls.unsure,
     };
     return out;
 }
 
-fn callItem(self: *Server, a: std.mem.Allocator, item: Workspace.Item) !protocol.CallHierarchyItem {
+/// Where the call hierarchy item an editor gives back is: its file, that file's text and the byte
+/// its name starts at. `error.ItemMoved` where the text no longer holds the name there: the file
+/// changed since the item was made, and the place is another declaration's.
+fn itemPlace(self: *Server, a: std.mem.Allocator, given: protocol.CallsParams) !?struct { Workspace.FileId, []const u8, usize } {
+    const id, const text = try self.textOf(a, given.item.uri) orelse return null;
+    const start = position.offset(text, given.item.selectionRange.start, self.encoding);
+    const end = position.offset(text, given.item.selectionRange.end, self.encoding);
+    if (end < start or !std.mem.eql(u8, text[start..end], if (std.mem.startsWith(u8, given.item.name, "test \"")) given.item.name["test ".len..] else given.item.name)) return error.ItemMoved;
+    return .{ id, text, start };
+}
+
+/// `item` as an editor shows it, `doubt` beside it where there is one, else what holds it.
+fn callItem(self: *Server, a: std.mem.Allocator, item: Workspace.Item, doubt: ?[]const u8) !protocol.CallHierarchyItem {
     const text = self.workspace.current(item.file).?.parse.source;
     return .{
         .name = item.name,
         .kind = symbolKind(item.kind),
-        .detail = item.container,
+        .detail = doubt orelse item.container,
         .uri = try uri.fromPath(a, self.workspace.path(item.file)),
         .range = self.rangeIn(text, item.start, item.end),
         .selectionRange = self.rangeIn(text, item.name_start, item.name_end),
@@ -1128,19 +1151,21 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
     if (std.mem.eql(u8, method, "textDocument/didOpen")) {
         const given = try strand.json.parseLeaky(protocol.DidOpenParams, a, params.bytes, protocol.accept, .{});
         const id = try self.document(a, given.textDocument.uri) orelse return;
-        try self.workspace.update(id, given.textDocument.text);
-        self.workspace.record(id).version = given.textDocument.version;
+        self.workspace.opened(a, id, given.textDocument.text, given.textDocument.version) catch |err| return self.untaken(a, id, given.textDocument.uri, err);
         return self.publish(a, id, given.textDocument.uri);
     }
     if (std.mem.eql(u8, method, "textDocument/didChange")) {
         const given = try strand.json.parseLeaky(protocol.DidChangeParams, a, params.bytes, protocol.accept, .{});
         const id = try self.document(a, given.textDocument.uri) orelse return;
         if (self.workspace.record(id).version == null) return; // Not opened: nothing to change.
-        const before = self.workspace.current(id).?.parse.source;
-        const text = try applyChanges(a, before, given.contentChanges, self.encoding);
-        try self.workspace.update(id, text);
-        self.workspace.record(id).version = given.textDocument.version;
         try self.unsaved.put(self.gpa, id, {});
+        // After a text comlink could not take, only a whole one says what the document holds.
+        const whole = for (given.contentChanges) |change| {
+            if (change.range == null) break true;
+        } else false;
+        const before = self.workspace.textGiven(id) orelse if (whole) "" else return;
+        const text = try applyChanges(a, before, given.contentChanges, self.encoding);
+        self.workspace.give(id, text, given.textDocument.version) catch |err| return self.untaken(a, id, given.textDocument.uri, err);
         return self.publish(a, id, given.textDocument.uri);
     }
     if (std.mem.eql(u8, method, "textDocument/didSave")) {
@@ -1148,6 +1173,7 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         const given = try strand.json.parseLeaky(protocol.DidSaveParams, a, params.bytes, protocol.accept, .{});
         const id = try self.document(a, given.textDocument.uri) orelse return;
         _ = self.unsaved.remove(id);
+        if (self.workspace.record(id).version != null) try self.workspace.savedAs(id);
         try self.uncompiled.put(self.gpa, id, {});
         // The builds take it after the one running, if one is: one more however many come.
         _ = self.saves.putUncancelable(self.io, &.{.saved}, 0) catch 0;
@@ -1166,6 +1192,22 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         // A closed document's diagnostics are cleared.
         return self.notify(a, "textDocument/publishDiagnostics", protocol.PublishDiagnosticsParams{ .uri = given.textDocument.uri, .diagnostics = &.{} });
     }
+}
+
+/// Says in the document's diagnostics that comlink could not take its text: until it is given one
+/// it can, a question about it fails rather than be answered from the text before.
+fn untaken(self: *Server, a: std.mem.Allocator, id: Workspace.FileId, document_uri: []const u8, err: anyerror) !void {
+    switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => {},
+    }
+    const at: position.Position = .{ .line = 0, .character = 0 };
+    return self.notify(a, "textDocument/publishDiagnostics", protocol.PublishDiagnosticsParams{
+        .uri = document_uri,
+        .version = self.workspace.record(id).version,
+        .diagnostics = &.{.{ .range = .{ .start = at, .end = at }, .message = try a.print("comlink cannot read this text ({s}), and answers nothing about it", .{@errorName(err)}) }},
+    });
 }
 
 /// The file a document's URI names; null for a URI that names no file (`untitled:`).
@@ -1291,11 +1333,10 @@ fn Refusable(comptime T: type) type {
 }
 
 fn prepareRename(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !Refusable(?protocol.PrepareRename) {
-    const id = try self.document(a, given.textDocument.uri) orelse return .{ .answer = null };
-    if (!try self.workspace.ensureRead(id)) return .{ .answer = null };
-    const text = self.workspace.current(id).?.parse.source;
+    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return .{ .answer = null };
     const at = position.offset(text, given.position, self.encoding);
-    const found = try self.workspace.renaming(a, id, at, self.root orelse "") orelse return .{ .answer = null };
+    const found = try self.workspace.renaming(a, id, at, self.root orelse "") orelse
+        return if (self.workspace.nameAt(id, at) == null) .{ .answer = null } else .{ .refused = unfound };
     return switch (found) {
         .refused => |why| .{ .refused = why },
         .name => |span| .{ .answer = .{ .range = .{
@@ -1306,11 +1347,10 @@ fn prepareRename(self: *Server, a: std.mem.Allocator, given: protocol.TextDocume
 }
 
 fn rename(self: *Server, a: std.mem.Allocator, given: protocol.RenameParams) !Refusable(?protocol.WorkspaceEdit) {
-    const id = try self.document(a, given.textDocument.uri) orelse return .{ .answer = null };
-    if (!try self.workspace.ensureRead(id)) return .{ .answer = null };
-    const text = self.workspace.current(id).?.parse.source;
+    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return .{ .answer = null };
     const at = position.offset(text, given.position, self.encoding);
-    const found = try self.workspace.rename(a, id, at, given.newName, self.root orelse "") orelse return .{ .answer = null };
+    const found = try self.workspace.rename(a, id, at, given.newName, self.root orelse "") orelse
+        return if (self.workspace.nameAt(id, at) == null) .{ .answer = null } else .{ .refused = unfound };
     const edits = switch (found) {
         .refused => |why| return .{ .refused = why },
         .edits => |each| each,

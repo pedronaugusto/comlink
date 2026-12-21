@@ -107,8 +107,8 @@ fn property(_: void, c: *shakedown.Case) !void {
             }
             if (want != null) c.reached("a name found its declaration");
             if (want != null and !std.mem.eql(u8, fresh.path(want.?.file), each)) c.reached("a name found a declaration in another file");
-            const want_all = try sorted(c.gpa, &fresh, try fresh.references(c.gpa, (try fresh.find(each)).?, at, true));
-            const got_all = try sorted(c.gpa, &edited, try edited.references(c.gpa, (try edited.find(each)).?, at, true));
+            const want_all = try sorted(c.gpa, &fresh, try fresh.references(c.gpa, (try fresh.find(each)).?, at, true) orelse &.{});
+            const got_all = try sorted(c.gpa, &edited, try edited.references(c.gpa, (try edited.find(each)).?, at, true) orelse &.{});
             if (want_all.len != got_all.len) {
                 c.note("references at {s}:{d}: fresh {d}, edited {d}", .{ each, at, want_all.len, got_all.len });
                 return error.ReferencesDiffer;

@@ -12,11 +12,11 @@ own.
 | Request | Answer | Where it comes from |
 |---|---|---|
 | `textDocument/definition` | The declaration a name or a member access names | glint's binder (`glint.binding.definition`), with no compile; a member of a value by `glint.Typed` (`.types = .compiled_or_written`): the compilation's type first, else the container type the source writes, marked `writtenType` |
-| `textDocument/references` | Every name, member access, enum literal and struct literal's field that names that declaration, in the whole package (below); then, marked `unsure`, each place that spells a member's name where no type says what it names | the reference index (below), checked by the binder, and a literal's member by its place's type (`glint.Typed.placeType`) |
+| `textDocument/references` | Every name, member access, enum literal and struct literal's field that names that declaration, in the whole package (below); then, marked `unsure`, each place that spells the name where nothing says what it names | the reference index (below), checked by the binder, and a literal's member by its place's type (`glint.Typed.placeType`) |
 | `textDocument/documentSymbol` | Each container's members and the tests, as a tree (as a list to an editor that takes no tree) | the document's `std.zig.Ast` alone (`src/outline.zig`) |
 | `workspace/symbol` | The same for every file of the open documents' packages and the session root's, by a part of the name: equal names first, then those it starts, then the rest; `Container.name` asks for the container too | the same, file by file |
 | `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls` | A function's calls, by the function or test they are written in, and the calls it makes, by what they name; a call no type establishes is given apart, marked `unsure` | `references`' places that are calls, and the binder over the function's own calls |
-| `textDocument/rename` | The declaration and every place `references` finds, or a refusal saying why | the same, refused where a file spelling the name does not parse, the new name would collide with or shadow a declaration, or, for a member, a place spelling it as a member has no type (below) |
+| `textDocument/rename` | The declaration and every place `references` finds, or a refusal saying why | the same, refused where a file spelling the name does not parse, the new name would collide with or shadow a declaration, or `references` marks a place `unsure` (below) |
 | `textDocument/publishDiagnostics` | Parse and AstGen errors as you type, then glint's findings | `std.zig.Ast` and `std.zig.AstGen` in-process, then `glint.run` |
 | `textDocument/hover` | The declaration's first line, the type the compiled roots give a value, its doc comment | `glint.Typed` over the package's compiled roots (`glint.Compiled`, the DWARF of the gate's `preflight-compiled-roots` objects), reloaded after each build |
 | `textDocument/completion` | A holder's members after `.`, an enum literal's tags, the declarations in scope, an `@import` string's files and modules | `glint.Typed` for a holder's type, glint's scopes for the rest, over the text completed at the cursor until it parses |
@@ -221,17 +221,32 @@ configuring build (`configured.zig`) still reads the build runner's configuratio
 one file missing from the index makes the answer wrong and nothing in it says so. They are
 answered over whole packages, read before the answer (`Workspace.readPackage`):
 
-- **Which files.** The package is the nearest directory above the document with a `build.zig` or
-  a `build.zig.zon`, wherever the session started: a session above ten packages reads the one
-  asked about. Every `.zig` file under it is read, whether or not a module or a test reaches
-  it, except in Zig's caches and packages (`zig-pkg`), the build's output and dot directories.
-  The declaration's own package is read too. Symbolic links are not followed.
+- **Which files.** The package is the directory above the document with a `build.zig.zon`, or,
+  where there is none, the outermost with a `build.zig` (a source file may be named that); a
+  package inside another, up to the session's root, is read with it. Every `.zig` file under it
+  is read, whether or not a module or a test reaches it, except in Zig's caches and packages
+  (`zig-pkg`), the build's output and dot directories, and with them what they import by path,
+  `.zon` files too. The declaration's own package is read as well, and so is each package under
+  the session's root whose `build.zig.zon` depends on that one by `.path`, and on those in turn.
+  A link to a file is read as a file; one to a directory is not followed.
 - **As they are now.** Each question looks once at every file it holds from disk (time, size,
   inode) and reads again those that changed, so a file Bash or git wrote is never answered from
-  its old text. An open document's text is the editor's. Within one question no text changes.
-- **Or no answer.** A package past 32768 files, or a file in it that cannot be read, fails the
-  request (RequestFailed, naming the file). A member place no type establishes is given and
-  marked `unsure`: it may name something else, but it is not left out.
+  its old text. An open document's text is the editor's while it holds edits not saved, else the
+  disk's too. Within one question no text changes.
+- **Every place accounted for.** The index gives each place that spells the name, `@"..."` as
+  what it quotes, and a string given to a builtin (`@field(x, "count")`). A place is left out
+  only where something says it names another declaration. Where nothing does, it is given and
+  marked `unsure`: a holder of no known type, a name in a file that does not parse or that comes
+  through one, a builtin's string, a container the build picks among others (`switch
+  (builtin.os.tag)`: the compiled types are one target's), a ZON file's field, an assembly's
+  output, and an enum's tag against the field of a union it tags.
+- **Or no answer.** The request fails (RequestFailed, saying why) for a package past 32768
+  files, a file that cannot be read, a document whose text comlink could not take, and a name
+  whose declaration nothing says: an empty answer would say that it has no uses.
+
+What this does not see: a name built while compiling (`"co" ++ "unt"`), or given to a function as
+a string and to a builtin there; a user of the package outside the session's root; and a
+`build.zig` changed since the session started, whose modules are read once.
 
 ## Rename
 
@@ -239,14 +254,15 @@ A rename writes the new name over the declaration and every place `references` f
 only right when no place that names the declaration goes unfound, so a rename that cannot know
 that is refused, saying where and why, instead of leaving a use behind:
 
-- **Outside the project.** Zig's library and a dependency are not the project's to edit.
+- **Outside the project.** Zig's library and a dependency are not the project's to edit. In a
+  session with no root the project is the document's package.
 - **A file that does not parse.** Its names bind to nothing for certain. Any file the reference
   index has spelling the name must parse.
 - **A collision.** A declaration of the new name in the same scope, or, where neither is a field,
   in a scope that holds it or that it holds: Zig refuses both, as a duplicate and as shadowing.
-- **A member placed by nothing.** For a container's member (a field, an enum's tag, a container's
-  declaration), every place that spells it as a member must have a holder or a place whose type
-  is known. `holder.count` on an `anytype` holder, or `.{ .count = 1 }` initializing a variable
+- **A place marked `unsure`** (above). For a container's member (a field, an enum's tag, a
+  container's declaration), every place that spells it as a member must have a holder or a place
+  whose type is known. `holder.count` on an `anytype` holder, or `.{ .count = 1 }` initializing a variable
   before the compiled roots are built (glint types a variable's place only from the
   compilation), could each name it, so either refuses. A local is reached only by its name, so
   no member syntax can name it, and its rename is not refused this way.

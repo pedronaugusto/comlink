@@ -159,9 +159,9 @@ pub const CallHierarchyItem = struct {
 };
 
 /// `callHierarchy/incomingCalls`' and `callHierarchy/outgoingCalls`' params: the item as comlink
-/// gave it, of which its place is read.
+/// gave it: its place, and its name, which that place must still hold.
 pub const CallsParams = struct {
-    item: struct { uri: []const u8, selectionRange: Range },
+    item: struct { uri: []const u8, name: []const u8, selectionRange: Range },
 };
 
 /// Calls of the item, by the declaration they are written in. `unsure` as a `Location`'s.

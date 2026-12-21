@@ -11,8 +11,8 @@ It answers today:
   through `std`, relative imports and the build's modules (`zig build --listen=-`);
 - `textDocument/references`: every name, member access, enum literal and struct literal's field
   that names that declaration, in every file of the package as it is on disk at that moment,
-  whatever the editor opened and wherever the session started. A place that spells a member's
-  name where no type says what it names carries `"unsure": true`: it may name another's. A
+  whatever the editor opened and wherever the session started. A place that spells the
+  name where nothing says what it names carries `"unsure": true`: it may name another's. A
   package that cannot be read whole gets an error, never a part of the answer;
 - `textDocument/documentSymbol` and `workspace/symbol`: what a document declares, as a tree, and
   the declarations of the package by a part of their name, or by `Container.name`;

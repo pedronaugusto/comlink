@@ -14,20 +14,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- `textDocument/references` gives, after the places that name the declaration, those that spell a
-  member's name where no type says what they name, each with `"unsure": true`. They were left out
-  and nothing said so.
+- `textDocument/references` gives, after the places that name the declaration, those that spell
+  its name where nothing says what they name, each with `"unsure": true`. They were left out and
+  nothing said so.
 - A request about a whole package fails (RequestFailed), saying why, where a file of the package
-  cannot be read or it has more than 32768 `.zig` files.
+  cannot be read, it has more than 32768 `.zig` files, or nothing says which declaration the name
+  is. `textDocument/references` answered the last with an empty list.
+- A document whose text comlink cannot take gets a diagnostic saying so and no answers, not
+  answers from the text before.
 
 ### Fixed
 
 - `textDocument/references` and `textDocument/rename` cover every `.zig` file of the package the
-  document is in. A session started above the package, or one whose build had not answered,
-  found only the files already read, and a rename left the uses in the others behind.
+  document is in, and the packages under the session's root that depend on it by path. A session
+  started above the package, or one whose build had not answered, found only the files already
+  read, and a rename left the uses in the others behind.
+- `textDocument/rename` is refused where it left a use behind: a member named by a string given to
+  a builtin (`@fieldParentPtr("node", n)`), a name that comes through a file that does not parse,
+  a container the build picks for another system, a ZON file's field, the field of a union
+  tagged by the enum, an assembly's output.
+- A name written `@"..."` is the same name as without the quotes, and a slice's `len` and `ptr`
+  are no longer taken for a member of what the slice holds.
+- `textDocument/rename` in a session with no root no longer edits files outside the package.
 - A file whose tests use an import no longer loses that import: every name that came through it
   went unfound in the whole file, by definition, references, hover and rename.
-- A file changed on disk by anything but the editor is read again at the next request.
+- A file changed on disk by anything but the editor is read again at the next request, an open
+  document with no unsaved edits too.
 
 ## [0.1.0] - 2026-12-20
 

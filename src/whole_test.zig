@@ -37,8 +37,7 @@ const Package = struct {
         try self.workspace.init(t.allocator, t.io);
         errdefer self.workspace.deinit();
         self.opened = try self.workspace.file(try std.Io.Dir.path.join(a, &.{ self.root, "src/counter.zig" }));
-        try self.workspace.update(self.opened, counter);
-        self.workspace.record(self.opened).version = 1;
+        try self.workspace.opened(a, self.opened, counter, 1);
     }
 
     fn deinit(self: *Package) void {
@@ -54,9 +53,27 @@ const Package = struct {
     /// Each reference to the declaration `spelling` first names in the opened file, as
     /// `file:line`, in name order, `?` after one no type establishes.
     fn uses(self: *Package, spelling: []const u8) ![]const u8 {
+        return self.usesFrom("src/counter.zig", spelling);
+    }
+
+    fn id(self: *Package, path: []const u8) !Workspace.FileId {
+        return self.workspace.file(try std.Io.Dir.path.join(self.arena.allocator(), &.{ self.root, path }));
+    }
+
+    /// The file at `path`, read, and where `text` first is in it.
+    fn place(self: *Package, path: []const u8, text: []const u8) !struct { Workspace.FileId, usize } {
+        const file = try self.id(path);
+        try t.expect(try self.workspace.ensureRead(file));
+        return .{ file, std.mem.find(u8, self.workspace.current(file).?.parse.source, text).? };
+    }
+
+    /// `uses` of what the first `spelling` in the file at `path` names; `unknown` where nothing
+    /// says what that is.
+    fn usesFrom(self: *Package, path: []const u8, spelling: []const u8) ![]const u8 {
         const a = self.arena.allocator();
         try self.workspace.begin();
-        const found = try self.workspace.references(a, self.opened, std.mem.find(u8, counter, spelling).?, false);
+        const from, const at = try self.place(path, spelling);
+        const found = try self.workspace.references(a, from, at, false) orelse return "unknown";
         const lines = try a.alloc([]const u8, found.len);
         for (lines, found) |*line, each| {
             const source = self.workspace.current(each.file).?.parse.source;
@@ -70,11 +87,22 @@ const Package = struct {
         return std.mem.join(a, " ", lines);
     }
 
-    /// The symbols `query` finds, each after its container's name.
+    /// Why what the first `spelling` in the file at `path` names is not renamed; null where it is.
+    fn refused(self: *Package, path: []const u8, spelling: []const u8) !?[]const u8 {
+        try self.workspace.begin();
+        const from, const at = try self.place(path, spelling);
+        return switch ((try self.workspace.rename(self.arena.allocator(), from, at, "another", self.workspace.root orelse "")).?) {
+            .refused => |why| why,
+            .edits => null,
+        };
+    }
+
+    /// The symbols `query` finds, each after its container's name; `nowhere` with nothing to search.
     fn named(self: *Package, query: []const u8, root: ?[]const u8) ![]const u8 {
         const a = self.arena.allocator();
         try self.workspace.begin();
-        const found = try self.workspace.symbols(a, query, root);
+        self.workspace.root = root;
+        const found = try self.workspace.symbols(a, query) orelse return "nowhere";
         const out = try a.alloc([]const u8, found.len);
         for (out, found) |*text, each| text.* = if (each.container) |container| try std.mem.concat(a, u8, &.{ container, ".", each.name }) else each.name;
         return std.mem.join(a, " ", out);
@@ -162,10 +190,13 @@ test "a symbol is found by a part of its name in every file of the package, the 
     try t.expectEqualStrings("Counter.bump Other.bump bumpTwice test \"a bump\"", try package.named("BUMP", null));
     try t.expectEqualStrings("Other.bump", try package.named("other.bump", null));
     try t.expectEqualStrings("bumpTwice", try package.named("user.bump", null));
+    // What holds the container as well, to the file.
+    try t.expectEqualStrings("Counter.bump", try package.named("counter.Counter.bump", null));
+    try t.expectEqualStrings("", try package.named("user.Counter.bump", null));
     try t.expectEqualStrings("", try package.named("nothing", null));
     // No document open: the package at the session's root.
-    package.workspace.record(package.opened).version = null;
-    try t.expectEqualStrings("", try package.named("bump", null));
+    package.workspace.close(package.opened);
+    try t.expectEqualStrings("nowhere", try package.named("bump", null));
     try t.expectEqualStrings("Counter.bump Other.bump bumpTwice test \"a bump\"", try package.named("bump", package.root));
 }
 
@@ -201,7 +232,7 @@ test "a function's callers are what its calls are written in, whatever file, and
     const at = std.mem.find(u8, counter, "bump").?;
     try t.expectEqualStrings("bump", (try package.workspace.callable(a, package.opened, at)).?.name);
     try t.expect(try package.workspace.callable(a, package.opened, std.mem.find(u8, counter, "count").?) == null);
-    try t.expectEqualStrings("twice:2 test \"bump\":1 loose:1?", try spelled(a, try package.workspace.callers(a, package.opened, at)));
+    try t.expectEqualStrings("twice:2 test \"bump\":1 loose:1?", try spelled(a, (try package.workspace.callers(a, package.opened, at)).?));
 }
 
 test "a function's callees are what the calls in it name, and a call no type establishes is where it is written" {
@@ -232,7 +263,188 @@ test "a function's callees are what the calls in it name, and a call no type est
     const id = try package.workspace.file(try std.Io.Dir.path.join(a, &.{ package.root, "src/user.zig" }));
     try t.expectEqualStrings("first:2 bump:1 inner:1 gone:1?", try spelled(a, try package.workspace.callees(a, id, std.mem.find(u8, user, "all").?)));
     // A call in no function is the declaration's whose value it is.
-    try t.expectEqualStrings("start:1 all:2 inner:1", try spelled(a, try package.workspace.callers(a, id, std.mem.find(u8, user, "first() u32").?)));
+    try t.expectEqualStrings("start:1 all:2 inner:1", try spelled(a, (try package.workspace.callers(a, id, std.mem.find(u8, user, "first() u32").?)).?));
+}
+
+test "a member's name given to a builtin as a string is a place that may name it" {
+    var package: Package = undefined;
+    try package.init(&.{
+        .{ "src/user.zig", "const c = @import(\"counter.zig\");\npub fn f(x: *c.Counter, p: *u32) void {\n    @field(x, \"count\") = 1;\n    _ = @as(*c.Counter, @fieldParentPtr(\"count\", p));\n    _ = @hasField(c.Counter, \"count\");\n    say(\"count\");\n}\nfn say(_: []const u8) void {}\n" },
+    });
+    defer package.deinit();
+    try t.expectEqualStrings("counter.zig:4 user.zig:3? user.zig:4? user.zig:5?", try package.uses("count"));
+    try t.expect(std.mem.find(u8, (try package.refused("src/counter.zig", "count")).?, "user.zig:3") != null);
+}
+
+test "a quoted name is the name it quotes" {
+    var package: Package = undefined;
+    try package.init(&.{
+        .{ "src/user.zig", "const c = @import(\"counter.zig\");\npub fn f(x: *c.Counter) void {\n    x.@\"bump\"();\n}\npub const @\"void\" = 1;\n" },
+        .{ "src/other.zig", "const user = @import(\"user.zig\");\nconst one = user.void;\n" },
+    });
+    defer package.deinit();
+    try t.expectEqualStrings("user.zig:3", try package.uses("bump"));
+    try t.expectEqualStrings("other.zig:2", try package.usesFrom("src/user.zig", "@\"void\""));
+}
+
+test "a place in a file that does not parse, and one whose name comes through such a file, may name the member" {
+    var package: Package = undefined;
+    try package.init(&.{
+        .{ "src/broken.zig", "pub const Alias = @import(\"counter.zig\").Counter;\nconst a = ;\n" },
+        .{ "src/user.zig", "const Alias = @import(\"broken.zig\").Alias;\npub fn f(x: *Alias) void {\n    x.bump();\n}\n" },
+        .{ "src/written.zig", "fn f(x: anytype) void {\n    x.bump(;\n}\n" },
+    });
+    defer package.deinit();
+    try t.expectEqualStrings("user.zig:3? written.zig:2?", try package.uses("bump"));
+    try t.expect(try package.refused("src/counter.zig", "bump") != null);
+}
+
+test "an enum's tag and the field of a union it tags are one name written twice" {
+    var package: Package = undefined;
+    try package.init(&.{
+        .{ "src/tag.zig", "pub const Tag = enum { one, two };\npub const Tagged = union(Tag) {\n    one: u32,\n    two,\n};\npub const Apart = union(enum) {\n    one,\n};\n" },
+    });
+    defer package.deinit();
+    try t.expectEqualStrings("tag.zig:3?", try package.usesFrom("src/tag.zig", "one"));
+    try t.expect(try package.refused("src/tag.zig", "one: u32") != null);
+}
+
+test "a member of a container that a build picks among others may be the other's" {
+    var package: Package = undefined;
+    try package.init(&.{
+        .{ "src/os.zig", "const tag = @import(\"builtin\").os.tag;\nconst Linux = struct {\n    pub fn start(_: *Linux) void {}\n};\nconst Darwin = struct {\n    pub fn start(_: *Darwin) void {}\n};\npub const Impl = switch (tag) {\n    .linux => Linux,\n    else => Darwin,\n};\npub fn go(x: *Impl) void {\n    x.start();\n}\n" },
+    });
+    defer package.deinit();
+    try t.expectEqualStrings("os.zig:13?", try package.usesFrom("src/os.zig", "start"));
+    try t.expect(try package.refused("src/os.zig", "start") != null);
+}
+
+test "the variable an assembly's output writes may be a local's use" {
+    var package: Package = undefined;
+    try package.init(&.{
+        .{ "src/user.zig", "pub fn f() u32 {\n    var got: u32 = 0;\n    asm volatile (\"\"\n        : [out] \"=r\" (got),\n    );\n    return got;\n}\n" },
+    });
+    defer package.deinit();
+    try t.expectEqualStrings("user.zig:4? user.zig:6", try package.usesFrom("src/user.zig", "got"));
+}
+
+test "a ZON file's names are the fields of the type its import gives it" {
+    var package: Package = undefined;
+    try package.init(&.{
+        .{ "src/user.zig", "const c = @import(\"counter.zig\");\nconst set: c.Counter = @import(\"set.zon\");\nconst loose = @import(\"loose.zon\");\n" },
+        .{ "src/set.zon", ".{ .count = 3 }\n" },
+        .{ "src/loose.zon", ".{ .count = 3 }\n" },
+    });
+    defer package.deinit();
+    try t.expectEqualStrings("counter.zig:4 set.zon:1?", try package.uses("count"));
+}
+
+test "a slice's own len is not a member of what it holds" {
+    var package: Package = undefined;
+    try package.init(&.{
+        .{ "src/list.zig", "pub const List = struct { len: u32 = 0 };\npub fn f(many: []List, one: *List) usize {\n    _ = many.len;\n    return one.len;\n}\n" },
+    });
+    defer package.deinit();
+    try t.expectEqualStrings("list.zig:4", try package.usesFrom("src/list.zig", "len"));
+}
+
+test "a name no type establishes has no answer, not an empty one" {
+    var package: Package = undefined;
+    try package.init(&.{.{ "src/user.zig", "pub fn f(x: anytype) void {\n    x.bump();\n}\n" }});
+    defer package.deinit();
+    try t.expectEqualStrings("unknown", try package.usesFrom("src/user.zig", "bump"));
+}
+
+test "a source file named build.zig is no package's root under a manifest" {
+    var package: Package = undefined;
+    const user = "const c = @import(\"../counter.zig\");\npub fn f(x: *c.Counter) void {\n    x.bump();\n}\n";
+    try package.init(&.{
+        .{ "build.zig.zon", ".{ .name = .p, .version = \"0.1.0\" }\n" },
+        .{ "src/build.zig", "" },
+        .{ "src/deep/build.zig", "" },
+        .{ "src/deep/user.zig", user },
+        .{ "user.zig", "const c = @import(\"src/counter.zig\");\npub fn f(x: *c.Counter) void {\n    x.bump();\n}\n" },
+    });
+    defer package.deinit();
+    try t.expectEqualStrings("user.zig:3 user.zig:3", try package.uses("bump"));
+}
+
+test "a package under the session's root that depends on the declaration's by path is read, and no other" {
+    var package: Package = undefined;
+    try package.init(&.{.{ "src/build.zig.zon", ".{ .name = .src, .version = \"0.1.0\" }\n" }});
+    defer package.deinit();
+    try package.tmp.dir.deleteFile(t.io, "build.zig");
+    const user = "pub fn f(x: @import(\"src\").Counter) void {\n    x.bump();\n}\n";
+    inline for (.{ "user", "further", "apart" }, .{ "../src", "../user", "../elsewhere" }) |name, path| {
+        try package.tmp.dir.createDirPath(t.io, name);
+        try package.write(name ++ "/build.zig.zon", ".{ .name = ." ++ name ++ ", .dependencies = .{ .it = .{ .path = \"" ++ path ++ "\" } } }\n");
+        try package.write(name ++ "/" ++ name ++ ".zig", user);
+    }
+    // Asked with no root, the package is all there is.
+    try t.expectEqualStrings("", try package.uses("bump"));
+    package.workspace.root = package.root;
+    try t.expectEqualStrings("further.zig:2? user.zig:2?", try package.uses("bump"));
+    try t.expect(try package.refused("src/counter.zig", "bump") != null);
+}
+
+test "with no session root, only the package asked from is changed" {
+    var package: Package = undefined;
+    try package.init(&.{
+        .{ "src/build.zig.zon", ".{ .name = .src, .version = \"0.1.0\" }\n" },
+        .{ "src/user.zig", "const outside = @import(\"../outside.zig\");\nconst x = outside.name;\n" },
+        .{ "outside.zig", "pub const name = 1;\n" },
+    });
+    defer package.deinit();
+    try package.tmp.dir.deleteFile(t.io, "build.zig");
+    try t.expect(std.mem.endsWith(u8, (try package.refused("src/user.zig", "name")).?, "outside the project"));
+}
+
+test "a file linked into the package is a file of it" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // A link there needs a privilege.
+    var package: Package = undefined;
+    try package.init(&.{.{ "real.txt", "const c = @import(\"counter.zig\");\npub fn f(x: *c.Counter) void {\n    x.bump();\n}\n" }});
+    defer package.deinit();
+    try package.tmp.dir.symLink(t.io, "../real.txt", "src/linked.zig", .{});
+    try package.tmp.dir.symLink(t.io, "nothing.txt", "src/dangling.zig", .{});
+    try t.expectEqualStrings("linked.zig:3", try package.uses("bump"));
+}
+
+test "an open document another program wrote is read from disk, unless it holds edits not saved" {
+    var package: Package = undefined;
+    try package.init(&.{});
+    defer package.deinit();
+    try t.expectEqualStrings("counter.zig:4", try package.uses("count"));
+    try package.write("src/counter.zig", "// A line more.\n" ++ counter);
+    try t.expectEqualStrings("counter.zig:5", try package.uses("count"));
+    // The editor's edits are still counted in the text it holds.
+    try t.expectEqualStrings(counter, package.workspace.textGiven(package.opened).?);
+    try package.workspace.give(package.opened, "// Two.\n// Lines more.\n" ++ counter, 2);
+    try package.write("src/counter.zig", counter);
+    try t.expectEqualStrings("counter.zig:6", try package.uses("count"));
+}
+
+test "a document whose text cannot be taken has none, not the one before" {
+    var package: Package = undefined;
+    try package.init(&.{});
+    defer package.deinit();
+    try t.expectError(error.InvalidIdentifier, package.workspace.give(package.opened, "const @\"\\q\" = 1;\n", 2));
+    try package.workspace.begin();
+    try t.expect(!try package.workspace.ensureRead(package.opened));
+    try t.expect(package.workspace.textGiven(package.opened) == null);
+    try package.workspace.give(package.opened, counter, 3);
+    try t.expectEqualStrings("counter.zig:4", try package.uses("count"));
+}
+
+test "a call through another name of a function is a call of it" {
+    var package: Package = undefined;
+    const user = "const raise = @import(\"counter.zig\").Counter.bump;\nfn f(x: anytype) void {\n    raise(x);\n}\n";
+    try package.init(&.{.{ "src/user.zig", user }});
+    defer package.deinit();
+    const a = package.arena.allocator();
+    try package.workspace.begin();
+    const from, const at = try package.place("src/user.zig", "raise(x)");
+    try t.expectEqualStrings("bump", (try package.workspace.callable(a, from, at)).?.name);
+    try t.expectEqualStrings("f:1", try spelled(a, (try package.workspace.callers(a, package.opened, std.mem.find(u8, counter, "bump").?)).?));
 }
 
 /// Each as `name:calls`, `?` after one no type establishes.
