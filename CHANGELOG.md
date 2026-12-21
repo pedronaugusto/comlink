@@ -32,6 +32,7 @@ For Zig code that imports the `comlink` module; an editor or Claude Code changes
 - A request about a whole package fails (RequestFailed), saying why, where a file of the package
   cannot be read, it has more than 32768 `.zig` files, or nothing says which declaration the name
   is. `textDocument/references` answered the last with an empty list.
+- Pins glint 0.9.3, gantry 0.5.1, conduit 0.11.3, reactor 0.10.3, strand 0.16.1 and ensign 0.4.2.
 - A document whose text comlink cannot take gets a diagnostic saying so and no answers, not
   answers from the text before.
 

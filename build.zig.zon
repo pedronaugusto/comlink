@@ -10,24 +10,24 @@
             .hash = "aegis-0.5.1-rsxourZqDgA5PtZgqxWGXDk3Pi5lhNR_x5RuATjKxETM",
         },
         .glint = .{
-            .url = "git+https://github.com/pedronaugusto/glint?ref=v0.9.1#0717910c4c7ea10ea916ad25d27c28114d83dcee",
-            .hash = "glint-0.9.1-3jcpofyAGgA_mmq3dfIwDhjXnodxUIX8Ez0Zw_a7Uv8e",
+            .url = "git+https://github.com/pedronaugusto/glint?ref=v0.9.3#7662f41f7d255536ea636a6677770246717738af",
+            .hash = "glint-0.9.3-3jcpoZXPGgD2WsZsvKQDw5kggXEvTyXebcLudOY9CbCV",
         },
         .strand = .{
-            .url = "git+https://github.com/pedronaugusto/strand?ref=v0.16.0#365a9ad7fcb81ef904dc4be2d8e84e3b69bc6766",
-            .hash = "strand-0.16.0-8LNWVkFxJwAp0syZC7LcgCimDTBisxYJ5K2rTmOe0WQp",
+            .url = "git+https://github.com/pedronaugusto/strand?ref=v0.16.1#77aa2a51792e651fe74135257894cc9b9f64f65c",
+            .hash = "strand-0.16.1-8LNWVm5zJwD60l37Fxj7RuKwnpMSOsjaAVuI_fLEzUos",
         },
         .conduit = .{
-            .url = "git+https://github.com/pedronaugusto/conduit?ref=v0.11.1#cdfadce02581d322cd85265b74c175b88c86ad44",
-            .hash = "conduit-0.11.1-4rIA7_kyGAD6flPcKa4pyYA12F6fnrmroOTi6F-LpH87",
+            .url = "git+https://github.com/pedronaugusto/conduit?ref=v0.11.3#397cad3c0d8f8893a60efb51f7e00273598ef500",
+            .hash = "conduit-0.11.3-4rIA78s1GACVnw64zY5GRegjmBpUGZaoZlUQ0sGSevPq",
         },
         .gantry = .{
-            .url = "git+https://github.com/pedronaugusto/gantry?ref=v0.5.0#a405d2e188dd97fa06bf5ec8a44a29ff1dfb0876",
-            .hash = "gantry-0.5.0-1iNrkZwPDgBJjPX0Y5ux_5cYA-AIcXeWlbN9UKqzUDfu",
+            .url = "git+https://github.com/pedronaugusto/gantry?ref=v0.5.1#8da949640a7872d924066406602e36817336eb74",
+            .hash = "gantry-0.5.1-1iNrkcoRDgA9RBKznOuQhJ00DIyE2QK_S20oOSrI2-mm",
         },
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.10.1#baeac6edf3c3e1e4087bd85ef67cd7192b1b469b",
-            .hash = "reactor-0.10.1-MjQ-WCspGQCwergLzvodiLeO_Kftz8ZW-6AgzfYiywB3",
+            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.10.3#8abd6cf39299bf3c476a1e4f6f037020cf3d1a36",
+            .hash = "reactor-0.10.3-MjQ-WOFYGQBzkwj1xrP58Bu8OdEcsWr6mnIZxsEsD_Rb",
         },
         // preflight's lint_policy (glint's configuration as the gate resolves it), which the
         // diagnostics run; and its gate, in dev. One pin for both, as bay lists a package
@@ -37,8 +37,8 @@
             .hash = "preflight-0.23.1-LX1ZwoEuOADMu1kzfkW-04R6AAHtfDV_ctYo7WRDochB",
         },
         .ensign = .{
-            .url = "git+https://github.com/pedronaugusto/ensign?ref=v0.4.1#45d8faea58d7a5c1b94367dd075007ec50bc02f1",
-            .hash = "ensign-0.4.1-6eMTDzO-BQCAFlVHXFEpPg2KC6_871srsftzdW34kbQc",
+            .url = "git+https://github.com/pedronaugusto/ensign?ref=v0.4.2#ab4bff331e9de7793e88ffb994357110c1526376",
+            .hash = "ensign-0.4.2-6eMTDybABQDqcoxem_cOyWsedvvCv9bh2jbskj6ItdyF",
         },
         .lookout = .{
             .url = "git+https://github.com/pedronaugusto/lookout?ref=v0.8.2#6a78bbea2d4bca78e22b2ad8239a07027ab9e9a2",
