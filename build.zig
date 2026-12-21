@@ -8,15 +8,17 @@ const preflight = @import("preflight");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const module = comlinkModule(b, b, target, optimize);
+    const module = comlinkModule(b, target, optimize);
     b.installArtifact(program(b, b, module, target, optimize));
 }
 
 const dependencies = [_][]const u8{ "aegis", "glint", "strand", "gantry", "conduit", "reactor", "lookout" };
 
-fn comlinkModule(b: *std.Build, p: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
-    const module = b.addModule(name, .{ .root_source_file = p.path("src/comlink.zig"), .target = target, .optimize = optimize });
-    addImports(module, p, target, optimize);
+/// The module a dependent imports, its name and root literals: the gate's changelog check reads
+/// what a release exported from this text, at the release's tag.
+fn comlinkModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
+    const module = b.addModule("comlink", .{ .root_source_file = b.path("src/comlink.zig"), .target = target, .optimize = optimize });
+    addImports(module, b, target, optimize);
     return module;
 }
 
