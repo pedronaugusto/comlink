@@ -1762,8 +1762,8 @@ fn namespaceOf(a: std.mem.Allocator, project: *const glint.Project, here: glint.
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidLiteral => return null,
             };
-            for (project.imports) |edge| if (edge.from == @backingInt(here) and std.mem.eql(u8, edge.spelling, spelling))
-                return glint.binding.rootOf(project, @fromBackingInt(@intCast(edge.target))); // safe: a project's files are counted in u32
+            for (project.imports) |edge| if (edge.from == here and std.mem.eql(u8, edge.spelling, spelling))
+                return glint.binding.rootOf(project, edge.target);
             return null;
         },
         else => {

@@ -79,7 +79,7 @@ fn shown(a: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]Symbo
         if (!named and kind != .@"test") continue; // `*const u8`, `fn (u32) void`: a type.
         // `*const T`, `[]const u8`: a pointer's, not a declaration's.
         if (kind == .constant and index > 0) switch (tags[index - 1]) {
-            .asterisk, .asterisk_asterisk, .r_bracket, .keyword_align, .keyword_volatile, .keyword_allowzero => continue,
+            .asterisk, .r_bracket, .keyword_align, .keyword_volatile, .keyword_allowzero => continue,
             else => {},
         };
         const name_token = if (named) token + 1 else token;
@@ -291,8 +291,8 @@ test "another name of a function is a constant whose value is its name" {
     const source = "const f = x.y.g;\nconst h = f;\nvar v = f;\nconst n = f();\n";
     const tree = try Ast.parse(a, source, .{});
     const outline = try of(a, &tree);
-    try t.expectEqual(@as(?u32, std.mem.find(u8, source, "g;").?), aliased(&tree, outline[0]));
-    try t.expectEqual(@as(?u32, std.mem.find(u8, source, "f;").?), aliased(&tree, outline[1]));
+    try t.expectEqual(std.mem.find(u8, source, "g;").?, aliased(&tree, outline[0]).?);
+    try t.expectEqual(std.mem.find(u8, source, "f;").?, aliased(&tree, outline[1]).?);
     try t.expect(aliased(&tree, outline[2]) == null);
     try t.expect(aliased(&tree, outline[3]) == null);
 }
