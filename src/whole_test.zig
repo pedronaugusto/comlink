@@ -74,17 +74,17 @@ const Package = struct {
         try self.workspace.begin();
         const from, const at = try self.place(path, spelling);
         const found = try self.workspace.references(a, from, at, false) orelse return "unknown";
-        const lines = try a.alloc([]const u8, found.len);
-        for (lines, found) |*line, each| {
+        var lines: std.ArrayList([]const u8) = .empty;
+        for ([_][]const Workspace.Location{ found.found, found.unsure }, [_][]const u8{ "", "?" }) |list, mark| for (list) |each| {
             const source = self.workspace.current(each.file).?.parse.source;
-            line.* = try a.print("{s}:{d}{s}", .{ std.Io.Dir.path.basename(self.workspace.path(each.file)), std.zig.findLineColumn(source, each.start).line + 1, if (each.unsure) "?" else "" });
-        }
-        std.mem.sort([]const u8, lines, {}, struct {
+            try lines.append(a, try a.print("{s}:{d}{s}", .{ std.Io.Dir.path.basename(self.workspace.path(each.file)), std.zig.findLineColumn(source, each.start).line + 1, mark }));
+        };
+        std.mem.sort([]const u8, lines.items, {}, struct {
             fn less(_: void, left: []const u8, right: []const u8) bool {
                 return std.mem.order(u8, left, right) == .lt;
             }
         }.less);
-        return std.mem.join(a, " ", lines);
+        return std.mem.join(a, " ", lines.items);
     }
 
     /// Why what the first `spelling` in the file at `path` names is not renamed; null where it is.
@@ -448,8 +448,9 @@ test "a call through another name of a function is a call of it" {
 }
 
 /// Each as `name:calls`, `?` after one no type establishes.
-fn spelled(a: std.mem.Allocator, calls: []const Workspace.Calls) ![]const u8 {
-    const out = try a.alloc([]const u8, calls.len);
-    for (out, calls) |*text, each| text.* = try a.print("{s}:{d}{s}", .{ each.item.name, each.at.len, if (each.unsure) "?" else "" });
-    return std.mem.join(a, " ", out);
+fn spelled(a: std.mem.Allocator, calls: Workspace.Calling) ![]const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for ([_][]const Workspace.Calls{ calls.found, calls.unsure }, [_][]const u8{ "", "?" }) |list, mark| for (list) |each|
+        try out.append(a, try a.print("{s}:{d}{s}", .{ each.item.name, each.at.len, mark }));
+    return std.mem.join(a, " ", out.items);
 }

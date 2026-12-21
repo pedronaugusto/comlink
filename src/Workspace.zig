@@ -939,9 +939,8 @@ pub fn viewWith(self: *Workspace, roots: []const FileId, describe: anytype) !Vie
 
 /// A span of a file: where a definition or a reference is. `written`: a member access found it
 /// through a type the source writes (a parameter's, a field's or a variable's), where the
-/// compilation gave none; an editor says so beside the answer. `unsure`: a member place that
-/// spells the name where no type says what it names, so it may name another's.
-pub const Location = struct { file: FileId, start: u32, end: u32, written: bool = false, unsure: bool = false };
+/// compilation gave none; an editor says so beside the answer.
+pub const Location = struct { file: FileId, start: u32, end: u32, written: bool = false };
 
 /// The view's reader of types for a query: the compilation's first, else the type a parameter,
 /// field or variable writes (`Typed.Types.compiled_or_written`), so a member of `self` is found
@@ -1478,17 +1477,16 @@ fn importSpellings(self: *Workspace, a: std.mem.Allocator, id: FileId, text: []c
 /// packages of `id` and of the declaration (`readPackage`), the declaration itself first when
 /// `declaration` says so. The reference index gives the places that spell its name; the binder,
 /// and the reader of types for a member, keeps those that name it, so a name that only matches
-/// costs one binding. After them, marked `unsure`, the places in those packages where nothing says
+/// costs one binding. Apart, as `unsure`, the places in those packages where nothing says
 /// what the name names: left out, a use would be missing and nothing would say so. Null where the
 /// name is no declaration's, or nothing says whose it is.
-pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, declaration: bool) (PackageError || ViewError || glint.Typed.Error)!?[]const Location {
+pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, declaration: bool) (PackageError || ViewError || glint.Typed.Error)!?References {
     const target = try self.wholeDefinition(a, id, at) orelse return null;
     if (target.start == target.end) return null; // A file, not a declaration.
     const found = try self.namings(a, target, declaration);
-    var out: std.ArrayList(Location) = .empty;
-    try out.appendSlice(a, found.found);
-    for (found.unsure) |each| if (self.readWhole(each.file)) try out.append(a, each);
-    return out.items;
+    var unsure: std.ArrayList(Location) = .empty;
+    for (found.unsure) |each| if (self.readWhole(each.file)) try unsure.append(a, each);
+    return .{ .found = found.found, .unsure = unsure.items };
 }
 
 /// Whether the file is in a directory this question read whole, not a dependency's or Zig's.
@@ -1587,11 +1585,11 @@ fn pathDependencies(a: std.mem.Allocator, directory: []const u8, text: []const u
 /// (`unsure`). A place is left out of both only where something says that it names another
 /// declaration, or none: what comlink cannot read is `unsure`, never passed over. A parameter, a
 /// capture or a function's local is no member: only its own file can name it.
-const Namings = struct { found: []const Location, unsure: []const Location };
+pub const References = struct { found: []const Location, unsure: []const Location };
 
 /// The places that name the declaration at `target`, the declaration first when `declaration`
 /// says so.
-fn namings(self: *Workspace, a: std.mem.Allocator, target: Location, declaration: bool) (ViewError || glint.Typed.Error)!Namings {
+fn namings(self: *Workspace, a: std.mem.Allocator, target: Location, declaration: bool) (ViewError || glint.Typed.Error)!References {
     const spelling = try identifierText(a, self.current(target.file).?.parse.source[target.start..target.end]);
     // The view reads the files its roots import, which may spell the name as well: made again
     // until it reads none that does.
@@ -1644,7 +1642,7 @@ fn namings(self: *Workspace, a: std.mem.Allocator, target: Location, declaration
             start += 1;
             end -= 1;
         }
-        const maybe: Location = .{ .file = file_id, .start = start, .end = end, .unsure = true };
+        const maybe: Location = .{ .file = file_id, .start = start, .end = end };
         if (tree.errors.len != 0) {
             // Nothing binds in a file that does not parse.
             if (!string) try unsure.append(a, maybe);
@@ -1984,8 +1982,10 @@ pub fn callable(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (
 }
 
 /// The calls between one declaration and the one asked about: `item`, the other one, and the
-/// spans of the names called, in the caller's file. `unsure`: no type says what those calls name.
-pub const Calls = struct { item: Item, at: []const Span, unsure: bool };
+/// spans of the names called, in the caller's file.
+pub const Calls = struct { item: Item, at: []const Span };
+/// The calls a type establishes, and those where nothing says what they name (`unsure`).
+pub const Calling = struct { found: []const Calls, unsure: []const Calls };
 pub const Span = struct { start: u32, end: u32 };
 
 /// Every call of the declaration the name at byte `at` of `id` names, over the whole packages
@@ -1993,9 +1993,10 @@ pub const Span = struct { start: u32, end: u32 };
 /// declaration or the file whose value it is part of; a call through a constant that is another
 /// name of it is one. A place that names the function and does not call it (one that passes it on)
 /// is `references`' alone. The calls no type establishes are apart, `unsure`. Null as `references`.
-pub fn callers(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (PackageError || ViewError || glint.Typed.Error)!?[]const Calls {
+pub fn callers(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (PackageError || ViewError || glint.Typed.Error)!?Calling {
     _ = try self.readOpen(a);
     var out: Gathered = .empty;
+    var unsure: Gathered = .empty;
     const Read = struct { declared: []const outline.Symbol, called: std.AutoHashMapUnmanaged(u32, void) };
     var files: std.AutoHashMapUnmanaged(FileId, Read) = .empty;
     const Named = struct { file: FileId, at: u32 };
@@ -2005,7 +2006,7 @@ pub fn callers(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (P
     while (next < names.count()) : (next += 1) {
         const name = names.keys()[next];
         const places = try self.references(a, name.file, name.at, false) orelse if (next == 0) return null else continue;
-        for (places) |each| {
+        for ([_][]const Location{ places.found, places.unsure }, [_]*Gathered{ &out, &unsure }) |list, into| for (list) |each| {
             const tree = &self.current(each.file).?.parse.tree;
             const read = try files.getOrPut(a, each.file);
             if (!read.found_existing) {
@@ -2015,19 +2016,19 @@ pub fn callers(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (P
             const declared = read.value_ptr.declared;
             if (read.value_ptr.called.contains(each.start)) {
                 const caller: Item = if (outline.running(declared, each.start) orelse outline.innermost(declared, each.start)) |index| .of(each.file, declared, index) else self.fileItem(each.file);
-                try gather(a, &out, caller, .{ .start = each.start, .end = each.end }, each.unsure);
-            } else if (!each.unsure) if (outline.innermost(declared, each.start)) |index| {
+                try gather(a, into, caller, .{ .start = each.start, .end = each.end });
+            } else if (into == &out) if (outline.innermost(declared, each.start)) |index| {
                 if (outline.aliased(tree, declared[index])) |value| if (value == each.start) try names.put(a, .{ .file = each.file, .at = declared[index].name_start }, {});
             };
-        }
+        };
     }
-    return try finish(a, &out);
+    return .{ .found = try finish(a, &out), .unsure = try finish(a, &unsure) };
 }
 
 /// Every call written in the function or test at byte `at` of `id`, those of a function declared
 /// in it left to that one, by the declaration it calls. A call no type establishes is `unsure`,
 /// and its `item` is the name where it is called.
-pub fn callees(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (ViewError || glint.Typed.Error)![]const Calls {
+pub fn callees(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (ViewError || glint.Typed.Error)!Calling {
     var projected = try self.view(&.{id});
     defer projected.deinit(self.gpa);
     const project = &projected.project;
@@ -2035,12 +2036,13 @@ pub fn callees(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (V
     const source = project.at(here);
     const tree = &source.file.tree;
     const declared = try outline.of(a, tree);
-    const caller = outline.running(declared, at) orelse return &.{};
+    const caller = outline.running(declared, at) orelse return .{ .found = &.{}, .unsure = &.{} };
     var types = self.reader(&projected, a);
     defer types.deinit();
     const members = try memberPlaces(a, tree);
     var outlines: std.AutoHashMapUnmanaged(FileId, []const outline.Symbol) = .empty;
     var out: Gathered = .empty;
+    var unsure: Gathered = .empty;
     for (try outline.calls(a, tree)) |token| {
         const start, const end = tokenSpan(tree, token);
         if (outline.running(declared, start) != caller) continue;
@@ -2063,9 +2065,9 @@ pub fn callees(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (V
             // A parameter, a capture or a local that holds a function.
             break :item .{ .file = target, .name = owner.file.tree.source[name_start..name_end], .kind = .variable, .start = name_start, .end = name_end, .name_start = name_start, .name_end = name_end };
         } else .{ .file = id, .name = tree.tokenSlice(token), .kind = .function, .start = start, .end = end, .name_start = start, .name_end = end };
-        try gather(a, &out, item, .{ .start = start, .end = end }, decl_called == null);
+        try gather(a, if (decl_called == null) &unsure else &out, item, .{ .start = start, .end = end });
     }
-    return finish(a, &out);
+    return .{ .found = try finish(a, &out), .unsure = try finish(a, &unsure) };
 }
 
 /// A file as the item its own code is in: a call in no declaration of it.
@@ -2074,21 +2076,18 @@ fn fileItem(self: *Workspace, id: FileId) Item {
     return .{ .file = id, .name = std.Io.Dir.path.basename(self.path(id)), .kind = .file, .start = 0, .end = @intCast(length), .name_start = 0, .name_end = 0 }; // safe: a source is under 4 GiB
 }
 
-const Gathered = std.array_hash_map.Auto(struct { file: FileId, start: u32, unsure: bool }, struct { item: Item, at: std.ArrayList(Span) });
+const Gathered = std.array_hash_map.Auto(struct { file: FileId, start: u32 }, struct { item: Item, at: std.ArrayList(Span) });
 
-fn gather(a: std.mem.Allocator, out: *Gathered, item: Item, span: Span, unsure: bool) std.mem.Allocator.Error!void {
-    const found = try out.getOrPut(a, .{ .file = item.file, .start = item.name_start, .unsure = unsure });
+fn gather(a: std.mem.Allocator, out: *Gathered, item: Item, span: Span) std.mem.Allocator.Error!void {
+    const found = try out.getOrPut(a, .{ .file = item.file, .start = item.name_start });
     if (!found.found_existing) found.value_ptr.* = .{ .item = item, .at = .empty };
     try found.value_ptr.at.append(a, span);
 }
 
-/// What was gathered, the calls a type establishes first.
 fn finish(a: std.mem.Allocator, out: *const Gathered) std.mem.Allocator.Error![]const Calls {
-    var ordered: std.ArrayList(Calls) = .empty;
-    for ([_]bool{ false, true }) |unsure| for (out.keys(), out.values()) |key, each| {
-        if (key.unsure == unsure) try ordered.append(a, .{ .item = each.item, .at = each.at.items, .unsure = unsure });
-    };
-    return ordered.items;
+    const calls = try a.alloc(Calls, out.count());
+    for (calls, out.values()) |*each, gathered| each.* = .{ .item = gathered.item, .at = gathered.at.items };
+    return calls;
 }
 
 /// What `rename` makes of a name: the places to write the new name over, or why it renames none.
@@ -2341,7 +2340,7 @@ test "references are the names and member accesses that bind to the declaration,
     const a_text = "const b = @import(\"b.zig\");\nconst y = 1;\npub const x = b.y + y;\n";
     try workspace.update(b, b_text);
     try workspace.update(a, a_text);
-    const found = (try workspace.references(arena.allocator(), b, std.mem.find(u8, b_text, "y").?, true)).?;
+    const found = (try workspace.references(arena.allocator(), b, std.mem.find(u8, b_text, "y").?, true)).?.found;
     try std.testing.expectEqual(@as(usize, 3), found.len);
     // The declaration, `z = y` in b.zig, and `b.y` in a.zig; a.zig's own `y` binds elsewhere.
     try std.testing.expect(std.meta.eql(found[0].file, b));
@@ -2353,8 +2352,8 @@ test "references are the names and member accesses that bind to the declaration,
     try std.testing.expectEqual(@as(usize, 1), in_a);
     // An edit that drops the use takes it out of the index.
     try workspace.update(a, "pub const x = 1;\n");
-    try std.testing.expectEqual(@as(usize, 2), (try workspace.references(arena.allocator(), b, 10, true)).?.len);
-    try std.testing.expectEqual(@as(usize, 1), (try workspace.references(arena.allocator(), b, 10, false)).?.len);
+    try std.testing.expectEqual(@as(usize, 2), (try workspace.references(arena.allocator(), b, 10, true)).?.found.len);
+    try std.testing.expectEqual(@as(usize, 1), (try workspace.references(arena.allocator(), b, 10, false)).?.found.len);
 }
 
 test "a member of a value the compilation never typed is found through the type its source writes, and says so" {
@@ -2409,10 +2408,10 @@ test "a member of a value the compilation never typed is found through the type 
     // References: the declaration, both `self.update`s and `index.update`; then `thing.update`,
     // which may name it, marked.
     const all = (try workspace.references(arena.allocator(), b, declared, true)).?;
-    try std.testing.expectEqual(@as(usize, 5), all.len);
-    try std.testing.expect(all[4].unsure);
-    try std.testing.expectEqual(std.mem.find(u8, a_text, "thing.update").? + "thing.".len, all[4].start);
-    const found = all[0..4];
+    try std.testing.expectEqual(@as(usize, 1), all.unsure.len);
+    try std.testing.expectEqual(std.mem.find(u8, a_text, "thing.update").? + "thing.".len, all.unsure[0].start);
+    const found = all.found;
+    try std.testing.expectEqual(@as(usize, 4), found.len);
     try std.testing.expect(!found[0].written);
     var in_a: usize = 0;
     for (found[1..]) |each| {

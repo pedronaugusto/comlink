@@ -107,8 +107,21 @@ fn property(_: void, c: *shakedown.Case) !void {
             }
             if (want != null) c.reached("a name found its declaration");
             if (want != null and !std.mem.eql(u8, fresh.path(want.?.file), each)) c.reached("a name found a declaration in another file");
-            const want_all = try sorted(c.gpa, &fresh, try fresh.references(c.gpa, (try fresh.find(each)).?, at, true) orelse &.{});
-            const got_all = try sorted(c.gpa, &edited, try edited.references(c.gpa, (try edited.find(each)).?, at, true) orelse &.{});
+            const want_places = try fresh.references(c.gpa, (try fresh.find(each)).?, at, true);
+            const got_places = try edited.references(c.gpa, (try edited.find(each)).?, at, true);
+            if ((want_places == null) != (got_places == null)) {
+                c.note("references at {s}:{d}: fresh {any}, edited {any}", .{ each, at, want_places, got_places });
+                return error.ReferencesDiffer;
+            }
+            const wanted = want_places orelse continue;
+            const got_unsure = try sorted(c.gpa, &edited, got_places.?.unsure);
+            for (try sorted(c.gpa, &fresh, wanted.unsure), 0..) |w, index_of| if (got_unsure.len != wanted.unsure.len or !w.eql(got_unsure[index_of])) {
+                c.note("unsure places at {s}:{d}: fresh {any}, edited {any}", .{ each, at, wanted.unsure, got_places.?.unsure });
+                return error.ReferencesDiffer;
+            };
+            if (wanted.unsure.len == 0 and got_unsure.len != 0) return error.ReferencesDiffer;
+            const want_all = try sorted(c.gpa, &fresh, wanted.found);
+            const got_all = try sorted(c.gpa, &edited, got_places.?.found);
             if (want_all.len != got_all.len) {
                 c.note("references at {s}:{d}: fresh {d}, edited {d}", .{ each, at, want_all.len, got_all.len });
                 return error.ReferencesDiffer;

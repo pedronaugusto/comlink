@@ -978,8 +978,12 @@ fn references(self: *Server, a: std.mem.Allocator, given: protocol.ReferencePara
         // No name there: nothing to find uses of. A name whose declaration is not found has uses
         // an empty list would deny.
         return if (self.workspace.nameAt(id, at) == null) &.{} else error.DeclarationNotFound;
-    const out = try a.alloc(protocol.Location, found.len);
-    for (out, found) |*each, place| each.* = try self.location(a, place);
+    const out = try a.alloc(protocol.Location, found.found.len + found.unsure.len);
+    for (out[0..found.found.len], found.found) |*each, place| each.* = try self.location(a, place);
+    for (out[found.found.len..], found.unsure) |*each, place| {
+        each.* = try self.location(a, place);
+        each.unsure = true;
+    }
     return out;
 }
 
@@ -1050,25 +1054,25 @@ fn incomingCalls(self: *Server, a: std.mem.Allocator, given: protocol.CallsParam
     const id, const text, const at = try self.itemPlace(a, given) orelse return &.{};
     _ = text;
     const found = try self.workspace.callers(a, id, at) orelse return error.DeclarationNotFound;
-    const out = try a.alloc(protocol.IncomingCall, found.len);
-    for (out, found) |*each, calls| each.* = .{
-        .from = try self.callItem(a, calls.item, if (calls.unsure) "may call it: no type says what the call names" else null),
+    var out: std.ArrayList(protocol.IncomingCall) = .empty;
+    for ([_][]const Workspace.Calls{ found.found, found.unsure }, [_]bool{ false, true }) |list, unsure| for (list) |calls| try out.append(a, .{
+        .from = try self.callItem(a, calls.item, if (unsure) "may call it: no type says what the call names" else null),
         .fromRanges = try self.rangesOf(a, self.workspace.current(calls.item.file).?.parse.source, calls.at),
-        .unsure = calls.unsure,
-    };
-    return out;
+        .unsure = unsure,
+    });
+    return out.items;
 }
 
 fn outgoingCalls(self: *Server, a: std.mem.Allocator, given: protocol.CallsParams) ![]const protocol.OutgoingCall {
     const id, const text, const at = try self.itemPlace(a, given) orelse return &.{};
     const found = try self.workspace.callees(a, id, at);
-    const out = try a.alloc(protocol.OutgoingCall, found.len);
-    for (out, found) |*each, calls| each.* = .{
-        .to = try self.callItem(a, calls.item, if (calls.unsure) "called here: no type says where it is declared" else null),
+    var out: std.ArrayList(protocol.OutgoingCall) = .empty;
+    for ([_][]const Workspace.Calls{ found.found, found.unsure }, [_]bool{ false, true }) |list, unsure| for (list) |calls| try out.append(a, .{
+        .to = try self.callItem(a, calls.item, if (unsure) "called here: no type says where it is declared" else null),
         .fromRanges = try self.rangesOf(a, text, calls.at),
-        .unsure = calls.unsure,
-    };
-    return out;
+        .unsure = unsure,
+    });
+    return out.items;
 }
 
 /// Where the call hierarchy item an editor gives back is: its file, that file's text and the byte
@@ -1380,7 +1384,7 @@ fn location(self: *Server, a: std.mem.Allocator, found: Workspace.Location) !pro
     return .{ .uri = try uri.fromPath(a, self.workspace.path(found.file)), .range = .{
         .start = position.position(text, found.start, self.encoding),
         .end = position.position(text, found.end, self.encoding),
-    }, .writtenType = found.written, .unsure = found.unsure };
+    }, .writtenType = found.written };
 }
 
 /// Publishes the parse and AstGen errors of the file's current generation, for the version the
