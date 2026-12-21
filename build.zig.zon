@@ -41,8 +41,8 @@
             .hash = "ensign-0.4.2-6eMTDybABQDqcoxem_cOyWsedvvCv9bh2jbskj6ItdyF",
         },
         .lookout = .{
-            .url = "git+https://github.com/pedronaugusto/lookout?ref=v0.8.2#6a78bbea2d4bca78e22b2ad8239a07027ab9e9a2",
-            .hash = "lookout-0.8.2-EbT0_3_-FACWX9RY9eYXqoOR17Ubrq1g_52xJJSIAeDz",
+            .url = "git+https://github.com/pedronaugusto/lookout?ref=v0.8.3#71470619efad5eff50701f5d1d286dfdc718b468",
+            .hash = "lookout-0.8.3-EbT0_5b_FAAai_oR8Z_Op4-R_d8jG2pheBOuFaRIIHU9",
         },
     },
     .dev_dependencies = .{

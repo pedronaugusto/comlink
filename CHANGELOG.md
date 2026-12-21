@@ -34,7 +34,8 @@ For Zig code that imports the `comlink` module; an editor or Claude Code changes
   is. `textDocument/references` answered the last with an empty list.
 - The diagnostics report more of glint's P009: a pointer to a literal or a `const` of run-time values that
   outlives the call whose frame holds it, and any such pointer in test code.
-- Pins glint 0.9.3, gantry 0.5.1, conduit 0.11.3, reactor 0.10.3, strand 0.16.1 and ensign 0.4.2.
+- Pins glint 0.9.3, gantry 0.5.1, conduit 0.11.3, reactor 0.10.3, strand 0.16.1, ensign 0.4.2 and
+  lookout 0.8.3.
 - A document whose text comlink cannot take gets a diagnostic saying so and no answers, not
   answers from the text before.
 
