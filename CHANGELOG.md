@@ -6,6 +6,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `textDocument/documentSymbol`, `workspace/symbol` (by a part of a name, or `Container.name`)
+  and the call hierarchy (`textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`,
+  `callHierarchy/outgoingCalls`).
+
+### Changed
+
+- `textDocument/references` gives, after the places that name the declaration, those that spell a
+  member's name where no type says what they name, each with `"unsure": true`. They were left out
+  and nothing said so.
+- A request about a whole package fails (RequestFailed), saying why, where a file of the package
+  cannot be read or it has more than 32768 `.zig` files.
+
+### Fixed
+
+- `textDocument/references` and `textDocument/rename` cover every `.zig` file of the package the
+  document is in. A session started above the package, or one whose build had not answered,
+  found only the files already read, and a rename left the uses in the others behind.
+- A file whose tests use an import no longer loses that import: every name that came through it
+  went unfound in the whole file, by definition, references, hover and rename.
+- A file changed on disk by anything but the editor is read again at the next request.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

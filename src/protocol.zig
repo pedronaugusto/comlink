@@ -51,6 +51,9 @@ pub const InitializeParams = struct {
     workspaceFolders: ?[]const WorkspaceFolder = null,
     capabilities: struct {
         general: ?struct { positionEncodings: ?[]const []const u8 = null } = null,
+        textDocument: ?struct {
+            documentSymbol: ?struct { hierarchicalDocumentSymbolSupport: bool = false } = null,
+        } = null,
     } = .{},
 };
 
@@ -72,6 +75,9 @@ pub const InitializeResult = struct {
         documentFormattingProvider: bool = true,
         /// A glint finding's fix as a quick fix.
         codeActionProvider: struct { codeActionKinds: []const []const u8 = &.{"quickfix"} } = .{},
+        documentSymbolProvider: bool = true,
+        workspaceSymbolProvider: bool = true,
+        callHierarchyProvider: bool = true,
     },
     serverInfo: struct { name: []const u8, version: []const u8 },
 };
@@ -105,12 +111,74 @@ pub const ReferenceParams = struct {
 
 /// A place in a document. `writtenType`, comlink's own member, left out unless true: the answer
 /// came through a type the source writes, not one the compilation established (a member of
-/// `self` in code no compile reached), which an editor may show beside it.
+/// `self` in code no compile reached), which an editor may show beside it. `unsure`, comlink's
+/// own as well: the place spells the name and no type says what it names.
 pub const Location = struct {
     uri: []const u8,
     range: Range,
     writtenType: bool = false,
-    pub const strand = .{ .fields = .{ .writtenType = .{ .omit = .default_value } } };
+    unsure: bool = false,
+    pub const strand = .{ .fields = .{ .writtenType = .{ .omit = .default_value }, .unsure = .{ .omit = .default_value } } };
+};
+
+pub const DocumentSymbolParams = struct { textDocument: TextDocumentIdentifier };
+pub const WorkspaceSymbolParams = struct { query: []const u8 = "" };
+
+/// `textDocument/documentSymbol`'s answer to an editor that takes a tree: `range` is all of the
+/// declaration, `selectionRange` its name.
+pub const DocumentSymbol = struct {
+    name: []const u8,
+    kind: SymbolKind,
+    range: Range,
+    selectionRange: Range,
+    children: []const DocumentSymbol,
+};
+
+/// A declaration and where it is: `workspace/symbol`'s answer, and `textDocument/documentSymbol`'s
+/// to an editor that takes no tree.
+pub const SymbolInformation = struct {
+    name: []const u8,
+    kind: SymbolKind,
+    location: Location,
+    containerName: ?[]const u8 = null,
+    pub const strand = .{ .fields = .{ .containerName = .{ .omit = .null_value } } };
+};
+
+/// LSP's SymbolKind, a number on the wire.
+pub const SymbolKind = u8;
+
+/// A declaration of the call hierarchy; `detail` is what it is written in.
+pub const CallHierarchyItem = struct {
+    name: []const u8,
+    kind: SymbolKind,
+    detail: ?[]const u8 = null,
+    uri: []const u8,
+    range: Range,
+    selectionRange: Range,
+    pub const strand = .{ .fields = .{ .detail = .{ .omit = .null_value } } };
+};
+
+/// `callHierarchy/incomingCalls`' and `callHierarchy/outgoingCalls`' params: the item as comlink
+/// gave it, of which its place is read.
+pub const CallsParams = struct {
+    item: struct { uri: []const u8, selectionRange: Range },
+};
+
+/// Calls of the item, by the declaration they are written in. `unsure` as a `Location`'s.
+pub const IncomingCall = struct {
+    from: CallHierarchyItem,
+    fromRanges: []const Range,
+    unsure: bool = false,
+    pub const strand = .{ .fields = .{ .unsure = .{ .omit = .default_value } } };
+};
+
+/// Calls written in the item, by the declaration they call. `unsure` as a `Location`'s: `to` is
+/// then the name where it is called.
+pub const OutgoingCall = struct {
+    to: CallHierarchyItem,
+    fromRanges: []const Range,
+    unsure: bool = false,
+    pub const strand = .{ .fields = .{ .unsure = .{ .omit = .default_value } } };
 };
 
 /// `textDocument/hover`'s answer: markdown, over the name's range. `writtenType` as a
@@ -233,7 +301,7 @@ pub const PublishDiagnosticsParams = struct {
 };
 
 /// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
-const outgoing = .{ Location, Hover, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
+const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
 
 /// What strand accepts in every body: an editor sends members comlink never reads.
 pub const accept: strand.json.Accept = .{ .ignore_unknown_fields = true };

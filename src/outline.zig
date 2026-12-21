@@ -1,0 +1,229 @@
+//! What a file declares, read from its tree alone: each container's members, wherever the
+//! container is written, and the tests, each with the text it spans and the one it is written in.
+//! `textDocument/documentSymbol` gives it as it is, `workspace/symbol` searches it in every file,
+//! and the call hierarchy names the function a call is written in by it.
+const std = @import("std");
+const Ast = std.zig.Ast;
+
+pub const Kind = enum { function, method, field, enum_member, variable, constant, module, structure, enumeration, @"test", file };
+
+/// One declaration. `start` to `end` is all of it, `name_start` to `name_end` its name; a test is
+/// named as it is written (`test "pairs"`).
+pub const Symbol = struct {
+    name: []const u8,
+    kind: Kind,
+    start: u32,
+    end: u32,
+    name_start: u32,
+    name_end: u32,
+    /// The declaration it is written in, by its place in the outline: a container's, or the
+    /// function's whose body holds the container.
+    parent: ?u32 = null,
+
+    /// Whether code runs in it: what the call hierarchy calls a caller.
+    pub fn runs(symbol: Symbol) bool {
+        return switch (symbol.kind) {
+            .function, .method, .@"test" => true,
+            else => false,
+        };
+    }
+};
+
+/// The declarations of `tree`, in the order they are written; none for one that does not parse,
+/// whose nodes are not all there. Names point into the tree's source.
+pub fn of(a: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]Symbol {
+    var out: std.ArrayList(Symbol) = .empty;
+    if (tree.errors.len != 0 or tree.mode != .zig) return out.items;
+    for (tree.rootDecls()) |member| try add(a, tree, member, null, &out);
+    // Past the root, which is a container of its own and is read above.
+    for (1..tree.nodes.len) |index| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(index)); // safe: a tree's nodes are counted in u32
+        var buffer: [2]Ast.Node.Index = undefined;
+        const container = tree.fullContainerDecl(&buffer, node) orelse continue;
+        for (container.ast.members) |member| try add(a, tree, member, tree.tokenTag(container.ast.main_token), &out);
+    }
+    std.mem.sort(Symbol, out.items, {}, struct {
+        fn less(_: void, left: Symbol, right: Symbol) bool {
+            return left.start < right.start or (left.start == right.start and left.end > right.end);
+        }
+    }.less);
+    // Declarations nest or are apart, so the one a declaration is in is the last still open.
+    var open: std.ArrayList(u32) = .empty;
+    for (out.items, 0..) |*symbol, index| {
+        while (open.items.len != 0 and out.items[open.items[open.items.len - 1]].end <= symbol.start) _ = open.pop();
+        if (open.items.len != 0) symbol.parent = open.items[open.items.len - 1];
+        try open.append(a, @intCast(index)); // safe: fewer declarations than nodes
+    }
+    return out.items;
+}
+
+/// The innermost declaration code runs in at byte `at`: a function, else a test; null in none
+/// (a container's own code: a field's default, a `const`'s value).
+pub fn running(outline: []const Symbol, at: usize) ?u32 {
+    var found: ?u32 = null;
+    for (outline, 0..) |symbol, index| {
+        if (symbol.start > at) break;
+        if (symbol.runs() and at < symbol.end) found = @intCast(index); // safe: fewer declarations than nodes
+    }
+    return found;
+}
+
+/// The innermost declaration byte `at` is in, whatever it is; null in none.
+pub fn innermost(outline: []const Symbol, at: usize) ?u32 {
+    var found: ?u32 = null;
+    for (outline, 0..) |symbol, index| {
+        if (symbol.start > at) break;
+        if (at < symbol.end) found = @intCast(index); // safe: as above
+    }
+    return found;
+}
+
+fn add(a: std.mem.Allocator, tree: *const Ast, member: Ast.Node.Index, container: ?std.zig.Token.Tag, out: *std.ArrayList(Symbol)) std.mem.Allocator.Error!void {
+    var buffer: [1]Ast.Node.Index = undefined;
+    const name_token, const kind: Kind = if (tree.fullFnProto(&buffer, member)) |function|
+        .{ function.name_token orelse return, if (container == null) .function else .method }
+    else if (tree.fullVarDecl(member)) |variable|
+        .{ variable.ast.mut_token + 1, declares(tree, variable) }
+    else if (tree.fullContainerField(member)) |given| field: {
+        var field = given;
+        // A tag with no type (`enum { slow }`) parses as a tuple's field: outside a struct it is a name.
+        if (container) |keyword| if (keyword != .keyword_struct) field.convertToNonTupleLike(tree);
+        if (field.ast.tuple_like) return; // A tuple's field has no name.
+        break :field .{ field.ast.main_token, if (container == .keyword_enum) .enum_member else .field };
+    } else if (tree.nodeTag(member) == .test_decl)
+        .{ tree.nodeData(member).opt_token_and_node[0].unwrap() orelse tree.nodeMainToken(member), .@"test" }
+    else
+        return; // A `comptime` block declares nothing.
+    const starts = tree.tokens.items(.start);
+    const last = tree.lastToken(member);
+    const name_end = starts[name_token] + @as(u32, @intCast(tree.tokenSlice(name_token).len)); // safe: a source is under 4 GiB
+    try out.append(a, .{
+        .name = tree.source[if (kind == .@"test") starts[tree.nodeMainToken(member)] else starts[name_token]..name_end],
+        .kind = kind,
+        .start = starts[tree.firstToken(member)],
+        .end = starts[last] + @as(u32, @intCast(tree.tokenSlice(last).len)), // safe: as above
+        .name_start = starts[name_token],
+        .name_end = name_end,
+    });
+}
+
+/// What a variable's value makes it: a type written in place, a file, else a value.
+fn declares(tree: *const Ast, variable: Ast.full.VarDecl) Kind {
+    if (tree.tokenTag(variable.ast.mut_token) == .keyword_var) return .variable;
+    const value = variable.ast.init_node.unwrap() orelse return .constant;
+    var buffer: [2]Ast.Node.Index = undefined;
+    if (tree.fullContainerDecl(&buffer, value)) |container| return if (tree.tokenTag(container.ast.main_token) == .keyword_enum) .enumeration else .structure;
+    return switch (tree.nodeTag(value)) {
+        .error_set_decl => .enumeration,
+        .builtin_call_two, .builtin_call_two_comma => if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(value)), "@import")) .module else .constant,
+        else => .constant,
+    };
+}
+
+/// Each call of `tree`, by the token of the name it calls (`f` in `f()`, `g` in `x.g()`), in the
+/// order of the tokens; a call of anything else (`table[i]()`) names no function.
+pub fn calls(a: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]const Ast.TokenIndex {
+    var out: std.ArrayList(Ast.TokenIndex) = .empty;
+    if (tree.errors.len != 0) return out.items;
+    for (0..tree.nodes.len) |index| {
+        var buffer: [1]Ast.Node.Index = undefined;
+        const call = tree.fullCall(&buffer, @fromBackingInt(@intCast(index))) orelse continue; // safe: as in `of`
+        switch (tree.nodeTag(call.ast.fn_expr)) {
+            .identifier => try out.append(a, tree.nodeMainToken(call.ast.fn_expr)),
+            .field_access => try out.append(a, tree.nodeData(call.ast.fn_expr).node_and_token[1]),
+            else => {},
+        }
+    }
+    std.mem.sort(Ast.TokenIndex, out.items, {}, std.sort.asc(Ast.TokenIndex));
+    return out.items;
+}
+
+const t = std.testing;
+
+const sample =
+    \\const std = @import("std");
+    \\
+    \\/// A pair.
+    \\pub const Pair = struct {
+    \\    left: u32,
+    \\    right: u32 = 0,
+    \\
+    \\    pub fn sum(p: Pair) u32 {
+    \\        return add(p.left, p.right);
+    \\    }
+    \\};
+    \\const Mode = enum { slow, fast };
+    \\const Pick = union(enum) { none, one: u32 };
+    \\const Two = struct { u32, u8 };
+    \\pub fn Box(comptime T: type) type {
+    \\    return struct {
+    \\        value: T,
+    \\        fn get(b: @This()) T {
+    \\            return b.value;
+    \\        }
+    \\    };
+    \\}
+    \\var count: u32 = 0;
+    \\fn add(a: u32, b: u32) u32 {
+    \\    const local = a + b;
+    \\    return local;
+    \\}
+    \\extern fn far() void;
+    \\test "pairs" {
+    \\    _ = (Pair{ .left = 1 }).sum();
+    \\}
+    \\test {}
+    \\
+;
+
+test "an outline is each container's members and the tests, in the order written, each in the one it is written in" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tree = try Ast.parse(a, sample, .{});
+    const outline = try of(a, &tree);
+    var text: std.Io.Writer.Allocating = .init(a);
+    for (outline) |symbol| try text.writer.print("{s}{s} {t}\n", .{ if (symbol.parent) |up| try a.print("{s} > ", .{outline[up].name}) else "", symbol.name, symbol.kind });
+    try t.expectEqualStrings(
+        \\std module
+        \\Pair structure
+        \\Pair > left field
+        \\Pair > right field
+        \\Pair > sum method
+        \\Mode enumeration
+        \\Mode > slow enum_member
+        \\Mode > fast enum_member
+        \\Pick structure
+        \\Pick > none field
+        \\Pick > one field
+        \\Two structure
+        \\Box function
+        \\Box > value field
+        \\Box > get method
+        \\count variable
+        \\add function
+        \\far function
+        \\test "pairs" test
+        \\test test
+        \\
+    , text.written());
+}
+
+test "a call is in the innermost function or test it is written in, and is named by what it calls" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tree = try Ast.parse(a, sample, .{});
+    const outline = try of(a, &tree);
+    var text: std.Io.Writer.Allocating = .init(a);
+    for (try calls(a, &tree)) |token| try text.writer.print("{s} in {s}\n", .{ tree.tokenSlice(token), outline[running(outline, tree.tokenStart(token)).?].name });
+    try t.expectEqualStrings("add in sum\nsum in test \"pairs\"\n", text.written());
+    try t.expect(running(outline, 0) == null);
+}
+
+test "a text that does not parse has no outline" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const tree = try Ast.parse(arena.allocator(), "const a = ;\nfn b() void {}\n", .{});
+    try t.expectEqual(@as(usize, 0), (try of(arena.allocator(), &tree)).len);
+}

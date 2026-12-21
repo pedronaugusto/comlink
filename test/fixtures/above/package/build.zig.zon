@@ -1,0 +1,7 @@
+// A package below the directory a session starts in.
+.{
+    .name = .package,
+    .version = "0.1.0",
+    .fingerprint = 0x3e8b52d94c0a7f16,
+    .paths = .{"src"},
+}

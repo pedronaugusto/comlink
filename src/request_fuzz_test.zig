@@ -18,6 +18,11 @@ const examples = [_][]const u8{
     "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"}}}",
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"},\"position\":{\"line\":2,\"character\":10}}}",
     "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/references\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"},\"position\":{\"line\":1,\"character\":6},\"context\":{\"includeDeclaration\":true}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/documentSymbol\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"x\"}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/prepareCallHierarchy\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"},\"position\":{\"line\":1,\"character\":6}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"callHierarchy/incomingCalls\",\"params\":{\"item\":{\"name\":\"x\",\"kind\":12,\"uri\":\"file:///w/a.zig\",\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":12}},\"selectionRange\":{\"start\":{\"line\":1,\"character\":6},\"end\":{\"line\":1,\"character\":7}}}}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"callHierarchy/outgoingCalls\",\"params\":{\"item\":{\"name\":\"x\",\"kind\":12,\"uri\":\"file:///w/a.zig\",\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":12}},\"selectionRange\":{\"start\":{\"line\":1,\"character\":6},\"end\":{\"line\":1,\"character\":7}}}}}",
     "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":2}}",
     "{\"jsonrpc\":\"2.0\",\"id\":\"s\",\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"untitled:x\"},\"position\":{\"line\":0,\"character\":0}}}",
 };

@@ -1,0 +1,8 @@
+// The package the fixtures without a manifest are in: a question about a whole package reads these
+// files, not comlink's own.
+.{
+    .name = .fixtures,
+    .version = "0.1.0",
+    .fingerprint = 0x5d21c07be84a913f,
+    .paths = .{"basic"},
+}

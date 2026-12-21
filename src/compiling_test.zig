@@ -204,6 +204,15 @@ test "a member only a type function's instance types is found from the compiled 
     try std.testing.expect(try workspace.definition(a, id, use) == null);
     _ = workspace.stale.remove(id);
 
+    // Nor does one read from disk that changed there since the build began, which asks for another.
+    workspace.close(id);
+    workspace.compiled_began = .zero;
+    try std.testing.expect(try workspace.definition(a, id, use) == null);
+    try std.testing.expect(workspace.behind != null);
+    // One older than the build does.
+    workspace.compiled_began = .now(io, .real);
+    try std.testing.expectEqual(found.start, (try workspace.definition(a, id, use)).?.start);
+
     // A save: the session builds again, and the new roots hold the moved lines.
     const moved = "//! Moved down a line.\n" ++ root_text;
     try tmp.dir.writeFile(io, .{ .sub_path = "src/root.zig", .data = moved });

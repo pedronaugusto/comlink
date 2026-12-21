@@ -10,6 +10,7 @@ const glint = @import("glint");
 const lint_policy = @import("lint_policy");
 const protocol = @import("protocol.zig");
 const rpc = @import("rpc.zig");
+const outline = @import("outline.zig");
 const position = @import("position.zig");
 const uri = @import("uri.zig");
 const name = @import("name.zig").name;
@@ -62,7 +63,7 @@ pub const Event = union(enum) {
 
 /// A request answered from the workspace by a task, or an open document's lint, which no one
 /// asked and which runs only when no request waits.
-pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, lint };
+pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, lint };
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
 /// lint's id and params empty, its document `file`.
@@ -93,6 +94,8 @@ options: Options,
 workspace: Workspace,
 state: enum { waiting, running, shut_down } = .waiting,
 encoding: position.Encoding = .@"utf-16",
+/// Whether the editor takes a document's symbols as a tree (`initialize`), else as a list.
+symbol_tree: bool = false,
 /// The project's root directory, from `initialize`, on `gpa`.
 root: ?[]const u8 = null,
 events: std.Io.Queue(Event) = undefined,
@@ -121,6 +124,9 @@ saves_slot: [1]compiling.Saved = undefined,
 /// taken, as the build's modules are, once it ends.
 compilation: ?*compiling.Compilation = null,
 fresh: ?*compiling.Compilation = null,
+/// When the build that gave `fresh` began, and when the last one did, whatever came of it.
+fresh_began: ?std.Io.Timestamp = null,
+build_began: ?std.Io.Timestamp = null,
 /// The open documents edited since they were saved or opened.
 unsaved: std.AutoHashMapUnmanaged(Workspace.FileId, void) = .empty,
 /// The files saved since the last build began, which no build has compiled yet.
@@ -204,6 +210,7 @@ pub fn step(self: *Server, a: std.mem.Allocator, event: Event) !?u8 {
             self.running = null;
             var done = running;
             defer done.pending.deinit(self.gpa);
+            self.buildChanged();
             if (done.pending.query == .lint) try self.published(done.task.await(self.io)) else try self.deliver(a, done.pending.id, done.task.await(self.io), .request_cancelled);
             try self.next(a);
         },
@@ -330,7 +337,8 @@ const Sink = struct {
 /// takes both together.
 fn compiled(self: *Server, update: compiling.Update) !void {
     switch (update) {
-        .started => {
+        .started => |began| {
+            self.build_began = began;
             var saved = self.uncompiled.keyIterator();
             while (saved.next()) |file| try self.building.put(self.gpa, file.*, {});
             self.uncompiled.clearRetainingCapacity();
@@ -338,6 +346,7 @@ fn compiled(self: *Server, update: compiling.Update) !void {
         .built => |compilation| {
             if (self.fresh) |older| older.destroy();
             self.fresh = compilation;
+            self.fresh_began = self.build_began;
             self.building.clearRetainingCapacity();
         },
         .failed => {
@@ -349,6 +358,15 @@ fn compiled(self: *Server, update: compiling.Update) !void {
     }
 }
 
+/// Asks for a build where a query found a file changed on disk since the last one began, as a save
+/// does: once for a change, whatever becomes of its build.
+fn buildChanged(self: *Server) void {
+    const changed = self.workspace.behind orelse return;
+    self.workspace.behind = null;
+    if (self.build_began) |began| if (changed.nanoseconds < began.nanoseconds) return;
+    _ = self.saves.putUncancelable(self.io, &.{.saved}, 0) catch 0;
+}
+
 /// Gives the workspace the newest compiled roots and the files they do not hold as they are:
 /// only while no query runs, so none sees them change.
 fn refresh(self: *Server) !void {
@@ -357,6 +375,7 @@ fn refresh(self: *Server) !void {
         self.compilation = compilation;
         self.fresh = null;
         self.workspace.compiled = compilation.roots;
+        self.workspace.compiled_began = self.fresh_began;
     }
     const stale = &self.workspace.stale;
     stale.clearRetainingCapacity();
@@ -418,6 +437,9 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
             return self.fail(a, id, .invalid_params, "initialize's params are malformed");
         const offered: []const []const u8 = if (given.capabilities.general) |general| general.positionEncodings orelse &.{} else &.{};
         self.encoding = .chosen(offered);
+        if (given.capabilities.textDocument) |document_features| if (document_features.documentSymbol) |symbols_taken| {
+            self.symbol_tree = symbols_taken.hierarchicalDocumentSymbolSupport;
+        };
         self.state = .running;
         const root_uri = given.rootUri orelse if (given.workspaceFolders) |folders| (if (folders.len > 0) folders[0].uri else null) else null;
         if (root_uri) |given_uri| self.root = try uri.toPath(self.gpa, given_uri);
@@ -455,6 +477,16 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .formatting
     else if (std.mem.eql(u8, method, "textDocument/codeAction"))
         .code_action
+    else if (std.mem.eql(u8, method, "textDocument/documentSymbol"))
+        .document_symbol
+    else if (std.mem.eql(u8, method, "workspace/symbol"))
+        .workspace_symbol
+    else if (std.mem.eql(u8, method, "textDocument/prepareCallHierarchy"))
+        .prepare_calls
+    else if (std.mem.eql(u8, method, "callHierarchy/incomingCalls"))
+        .incoming_calls
+    else if (std.mem.eql(u8, method, "callHierarchy/outgoingCalls"))
+        .outgoing_calls
     else
         return self.fail(a, id, .method_not_found, method);
     var pending: Pending = .{ .id = try self.gpa.dupe(u8, id.bytes), .query = query, .params = undefined };
@@ -552,6 +584,7 @@ fn compose(self: *Server, pending: Pending) Answer {
     defer arena.deinit();
     const a = arena.allocator();
     const id: strand.json.Raw = .{ .bytes = pending.id };
+    try self.workspace.begin();
     switch (pending.query) {
         .lint => return self.lint(a, pending.file.?),
         .definition => {
@@ -601,7 +634,7 @@ fn compose(self: *Server, pending: Pending) Answer {
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
             const found = self.prepareRename(a, given) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
-                else => return self.encode(failure(id, .internal_error, @errorName(err))),
+                else => return self.encode(try self.unanswered(a, id, err)),
             };
             return switch (found) {
                 .answer => |answer_of| self.encode(protocol.Reply(@TypeOf(answer_of)){ .id = id, .result = answer_of }),
@@ -613,7 +646,7 @@ fn compose(self: *Server, pending: Pending) Answer {
                 return self.encode(failure(id, .invalid_params, "the params are no rename params"));
             const found = self.rename(a, given) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
-                else => return self.encode(failure(id, .internal_error, @errorName(err))),
+                else => return self.encode(try self.unanswered(a, id, err)),
             };
             return switch (found) {
                 .answer => |answer_of| self.encode(protocol.Reply(@TypeOf(answer_of)){ .id = id, .result = answer_of }),
@@ -625,11 +658,56 @@ fn compose(self: *Server, pending: Pending) Answer {
                 return self.encode(failure(id, .invalid_params, "the params are no reference params"));
             const found = self.references(a, given) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
-                else => return self.encode(failure(id, .internal_error, @errorName(err))),
+                else => return self.encode(try self.unanswered(a, id, err)),
             };
             return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
         },
+        .document_symbol => {
+            const given = strand.json.parseLeaky(protocol.DocumentSymbolParams, a, pending.params, protocol.accept, .{}) catch
+                return self.encode(failure(id, .invalid_params, "the params are no document symbol params"));
+            if (self.symbol_tree) return self.answered(a, id, self.symbolTree(a, given));
+            return self.answered(a, id, self.symbolList(a, given));
+        },
+        .workspace_symbol => {
+            const given = strand.json.parseLeaky(protocol.WorkspaceSymbolParams, a, pending.params, protocol.accept, .{}) catch
+                return self.encode(failure(id, .invalid_params, "the params are no workspace symbol params"));
+            return self.answered(a, id, self.workspaceSymbols(a, given));
+        },
+        .prepare_calls => {
+            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.accept, .{}) catch
+                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
+            return self.answered(a, id, self.prepareCalls(a, given));
+        },
+        .incoming_calls => {
+            const given = strand.json.parseLeaky(protocol.CallsParams, a, pending.params, protocol.accept, .{}) catch
+                return self.encode(failure(id, .invalid_params, "the params hold no call hierarchy item"));
+            return self.answered(a, id, self.incomingCalls(a, given));
+        },
+        .outgoing_calls => {
+            const given = strand.json.parseLeaky(protocol.CallsParams, a, pending.params, protocol.accept, .{}) catch
+                return self.encode(failure(id, .invalid_params, "the params hold no call hierarchy item"));
+            return self.answered(a, id, self.outgoingCalls(a, given));
+        },
     }
+}
+
+/// The reply to a query that found `found`, or why it failed.
+fn answered(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, found: anytype) Answer {
+    const result = found catch |err| switch (@as(anyerror, err)) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => return self.encode(try self.unanswered(a, id, err)),
+    };
+    return self.encode(protocol.Reply(@TypeOf(result)){ .id = id, .result = result });
+}
+
+/// Why a query about a whole package failed, as whoever asked reads it.
+fn unanswered(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, err: anyerror) std.mem.Allocator.Error!protocol.Failure {
+    return switch (err) {
+        error.PackageTooLarge => failure(id, .request_failed, std.fmt.comptimePrint("the package holds more than {d} .zig files, so they cannot all be read, and an answer could be missing some", .{Workspace.max_package_files})),
+        error.PackageFileNotRead => failure(id, .request_failed, try a.print("{s} cannot be read, and an answer could be missing what it holds", .{self.workspace.names.get(self.workspace.missed.?)})),
+        else => failure(id, .internal_error, @errorName(err)),
+    };
 }
 
 /// Writes a query's answer, or why it has none: `cancelled` for a task cancelled before it
@@ -896,6 +974,130 @@ fn references(self: *Server, a: std.mem.Allocator, given: protocol.ReferencePara
     return out;
 }
 
+/// The document's text, read; null for one that is no file or cannot be read.
+fn textOf(self: *Server, a: std.mem.Allocator, document_uri: []const u8) !?struct { Workspace.FileId, []const u8 } {
+    const id = try self.document(a, document_uri) orelse return null;
+    if (!try self.workspace.ensureRead(id)) return null;
+    return .{ id, self.workspace.current(id).?.parse.source };
+}
+
+fn symbolTree(self: *Server, a: std.mem.Allocator, given: protocol.DocumentSymbolParams) ![]const protocol.DocumentSymbol {
+    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return &.{};
+    const declared = try self.workspace.outlineOf(a, id);
+    // A declaration's children come after it: built from the last, each has its own whole.
+    const children = try a.alloc(std.ArrayList(protocol.DocumentSymbol), declared.len);
+    @memset(children, .empty);
+    var roots: std.ArrayList(protocol.DocumentSymbol) = .empty;
+    var index = declared.len;
+    while (index > 0) {
+        index -= 1;
+        const symbol = declared[index];
+        std.mem.reverse(protocol.DocumentSymbol, children[index].items);
+        try (if (symbol.parent) |parent| &children[parent] else &roots).append(a, .{
+            .name = symbol.name,
+            .kind = symbolKind(symbol.kind),
+            .range = self.rangeIn(text, symbol.start, symbol.end),
+            .selectionRange = self.rangeIn(text, symbol.name_start, symbol.name_end),
+            .children = children[index].items,
+        });
+    }
+    std.mem.reverse(protocol.DocumentSymbol, roots.items);
+    return roots.items;
+}
+
+fn symbolList(self: *Server, a: std.mem.Allocator, given: protocol.DocumentSymbolParams) ![]const protocol.SymbolInformation {
+    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return &.{};
+    const declared = try self.workspace.outlineOf(a, id);
+    const out = try a.alloc(protocol.SymbolInformation, declared.len);
+    for (out, declared) |*each, symbol| each.* = .{
+        .name = symbol.name,
+        .kind = symbolKind(symbol.kind),
+        .location = .{ .uri = given.textDocument.uri, .range = self.rangeIn(text, symbol.start, symbol.end) },
+        .containerName = if (symbol.parent) |parent| declared[parent].name else null,
+    };
+    return out;
+}
+
+fn workspaceSymbols(self: *Server, a: std.mem.Allocator, given: protocol.WorkspaceSymbolParams) ![]const protocol.SymbolInformation {
+    const found = try self.workspace.symbols(a, given.query, self.root);
+    const out = try a.alloc(protocol.SymbolInformation, found.len);
+    for (out, found) |*each, item| each.* = .{
+        .name = item.name,
+        .kind = symbolKind(item.kind),
+        .location = try self.location(a, .{ .file = item.file, .start = item.name_start, .end = item.name_end }),
+        .containerName = item.container,
+    };
+    return out;
+}
+
+fn prepareCalls(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !?[]const protocol.CallHierarchyItem {
+    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return null;
+    const found = try self.workspace.callable(a, id, position.offset(text, given.position, self.encoding)) orelse return null;
+    return try a.dupe(protocol.CallHierarchyItem, &.{try self.callItem(a, found)});
+}
+
+fn incomingCalls(self: *Server, a: std.mem.Allocator, given: protocol.CallsParams) ![]const protocol.IncomingCall {
+    const id, const text = try self.textOf(a, given.item.uri) orelse return &.{};
+    const found = try self.workspace.callers(a, id, position.offset(text, given.item.selectionRange.start, self.encoding));
+    const out = try a.alloc(protocol.IncomingCall, found.len);
+    for (out, found) |*each, calls| each.* = .{
+        .from = try self.callItem(a, calls.item),
+        .fromRanges = try self.rangesOf(a, self.workspace.current(calls.item.file).?.parse.source, calls.at),
+        .unsure = calls.unsure,
+    };
+    return out;
+}
+
+fn outgoingCalls(self: *Server, a: std.mem.Allocator, given: protocol.CallsParams) ![]const protocol.OutgoingCall {
+    const id, const text = try self.textOf(a, given.item.uri) orelse return &.{};
+    const found = try self.workspace.callees(a, id, position.offset(text, given.item.selectionRange.start, self.encoding));
+    const out = try a.alloc(protocol.OutgoingCall, found.len);
+    for (out, found) |*each, calls| each.* = .{
+        .to = try self.callItem(a, calls.item),
+        .fromRanges = try self.rangesOf(a, text, calls.at),
+        .unsure = calls.unsure,
+    };
+    return out;
+}
+
+fn callItem(self: *Server, a: std.mem.Allocator, item: Workspace.Item) !protocol.CallHierarchyItem {
+    const text = self.workspace.current(item.file).?.parse.source;
+    return .{
+        .name = item.name,
+        .kind = symbolKind(item.kind),
+        .detail = item.container,
+        .uri = try uri.fromPath(a, self.workspace.path(item.file)),
+        .range = self.rangeIn(text, item.start, item.end),
+        .selectionRange = self.rangeIn(text, item.name_start, item.name_end),
+    };
+}
+
+fn rangeIn(self: *Server, text: []const u8, start: u32, end: u32) position.Range {
+    return .{ .start = position.position(text, start, self.encoding), .end = position.position(text, end, self.encoding) };
+}
+
+fn rangesOf(self: *Server, a: std.mem.Allocator, text: []const u8, spans: []const Workspace.Span) ![]const position.Range {
+    const out = try a.alloc(position.Range, spans.len);
+    for (out, spans) |*each, span| each.* = self.rangeIn(text, span.start, span.end);
+    return out;
+}
+
+/// LSP's SymbolKind. It has none for a test, which is a function that runs.
+fn symbolKind(kind: outline.Kind) protocol.SymbolKind {
+    return switch (kind) {
+        .file => 1,
+        .module => 2,
+        .method => 6,
+        .field => 8,
+        .enumeration => 10,
+        .function, .@"test" => 12,
+        .variable => 13,
+        .constant => 14,
+        .enum_member => 22,
+        .structure => 23,
+    };
+}
+
 fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params: strand.json.Raw) !void {
     if (std.mem.eql(u8, method, "$/cancelRequest")) {
         const given = try strand.json.parseLeaky(protocol.CancelParams, a, params.bytes, protocol.accept, .{});
@@ -1138,7 +1340,7 @@ fn location(self: *Server, a: std.mem.Allocator, found: Workspace.Location) !pro
     return .{ .uri = try uri.fromPath(a, self.workspace.path(found.file)), .range = .{
         .start = position.position(text, found.start, self.encoding),
         .end = position.position(text, found.end, self.encoding),
-    }, .writtenType = found.written };
+    }, .writtenType = found.written, .unsure = found.unsure };
 }
 
 /// Publishes the parse and AstGen errors of the file's current generation, for the version the
@@ -1441,7 +1643,7 @@ test "the compiled roots reach the workspace with the files they do not hold as 
     try std.testing.expect(stale.contains(a_file));
     // Saved: still not compiled.
     try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"}}}");
-    _ = try harness.server.step(a, .{ .compile = .started });
+    _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
     try std.testing.expect(stale.contains(a_file));
     // The build that began after the save ends: its roots hold the file as it is.
     const first = try Harness.gpa.create(compiling.Compilation);
@@ -1451,12 +1653,12 @@ test "the compiled roots reach the workspace with the files they do not hold as 
     try std.testing.expectEqual(first.roots.ptr, harness.server.workspace.compiled.ptr);
     // Saved again, and that build fails: the last roots stay, without the file.
     try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"}}}");
-    _ = try harness.server.step(a, .{ .compile = .started });
+    _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
     _ = try harness.server.step(a, .{ .compile = .failed });
     try std.testing.expect(stale.contains(a_file));
     try std.testing.expectEqual(first.roots.ptr, harness.server.workspace.compiled.ptr);
     // The next build holds it.
-    _ = try harness.server.step(a, .{ .compile = .started });
+    _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
     const second = try Harness.gpa.create(compiling.Compilation);
     second.* = .{ .gpa = Harness.gpa, .loaded = try Harness.gpa.alloc(glint.Compiled, 0), .roots = try Harness.gpa.alloc(*const glint.Compiled, 0) };
     _ = try harness.server.step(a, .{ .compile = .{ .built = second } });

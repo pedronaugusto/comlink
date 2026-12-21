@@ -39,6 +39,8 @@ test {
     _ = @import("completion_test.zig");
     _ = @import("rename_test.zig");
     _ = @import("diff.zig");
+    _ = @import("outline.zig");
     _ = @import("format_test.zig");
+    _ = @import("whole_test.zig");
     _ = @import("plugin_test.zig");
 }

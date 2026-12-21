@@ -48,8 +48,8 @@ pub const Compilation = struct {
 
 /// What the session reports, in the order its builds run.
 pub const Update = union(enum) {
-    /// A build began: it compiles each file as it was saved before now.
-    started,
+    /// A build began, at this time of the real clock: it compiles each file as it was before then.
+    started: std.Io.Timestamp,
     /// The build that began last ended with its roots, the receiver's to `destroy`.
     built: *Compilation,
     /// The build that began last ended without roots (the step failed, or one did not load).
@@ -108,7 +108,7 @@ pub fn developedWithBay(a: std.mem.Allocator, bytes: []const u8) !bool {
 pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options, saves: *std.Io.Queue(Saved), sink: anytype) !void {
     const session: Session = .{ .gpa = gpa, .io = io, .options = options };
     while (true) {
-        sink.update(.started);
+        sink.update(.{ .started = .now(io, .real) });
         if (try session.buildOnce()) |compilation| sink.update(.{ .built = compilation }) else sink.update(.failed);
         _ = saves.getOne(io) catch |err| switch (err) {
             error.Closed => return,

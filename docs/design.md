@@ -12,7 +12,10 @@ own.
 | Request | Answer | Where it comes from |
 |---|---|---|
 | `textDocument/definition` | The declaration a name or a member access names | glint's binder (`glint.binding.definition`), with no compile; a member of a value by `glint.Typed` (`.types = .compiled_or_written`): the compilation's type first, else the container type the source writes, marked `writtenType` |
-| `textDocument/references` | Every name, member access, enum literal and struct literal's field that names that declaration | the reference index (below), checked by the binder, and a literal's member by its place's type (`glint.Typed.placeType`) |
+| `textDocument/references` | Every name, member access, enum literal and struct literal's field that names that declaration, in the whole package (below); then, marked `unsure`, each place that spells a member's name where no type says what it names | the reference index (below), checked by the binder, and a literal's member by its place's type (`glint.Typed.placeType`) |
+| `textDocument/documentSymbol` | Each container's members and the tests, as a tree (as a list to an editor that takes no tree) | the document's `std.zig.Ast` alone (`src/outline.zig`) |
+| `workspace/symbol` | The same for every file of the open documents' packages and the session root's, by a part of the name: equal names first, then those it starts, then the rest; `Container.name` asks for the container too | the same, file by file |
+| `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls` | A function's calls, by the function or test they are written in, and the calls it makes, by what they name; a call no type establishes is given apart, marked `unsure` | `references`' places that are calls, and the binder over the function's own calls |
 | `textDocument/rename` | The declaration and every place `references` finds, or a refusal saying why | the same, refused where a file spelling the name does not parse, the new name would collide with or shadow a declaration, or, for a member, a place spelling it as a member has no type (below) |
 | `textDocument/publishDiagnostics` | Parse and AstGen errors as you type, then glint's findings | `std.zig.Ast` and `std.zig.AstGen` in-process, then `glint.run` |
 | `textDocument/hover` | The declaration's first line, the type the compiled roots give a value, its doc comment | `glint.Typed` over the package's compiled roots (`glint.Compiled`, the DWARF of the gate's `preflight-compiled-roots` objects), reloaded after each build |
@@ -211,6 +214,24 @@ DWARF: the persistent compile is then the compiler's own server (`zig build-obj 
 `std.zig.Server`), not the build runner's serve loop, whose watch is what fails here. The
 configuring build (`configured.zig`) still reads the build runner's configuration over
 `--listen=-`: it asks for no steps, so the race is not reached.
+
+## Whole packages
+
+`references`, `rename`, `workspace/symbol` and the incoming calls say something of every file, so
+one file missing from the index makes the answer wrong and nothing in it says so. They are
+answered over whole packages, read before the answer (`Workspace.readPackage`):
+
+- **Which files.** The package is the nearest directory above the document with a `build.zig` or
+  a `build.zig.zon`, wherever the session started: a session above ten packages reads the one
+  asked about. Every `.zig` file under it is read, whether or not a module or a test reaches
+  it, except in Zig's caches and packages (`zig-pkg`), the build's output and dot directories.
+  The declaration's own package is read too. Symbolic links are not followed.
+- **As they are now.** Each question looks once at every file it holds from disk (time, size,
+  inode) and reads again those that changed, so a file Bash or git wrote is never answered from
+  its old text. An open document's text is the editor's. Within one question no text changes.
+- **Or no answer.** A package past 32768 files, or a file in it that cannot be read, fails the
+  request (RequestFailed, naming the file). A member place no type establishes is given and
+  marked `unsure`: it may name something else, but it is not left out.
 
 ## Rename
 

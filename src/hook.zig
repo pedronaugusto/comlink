@@ -48,7 +48,7 @@ pub const max_given: usize = 1 << 20;
 /// What a session in a Zig tree is told as it starts.
 pub const guidance =
     \\comlink, the Zig language server, is on for this session:
-    \\- The LSP tool is deferred: load it once with ToolSearch "select:LSP", then use it (goToDefinition, findReferences, hover) before grep for Zig names.
+    \\- The LSP tool is deferred: load it once with ToolSearch "select:LSP", then use it before grep for Zig names: goToDefinition, findReferences (the whole package, tests included), hover, documentSymbol, workspaceSymbol, incomingCalls.
     \\- Edit .zig files with the Edit and Write tools: their parse and AstGen errors (unused locals, shadows, undeclared names, syntax) arrive by themselves as a <new-diagnostics> block marked "(zig)" on your next tool result. Fix them before compiling.
     \\- A Bash command that changes .zig files (sed, perl, a script, git) is checked too: comlink reports the errors of exactly the files it changed, the same way.
 ;

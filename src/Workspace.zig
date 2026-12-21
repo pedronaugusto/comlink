@@ -9,6 +9,7 @@ const diff = @import("diff.zig");
 const aegis = @import("aegis");
 const glint = @import("glint");
 const gantry = @import("gantry");
+const outline = @import("outline.zig");
 const gantry_zig = @import("gantry.zig");
 const Names = @import("Names.zig");
 const seam = @import("input.zig");
@@ -29,8 +30,30 @@ pub const File = struct {
     version: ?i32 = null,
     /// The module whose import table resolves this file's module names, if one reached it.
     module: ?u32 = null,
-    /// Whether a read of the file from disk failed: nothing reads it again until it is opened.
-    unreadable: bool = false,
+    /// What the disk said of the file when its text was read from there; null for a text an
+    /// editor or a build gave, which the disk does not change.
+    stamp: ?Stamp = null,
+    /// The question that last looked at the file on disk (`Workspace.question`): each looks at a
+    /// file once, so no text changes under it. Null: no question has.
+    looked: ?u32 = null,
+};
+
+/// A file on disk as a read found it: one whose stamp moved is read again.
+pub const Stamp = struct {
+    mtime: std.Io.Timestamp,
+    /// When the file last changed in any way: what a copy that keeps `mtime` still moves.
+    ctime: std.Io.Timestamp,
+    size: u64,
+    inode: std.Io.File.INode,
+
+    fn of(stat: std.Io.File.Stat) Stamp {
+        return .{ .mtime = stat.mtime, .ctime = stat.ctime, .size = stat.size, .inode = stat.inode };
+    }
+
+    /// Whether the file may have changed at `time` or later.
+    fn since(stamp: Stamp, time: std.Io.Timestamp) bool {
+        return @max(stamp.mtime.nanoseconds, stamp.ctime.nanoseconds) >= time.nanoseconds;
+    }
 };
 
 /// One text of a file and everything made from it, in `region`.
@@ -87,6 +110,12 @@ store: glint.Project.Store,
 /// The reference index: one run of spots per name, each a place a current generation spells it.
 spots: Spots,
 runs: std.AutoHashMapUnmanaged(Name, Spots.Run) = .empty,
+/// The question being answered, counted by `begin`.
+question: u32 = 0,
+/// The packages read whole for a question (`readPackage`), each by its directory, with that question.
+whole: std.AutoHashMapUnmanaged(Name, u32) = .empty,
+/// The file `error.PackageFileNotRead` is about.
+missed: ?Name = null,
 /// The file Zig's standard library starts at, `std`'s root.
 std_root: ?Name = null,
 /// The configured build's modules, replaced whole when the build is read again.
@@ -95,6 +124,11 @@ modules_arena: std.heap.ArenaAllocator,
 /// The package's compiled roots (`compiling`), the caller's: a query reads its types from them
 /// first. Empty: the types are the ones the source writes.
 compiled: []const *const glint.Compiled = &.{},
+/// When the build that gave `compiled` began: it does not hold a file changed on disk since.
+/// Null where no build of the server's gave them.
+compiled_began: ?std.Io.Timestamp = null,
+/// The newest change on disk that kept a query from the compiled types: what a new build is for.
+behind: ?std.Io.Timestamp = null,
 /// The files whose text the compiled roots do not hold: an unsaved edit, or a save no completed
 /// build has compiled yet. A query whose project holds one reads no compiled type, as the
 /// compilation's lines and names are not that text's.
@@ -147,6 +181,7 @@ pub fn deinit(self: *Workspace) void {
     self.names_region.deinit();
     self.modules_arena.deinit();
     self.stale.deinit(self.gpa);
+    self.whole.deinit(self.gpa);
     self.* = undefined;
 }
 
@@ -244,7 +279,7 @@ pub fn update(self: *Workspace, id: FileId, text: []const u8) UpdateError!void {
     errdefer self.unindex(owner.path, kept.spelled);
     try self.addSpots(owner.path, &kept.parse.tree);
     owner.current = key;
-    owner.unreadable = false;
+    owner.stamp = null;
 }
 
 /// Each name `tree`'s identifiers spell, once, interned.
@@ -340,29 +375,144 @@ fn retire(self: *Workspace, owner: *File) void {
 pub fn close(self: *Workspace, id: FileId) void {
     const owner = self.record(id);
     owner.version = null;
+    owner.stamp = null;
+    owner.looked = null;
     self.retire(owner);
 }
 
 pub const ReadError = UpdateError || std.Io.Cancelable;
 
-/// The file's text from disk, read when it has no current generation; false for a file that
-/// could not be read (missing, a directory, past `max_file`). A read the caller's task cancels
-/// leaves the file as it was, never unreadable.
+/// Begins a question: every file read from disk is looked at again, one that changed since read
+/// again and one that is gone let go, so the question is answered from the disk as it is now (a
+/// Bash command, git and other programs write files no editor tells of). The texts then stay as
+/// they are until the next question.
+pub fn begin(self: *Workspace) ReadError!void {
+    self.question +%= 1;
+    var held: std.ArrayList(FileId) = .empty;
+    defer held.deinit(self.gpa);
+    var each = self.paths.valueIterator();
+    while (each.next()) |id| if (self.record(id.*).stamp != null) try held.append(self.gpa, id.*);
+    for (held.items) |id| _ = try self.ensureRead(id);
+}
+
+/// The file's text, read from disk when it has none or the disk's changed, looked at once a
+/// question; false for a file that could not be read (missing, a directory, past `max_file`, or
+/// past glint's limits). A read the caller's task cancels leaves the file as it was.
 pub fn ensureRead(self: *Workspace, id: FileId) ReadError!bool {
     const owner = self.record(id);
-    if (owner.current != null) return true;
-    if (owner.unreadable) return false;
-    const bytes = seam.file(self.io, self.names.get(owner.path), self.gpa, .fromRaw(max_file)) catch |err| switch (err) {
+    // A text an editor or a build gave is the file's until it is closed.
+    if (owner.current != null and owner.stamp == null) return true;
+    if (owner.looked == self.question) return owner.current != null;
+    const file_path = self.names.get(owner.path);
+    const stamp: Stamp = if (std.Io.Dir.cwd().statFile(self.io, file_path, .{})) |stat| .of(stat) else |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return self.unread(owner),
+    };
+    if (owner.stamp) |read| if (std.meta.eql(read, stamp)) {
+        owner.looked = self.question;
+        return true;
+    };
+    const bytes = seam.file(self.io, file_path, self.gpa, .fromRaw(max_file)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
-        else => {
-            owner.unreadable = true;
-            return false;
-        },
+        else => return self.unread(owner),
     };
     defer self.gpa.free(bytes);
-    try self.update(id, bytes);
+    self.update(id, bytes) catch |err| switch (err) {
+        error.SourceTooLarge, error.SourceTooComplex => return self.unread(owner),
+        else => |other| return other,
+    };
+    // Again: the imports it names may have moved the records.
+    const read = self.record(id);
+    read.stamp = stamp;
+    read.looked = self.question;
     return true;
+}
+
+/// Lets go of the text of a file this question cannot read.
+fn unread(self: *Workspace, owner: *File) bool {
+    self.retire(owner);
+    owner.stamp = null;
+    owner.looked = self.question;
+    return false;
+}
+
+/// The most `.zig` files a package is read whole with (`readPackage`).
+pub const max_package_files = 32_768;
+
+/// Whether a package's directory of this name may hold its files: not Zig's caches and
+/// packages, the build's output, or one whose name starts with a dot.
+fn holdsSource(directory: []const u8) bool {
+    if (directory[0] == '.') return false;
+    for ([_][]const u8{ "zig-cache", "zig-pkg", "zig-out" }) |each| if (std.mem.eql(u8, directory, each)) return false;
+    return true;
+}
+
+pub const PackageError = ReadError || std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error || error{ PackageTooLarge, PackageFileNotRead };
+
+/// Reads every `.zig` file of the package `id` is in, once a question: what a question about
+/// every use of a name is answered over, whatever the editor opened and whatever the build
+/// names. The package is the nearest directory above the file with a `build.zig` or a
+/// `build.zig.zon`; a file in none has the files beside it. Fails where a file cannot be read
+/// (`missed` names it), as an answer without it would not say so. Symbolic links are not followed.
+pub fn readPackage(self: *Workspace, a: std.mem.Allocator, id: FileId) PackageError!void {
+    const own = self.path(id);
+    const package = try self.packageOf(a, own);
+    try self.readDirectory(a, package orelse std.Io.Dir.path.dirname(own) orelse return, package != null);
+}
+
+/// Reads the `.zig` files of `directory`, and with `below` those of the directories in it.
+fn readDirectory(self: *Workspace, a: std.mem.Allocator, directory: []const u8, below: bool) PackageError!void {
+    const read = try self.whole.getOrPut(self.gpa, try self.names.intern(directory));
+    if (read.found_existing and read.value_ptr.* == self.question) return;
+    // Named read only once it is: a cancelled read is made again.
+    read.value_ptr.* = self.question -% 1;
+    const read_name = read.key_ptr.*;
+    var dir = std.Io.Dir.cwd().openDir(self.io, directory, .{ .iterate = true }) catch |err| switch (err) {
+        // A document of a directory not on disk (yet) has no other files.
+        error.FileNotFound, error.NotDir => return,
+        else => |other| return other,
+    };
+    defer dir.close(self.io);
+    var walker = try dir.walkSelectively(self.gpa);
+    defer walker.deinit();
+    var files: usize = 0;
+    while (try walker.next(self.io)) |entry| switch (entry.kind) {
+        .directory => if (below and holdsSource(entry.basename)) try walker.enter(self.io, entry),
+        .file => if (std.mem.endsWith(u8, entry.basename, ".zig")) {
+            files += 1;
+            if (files > max_package_files) return error.PackageTooLarge;
+            const each = try std.Io.Dir.path.join(a, &.{ directory, entry.path });
+            if (try self.ensureRead(try self.file(each))) continue;
+            // One deleted since it was listed is no file of the package; any other holds uses
+            // that an answer without it would leave out unsaid.
+            _ = entry.dir.statFile(self.io, entry.basename, .{}) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                error.Canceled => return error.Canceled,
+                else => {},
+            };
+            self.missed = try self.names.intern(each);
+            return error.PackageFileNotRead;
+        },
+        else => {},
+    };
+    try self.whole.put(self.gpa, read_name, self.question);
+}
+
+/// The directory of the package the file at `file_path` is in: the nearest above it with a
+/// `build.zig` or a `build.zig.zon`; null in none.
+pub fn packageOf(self: *Workspace, a: std.mem.Allocator, file_path: []const u8) (std.mem.Allocator.Error || std.Io.Cancelable)!?[]const u8 {
+    var directory = std.Io.Dir.path.dirname(file_path);
+    while (directory) |at| : (directory = std.Io.Dir.path.dirname(at)) {
+        for ([_][]const u8{ "build.zig", "build.zig.zon" }) |script| {
+            std.Io.Dir.cwd().access(self.io, try std.Io.Dir.path.join(a, &.{ at, script }), .{}) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                else => continue,
+            };
+            return at;
+        }
+    }
+    return null;
 }
 
 /// Each `@import` spelling of `source` once, resolved from the file `id`.
@@ -375,7 +525,8 @@ fn importsOf(self: *Workspace, a: std.mem.Allocator, id: FileId, source: []const
     defer found.deinit();
     var out: std.ArrayList(Import) = .empty;
     each: for (found.items()) |spec| {
-        if (spec.kind != .import) continue;
+        // gantry calls an import a test mentions `test`: the file makes it all the same.
+        if (spec.kind != .import and spec.kind != .@"test") continue;
         for (out.items) |seen| if (std.mem.eql(u8, seen.spelling, spec.name)) continue :each;
         const spelling = try a.dupe(u8, spec.name);
         try out.append(a, .{ .spelling = spelling, .target = try self.resolve(id, spelling) });
@@ -585,18 +736,30 @@ pub fn viewWith(self: *Workspace, roots: []const FileId, describe: anytype) !Vie
 
 /// A span of a file: where a definition or a reference is. `written`: a member access found it
 /// through a type the source writes (a parameter's, a field's or a variable's), where the
-/// compilation gave none; an editor says so beside the answer.
-pub const Location = struct { file: FileId, start: u32, end: u32, written: bool = false };
+/// compilation gave none; an editor says so beside the answer. `unsure`: a member place that
+/// spells the name where no type says what it names, so it may name another's.
+pub const Location = struct { file: FileId, start: u32, end: u32, written: bool = false, unsure: bool = false };
 
 /// The view's reader of types for a query: the compilation's first, else the type a parameter,
 /// field or variable writes (`Typed.Types.compiled_or_written`), so a member of `self` is found
 /// in code no compile has reached. A view holding a file the compilation does not hold as it
-/// is (`stale`) reads written types alone. Ended with `deinit`.
-fn reader(self: *const Workspace, projected: *const View, a: std.mem.Allocator) glint.Typed {
+/// is (`stale`, or changed on disk since the build began) reads written types alone. Ended with
+/// `deinit`.
+fn reader(self: *Workspace, projected: *const View, a: std.mem.Allocator) glint.Typed {
     const compiled: []const *const glint.Compiled = for (projected.files) |each| {
-        if (self.stale.contains(each)) break &.{};
+        if (self.stale.contains(each) or self.changedSinceBuilt(each)) break &.{};
     } else self.compiled;
     return .{ .project = &projected.project, .gpa = a, .compiled = compiled, .types = .compiled_or_written };
+}
+
+/// Whether the file changed on disk since the build that gave the compiled roots began, noted in
+/// `behind`.
+fn changedSinceBuilt(self: *Workspace, id: FileId) bool {
+    const stamp = self.record(id).stamp orelse return false;
+    if (self.compiled.len == 0 or !stamp.since(self.compiled_began orelse return false)) return false;
+    const changed: std.Io.Timestamp = .{ .nanoseconds = @max(stamp.mtime.nanoseconds, stamp.ctime.nanoseconds) };
+    if (self.behind == null or self.behind.?.nanoseconds < changed.nanoseconds) self.behind = changed;
+    return true;
 }
 
 /// The token of `tree` the byte offset `at` is in or ends, a name before anything else: a
@@ -1107,24 +1270,56 @@ fn importSpellings(self: *Workspace, a: std.mem.Allocator, id: FileId, text: []c
     return .{ .start = @intCast(quote + 1), .end = @intCast(end), .items = items.items };
 }
 
-/// Every place that names the declaration the name at byte `at` of `id` names, the declaration
-/// itself first when `declaration` says so. The reference index gives the places that spell its
-/// name; the binder, and the reader of types for a member, keeps those that name it, so a name
-/// that only matches costs one binding.
-pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, declaration: bool) (ViewError || glint.Typed.Error)![]const Location {
-    const target = try self.definition(a, id, at) orelse return &.{};
+/// Every place that names the declaration the name at byte `at` of `id` names, over the whole
+/// packages of `id` and of the declaration (`readPackage`), the declaration itself first when
+/// `declaration` says so. The reference index gives the places that spell its name; the binder,
+/// and the reader of types for a member, keeps those that name it, so a name that only matches
+/// costs one binding. After them, marked `unsure`, the places in those packages that spell a
+/// member's name where no type says what they name: left out, a use would be missing and nothing
+/// would say so.
+pub fn references(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, declaration: bool) (PackageError || ViewError || glint.Typed.Error)![]const Location {
+    const target = try self.wholeDefinition(a, id, at) orelse return &.{};
     if (target.start == target.end) return &.{}; // A file, not a declaration.
-    return (try self.namings(a, target, declaration)).found;
+    const found = try self.namings(a, target, declaration);
+    const own = try self.directoryOf(a, id);
+    const directories = [_][]const u8{ own, try self.packageOf(a, self.path(target.file)) orelse own };
+    var out: std.ArrayList(Location) = .empty;
+    try out.appendSlice(a, found.found);
+    for (found.unsure) |each| {
+        const inside = for (directories) |directory| {
+            if (within(directory, self.path(each.file))) break true;
+        } else false;
+        if (!inside) continue;
+        try out.append(a, .{ .file = each.file, .start = each.start, .end = each.end, .unsure = true });
+    }
+    return out.items;
+}
+
+/// `definition`, the packages of `id` and of the declaration read whole first. A declaration in
+/// no package is Zig's library's, or beside `id`: the library is not read whole for its uses.
+fn wholeDefinition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (PackageError || ViewError || glint.Typed.Error)!?Location {
+    try self.readPackage(a, id);
+    const target = try self.definition(a, id, at) orelse return null;
+    if (try self.packageOf(a, self.path(target.file)) != null) try self.readPackage(a, target.file);
+    return target;
+}
+
+/// The directory `readPackage` reads for `id`.
+fn directoryOf(self: *Workspace, a: std.mem.Allocator, id: FileId) (std.mem.Allocator.Error || std.Io.Cancelable)![]const u8 {
+    const own = self.path(id);
+    return try self.packageOf(a, own) orelse std.Io.Dir.path.dirname(own) orelse own;
 }
 
 /// The places that name a declaration, and those that spell its name where nothing says what they
-/// name (`unsure`): a member of a value of no known type, a literal whose place has none.
+/// name (`unsure`): a member of a value of no known type, a literal whose place has none. A
+/// parameter, a capture or a function's local is no member, and has none of these.
 const Namings = struct { found: []const Location, unsure: []const Location };
 
 /// The places that name the declaration at `target`, the declaration first when `declaration`
 /// says so.
 fn namings(self: *Workspace, a: std.mem.Allocator, target: Location, declaration: bool) (ViewError || glint.Typed.Error)!Namings {
     const spelling = self.current(target.file).?.parse.source[target.start..target.end];
+    const of_container = try self.isMember(target);
     // The files that spell the name, each once, and the declaration's own.
     var candidates: std.ArrayList(FileId) = .empty;
     defer candidates.deinit(self.gpa);
@@ -1168,7 +1363,7 @@ fn namings(self: *Workspace, a: std.mem.Allocator, target: Location, declaration
             .decl => |each| each,
             .none => continue,
             .unknown => {
-                try unsure.append(a, .{ .file = file_id, .start = span[0], .end = span[1] });
+                if (of_container) try unsure.append(a, .{ .file = file_id, .start = span[0], .end = span[1] });
                 continue;
             },
         };
@@ -1177,7 +1372,231 @@ fn namings(self: *Workspace, a: std.mem.Allocator, target: Location, declaration
         if (!std.meta.eql(projected.fileOf(decl.file), target.file) or declared[0] != target.start) continue;
         try out.append(a, .{ .file = file_id, .start = span[0], .end = span[1], .written = types.written_reads != before });
     }
+    // In the order of the files' names and lines, whatever order they were read in.
+    std.mem.sort(Location, out.items[@intFromBool(declaration)..], self, writtenBefore);
+    std.mem.sort(Location, unsure.items, self, writtenBefore);
     return .{ .found = out.items, .unsure = unsure.items };
+}
+
+fn writtenBefore(self: *Workspace, left: Location, right: Location) bool {
+    return switch (std.mem.order(u8, self.path(left.file), self.path(right.file))) {
+        .lt => true,
+        .gt => false,
+        .eq => left.start < right.start,
+    };
+}
+
+/// Whether the declaration at `target` is a container's (a file's among them): what a member
+/// access or a literal may name.
+fn isMember(self: *Workspace, target: Location) ViewError!bool {
+    var projected = try self.view(&.{target.file});
+    defer projected.deinit(self.gpa);
+    const owner = projected.project.at(projected.idOf(target.file).?);
+    for (owner.model.declarations) |each| if (tokenSpan(&owner.file.tree, each.token)[0] == target.start)
+        return switch (owner.model.scopes[@backingInt(each.scope)].kind) {
+            .file, .container => true,
+            else => false,
+        };
+    return false;
+}
+
+/// A declaration as the symbol and call queries give it: `outline.Symbol`'s spans and kind in
+/// `file`, and the name of the declaration it is written in. A file is one of its own.
+pub const Item = struct {
+    file: FileId,
+    name: []const u8,
+    kind: outline.Kind,
+    start: u32,
+    end: u32,
+    name_start: u32,
+    name_end: u32,
+    container: ?[]const u8 = null,
+
+    fn of(file_id: FileId, symbols_of: []const outline.Symbol, index: u32) Item {
+        const symbol = symbols_of[index];
+        return .{
+            .file = file_id,
+            .name = symbol.name,
+            .kind = symbol.kind,
+            .start = symbol.start,
+            .end = symbol.end,
+            .name_start = symbol.name_start,
+            .name_end = symbol.name_end,
+            .container = if (symbol.parent) |parent| symbols_of[parent].name else null,
+        };
+    }
+};
+
+/// What `id`'s text declares; none for a file with no text or one that does not parse.
+pub fn outlineOf(self: *Workspace, a: std.mem.Allocator, id: FileId) std.mem.Allocator.Error![]const outline.Symbol {
+    const generation = self.current(id) orelse return &.{};
+    return outline.of(a, &generation.parse.tree);
+}
+
+/// Every declaration whose name `query` is part of, whatever the case, in the packages of the
+/// open documents and in the package at `root`, where it is one: the names equal to `query`
+/// first, then those it starts, then the rest, each in the order of their files and lines. With
+/// a dot, what stands before the last one is the container's name (`Workspace.rename`), or the
+/// file's without its extension. An empty `query` is part of every name.
+pub fn symbols(self: *Workspace, a: std.mem.Allocator, query: []const u8, root: ?[]const u8) PackageError![]const Item {
+    var directories: std.array_hash_map.String(void) = .empty;
+    var open: std.ArrayList(FileId) = .empty;
+    var known = self.paths.valueIterator();
+    while (known.next()) |id| if (self.record(id.*).version != null) try open.append(a, id.*);
+    for (open.items) |id| {
+        try self.readPackage(a, id);
+        try directories.put(a, try self.directoryOf(a, id), {});
+    }
+    if (root) |given| if (try self.packageOf(a, try std.Io.Dir.path.join(a, &.{ given, "build.zig" }))) |directory| {
+        try self.readDirectory(a, directory, true);
+        try directories.put(a, directory, {});
+    };
+    const dot = std.mem.findScalarLast(u8, query, '.');
+    const holder: ?[]const u8 = if (dot) |at| query[0..at] else null;
+    const wanted = if (dot) |at| query[at + 1 ..] else query;
+
+    const Ranked = struct { item: Item, rank: u2, path: []const u8 };
+    var out: std.ArrayList(Ranked) = .empty;
+    known = self.paths.valueIterator();
+    while (known.next()) |id| {
+        try self.io.checkCancel();
+        const own = self.path(id.*);
+        const inside = for (directories.keys()) |directory| {
+            if (within(directory, own)) break true;
+        } else false;
+        if (!inside or self.current(id.*) == null) continue;
+        const declared = try self.outlineOf(a, id.*);
+        for (declared, 0..) |symbol, index| {
+            const at = std.ascii.findIgnoreCase(symbol.name, wanted) orelse continue;
+            const item: Item = .of(id.*, declared, @intCast(index)); // safe: fewer declarations than nodes
+            if (holder) |spelled| if (!std.ascii.eqlIgnoreCase(spelled, item.container orelse std.Io.Dir.path.stem(own))) continue;
+            try out.append(a, .{ .item = item, .path = own, .rank = if (at != 0) 2 else if (symbol.name.len != wanted.len) 1 else 0 });
+        }
+    }
+    std.mem.sort(Ranked, out.items, {}, struct {
+        fn less(_: void, left: Ranked, right: Ranked) bool {
+            if (left.rank != right.rank) return left.rank < right.rank;
+            return switch (std.mem.order(u8, left.path, right.path)) {
+                .lt => true,
+                .gt => false,
+                .eq => left.item.start < right.item.start,
+            };
+        }
+    }.less);
+    const items = try a.alloc(Item, out.items.len);
+    for (items, out.items) |*item, each| item.* = each.item;
+    return items;
+}
+
+/// The function or test the name at byte `at` of `id` names, which the call hierarchy starts
+/// at; null where it names anything else.
+pub fn callable(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (ViewError || glint.Typed.Error)!?Item {
+    const target = try self.definition(a, id, at) orelse {
+        // A test's name is no declaration's.
+        const declared = try self.outlineOf(a, id);
+        for (declared, 0..) |symbol, index| if (symbol.kind == .@"test" and symbol.name_start <= at and at <= symbol.name_end)
+            return .of(id, declared, @intCast(index)); // safe: fewer declarations than nodes
+        return null;
+    };
+    const declared = try self.outlineOf(a, target.file);
+    for (declared, 0..) |symbol, index| if (symbol.runs() and symbol.name_start == target.start and target.start != target.end)
+        return .of(target.file, declared, @intCast(index)); // safe: as above
+    return null;
+}
+
+/// The calls between one declaration and the one asked about: `item`, the other one, and the
+/// spans of the names called, in the caller's file. `unsure`: no type says what those calls name.
+pub const Calls = struct { item: Item, at: []const Span, unsure: bool };
+pub const Span = struct { start: u32, end: u32 };
+
+/// Every call of the declaration the name at byte `at` of `id` names, over the whole packages
+/// `references` reads, by the function or test each is written in, else the declaration or the
+/// file whose value it is part of. A place that names the function and does not call it (one that
+/// passes it on) is `references`' alone. The calls no type establishes are apart, `unsure`.
+pub fn callers(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (PackageError || ViewError || glint.Typed.Error)![]const Calls {
+    var out: Gathered = .empty;
+    const Read = struct { declared: []const outline.Symbol, called: std.AutoHashMapUnmanaged(u32, void) };
+    var files: std.AutoHashMapUnmanaged(FileId, Read) = .empty;
+    for (try self.references(a, id, at, false)) |each| {
+        const tree = &self.current(each.file).?.parse.tree;
+        const read = try files.getOrPut(a, each.file);
+        if (!read.found_existing) {
+            read.value_ptr.* = .{ .declared = try self.outlineOf(a, each.file), .called = .empty };
+            for (try outline.calls(a, tree)) |token| try read.value_ptr.called.put(a, tree.tokenStart(token), {});
+        }
+        if (!read.value_ptr.called.contains(each.start)) continue;
+        const declared = read.value_ptr.declared;
+        const caller: Item = if (outline.running(declared, each.start) orelse outline.innermost(declared, each.start)) |index| .of(each.file, declared, index) else self.fileItem(each.file);
+        try gather(a, &out, caller, .{ .start = each.start, .end = each.end }, each.unsure);
+    }
+    return finish(a, &out);
+}
+
+/// Every call written in the function or test at byte `at` of `id`, those of a function declared
+/// in it left to that one, by the declaration it calls. A call no type establishes is `unsure`,
+/// and its `item` is the name where it is called.
+pub fn callees(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (ViewError || glint.Typed.Error)![]const Calls {
+    var projected = try self.view(&.{id});
+    defer projected.deinit(self.gpa);
+    const project = &projected.project;
+    const here = projected.idOf(id).?;
+    const source = project.at(here);
+    const tree = &source.file.tree;
+    const declared = try outline.of(a, tree);
+    const caller = outline.running(declared, at) orelse return &.{};
+    var types = self.reader(&projected, a);
+    defer types.deinit();
+    const members = try memberPlaces(a, tree);
+    var outlines: std.AutoHashMapUnmanaged(FileId, []const outline.Symbol) = .empty;
+    var out: Gathered = .empty;
+    for (try outline.calls(a, tree)) |token| {
+        const start, const end = tokenSpan(tree, token);
+        if (outline.running(declared, start) != caller) continue;
+        try self.io.checkCancel();
+        const place: ?Place = members.get(token) orelse for (source.model.references) |reference| {
+            if (reference.token == token) break .{ .bound = reference.node };
+        } else null;
+        const decl_called: ?glint.binding.Decl = if (place) |found| switch (try namedAt(&types, here, tree, found, tree.tokenSlice(token))) {
+            .decl => |decl| decl,
+            else => null,
+        } else null;
+        const item: Item = if (decl_called) |decl| item: {
+            const owner = project.at(decl.file);
+            const target = projected.fileOf(decl.file);
+            const name_start, const name_end = tokenSpan(&owner.file.tree, owner.model.declarations[@backingInt(decl.index)].token);
+            const read = try outlines.getOrPut(a, target);
+            if (!read.found_existing) read.value_ptr.* = try outline.of(a, &owner.file.tree);
+            for (read.value_ptr.*, 0..) |symbol, index| if (symbol.name_start == name_start)
+                break :item .of(target, read.value_ptr.*, @intCast(index)); // safe: fewer declarations than nodes
+            // A parameter, a capture or a local that holds a function.
+            break :item .{ .file = target, .name = owner.file.tree.source[name_start..name_end], .kind = .variable, .start = name_start, .end = name_end, .name_start = name_start, .name_end = name_end };
+        } else .{ .file = id, .name = tree.tokenSlice(token), .kind = .function, .start = start, .end = end, .name_start = start, .name_end = end };
+        try gather(a, &out, item, .{ .start = start, .end = end }, decl_called == null);
+    }
+    return finish(a, &out);
+}
+
+/// A file as the item its own code is in: a call in no declaration of it.
+fn fileItem(self: *Workspace, id: FileId) Item {
+    const length = self.current(id).?.parse.source.len;
+    return .{ .file = id, .name = std.Io.Dir.path.basename(self.path(id)), .kind = .file, .start = 0, .end = @intCast(length), .name_start = 0, .name_end = 0 }; // safe: a source is under 4 GiB
+}
+
+const Gathered = std.array_hash_map.Auto(struct { file: FileId, start: u32, unsure: bool }, struct { item: Item, at: std.ArrayList(Span) });
+
+fn gather(a: std.mem.Allocator, out: *Gathered, item: Item, span: Span, unsure: bool) std.mem.Allocator.Error!void {
+    const found = try out.getOrPut(a, .{ .file = item.file, .start = item.name_start, .unsure = unsure });
+    if (!found.found_existing) found.value_ptr.* = .{ .item = item, .at = .empty };
+    try found.value_ptr.at.append(a, span);
+}
+
+/// What was gathered, the calls a type establishes first.
+fn finish(a: std.mem.Allocator, out: *const Gathered) std.mem.Allocator.Error![]const Calls {
+    var ordered: std.ArrayList(Calls) = .empty;
+    for ([_]bool{ false, true }) |unsure| for (out.keys(), out.values()) |key, each| {
+        if (key.unsure == unsure) try ordered.append(a, .{ .item = each.item, .at = each.at.items, .unsure = unsure });
+    };
+    return ordered.items;
 }
 
 /// What `rename` makes of a name: the places to write the new name over, or why it renames none.
@@ -1190,8 +1609,8 @@ pub const Renamed = union(enum) { edits: []const Location, refused: []const u8 }
 /// that does not parse, a declaration `new_name` would collide with or shadow, and, for a
 /// container's member, a place spelling the name as a member where no type says what it names.
 /// Null where the name is no declaration's.
-pub fn rename(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, new_name: []const u8, project_root: []const u8) (ViewError || glint.Typed.Error)!?Renamed {
-    const target = try self.definition(a, id, at) orelse return null;
+pub fn rename(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, new_name: []const u8, project_root: []const u8) (PackageError || ViewError || glint.Typed.Error)!?Renamed {
+    const target = try self.wholeDefinition(a, id, at) orelse return null;
     if (try self.refusal(a, target, project_root)) |why| return .{ .refused = why };
     if (!std.zig.isValidId(new_name) or std.zig.primitives.isPrimitive(new_name) or std.mem.eql(u8, new_name, "_"))
         return .{ .refused = try a.print("`{s}` is no name Zig takes for a declaration", .{new_name}) };
@@ -1208,12 +1627,8 @@ pub fn rename(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, new
         const line = std.zig.findLineColumn(owner.file.tree.source, tokenSpan(&owner.file.tree, other.token)[0]).line;
         return .{ .refused = try a.print("`{s}` would collide with the `{s}` declared at line {d}", .{ new_name, new_name, line + 1 }) };
     }
-    const member = switch (model.scopes[@backingInt(declared.scope)].kind) {
-        .file, .container => true,
-        else => false,
-    };
     const found = try self.namings(a, target, true);
-    if (member and found.unsure.len != 0) {
+    if (found.unsure.len != 0) {
         const first = found.unsure[0];
         const where = std.zig.findLineColumn(self.current(first.file).?.parse.source, first.start);
         return .{ .refused = try a.print("{s}:{d}:{d} spells `{s}` where no type says what it names, and could be a use left behind", .{ self.path(first.file), where.line + 1, where.column + 1, spelling }) };
@@ -1226,8 +1641,8 @@ pub fn rename(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, new
 /// no declaration's.
 pub const Renaming = union(enum) { name: [2]u32, refused: []const u8 };
 
-pub fn renaming(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, project_root: []const u8) (ViewError || glint.Typed.Error)!?Renaming {
-    const target = try self.definition(a, id, at) orelse return null;
+pub fn renaming(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, project_root: []const u8) (PackageError || ViewError || glint.Typed.Error)!?Renaming {
+    const target = try self.wholeDefinition(a, id, at) orelse return null;
     if (try self.refusal(a, target, project_root)) |why| return .{ .refused = why };
     const tree = &self.current(id).?.parse.tree;
     return .{ .name = tokenSpan(tree, tokenAt(tree, at) orelse return null) };
@@ -1448,9 +1863,13 @@ test "a member of a value the compilation never typed is found through the type 
     // A name binding finds alone needs no written type.
     const field = (try workspace.definition(arena.allocator(), b, std.mem.find(u8, b_text, "*Index").? + 1)).?;
     try std.testing.expect(!field.written);
-    // References: the declaration, both `self.update`s and `index.update`, not `thing.update`.
-    const found = try workspace.references(arena.allocator(), b, declared, true);
-    try std.testing.expectEqual(@as(usize, 4), found.len);
+    // References: the declaration, both `self.update`s and `index.update`; then `thing.update`,
+    // which may name it, marked.
+    const all = try workspace.references(arena.allocator(), b, declared, true);
+    try std.testing.expectEqual(@as(usize, 5), all.len);
+    try std.testing.expect(all[4].unsure);
+    try std.testing.expectEqual(std.mem.find(u8, a_text, "thing.update").? + "thing.".len, all[4].start);
+    const found = all[0..4];
     try std.testing.expect(!found[0].written);
     var in_a: usize = 0;
     for (found[1..]) |each| {
