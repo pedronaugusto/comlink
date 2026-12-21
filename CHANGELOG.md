@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+For Zig code that imports the `comlink` module; an editor or Claude Code changes nothing.
+
+- `Workspace.references` returns null where nothing says which declaration the name is, where it
+  returned an empty slice, and may return places marked `Location.unsure`. Unwrap it, and skip
+  the marked places for the answer of 0.1.0.
+- `Workspace.references`, `rename` and `renaming` read the whole package, and fail as
+  `Workspace.PackageError` does.
+- `Server.Query` has a tag for each new request, and `compiling`'s `started` update carries the
+  time the build began.
+
 ### Added
 
 - `textDocument/documentSymbol`, `workspace/symbol` (by a part of a name, or `Container.name`)
