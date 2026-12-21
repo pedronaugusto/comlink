@@ -584,7 +584,8 @@ pub const max_package_files = 32_768;
 /// Whether a package's directory of this name may hold its files: not Zig's caches and
 /// packages, the build's output, or one whose name starts with a dot.
 fn holdsSource(directory: []const u8) bool {
-    if (directory[0] == '.') return false;
+    // The file system's root has no name.
+    if (std.mem.startsWith(u8, directory, ".")) return false;
     for ([_][]const u8{ "zig-cache", "zig-pkg", "zig-out" }) |each| if (std.mem.eql(u8, directory, each)) return false;
     return true;
 }
