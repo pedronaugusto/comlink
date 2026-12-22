@@ -724,7 +724,7 @@ fn importsOf(self: *Workspace, a: std.mem.Allocator, id: FileId, source: []const
     defer found.deinit();
     var out: std.ArrayList(Import) = .empty;
     each: for (found.items()) |spec| {
-        // gantry calls an import a test mentions `test`: the file makes it all the same.
+        // gantry calls an import only a test mentions `test`: the file makes it all the same.
         if (spec.kind != .import and spec.kind != .@"test") continue;
         for (out.items) |seen| if (std.mem.eql(u8, seen.spelling, spec.name)) continue :each;
         const spelling = try a.dupe(u8, spec.name);

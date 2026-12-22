@@ -119,13 +119,13 @@ test "references are found in every file of the package, though the editor opene
     try t.expectEqualStrings("other.zig:3 user.zig:3", try package.uses("bump"));
 }
 
-test "a file whose tests use an import still reads what it imports" {
+test "an import that only a file's tests use is read" {
     var package: Package = undefined;
     try package.init(&.{
-        .{ "src/user.zig", "const c = @import(\"counter.zig\");\npub fn f(x: *c.Counter) void {\n    x.bump();\n}\ntest \"bump\" {\n    var x: c.Counter = .{};\n    x.bump();\n}\n" },
+        .{ "src/user.zig", "const c = @import(\"counter.zig\");\ntest \"bump\" {\n    var x: c.Counter = .{};\n    x.bump();\n}\n" },
     });
     defer package.deinit();
-    try t.expectEqualStrings("user.zig:3 user.zig:7", try package.uses("bump"));
+    try t.expectEqualStrings("user.zig:4", try package.uses("bump"));
 }
 
 test "a file written, changed or deleted on disk since the last question is read as it is now" {

@@ -46,16 +46,18 @@ For Zig code that imports the `comlink` module; an editor or Claude Code changes
   started above the package, or one whose build had not answered, found only the files already
   read, and a rename left the uses in the others behind.
 - `textDocument/rename` is refused where it left a use behind: a member named by a string given to
-  a builtin (`@fieldParentPtr("node", n)`), a name that comes through a file that does not parse,
-  a container the build picks for another system, a ZON file's field, the field of a union
-  tagged by the enum, an assembly's output.
+  a builtin (`@fieldParentPtr("node", n)`), a ZON file's field, the field of a union tagged by the
+  enum, an assembly's output.
 - A name written `@"..."` is the same name as without the quotes, and a slice's `len` and `ptr`
-  are no longer taken for a member of what the slice holds.
-- `textDocument/rename` in a session with no root no longer edits files outside the package.
-- A file whose tests use an import no longer loses that import: every name that came through it
-  went unfound in the whole file, by definition, references, hover and rename.
+  are no longer taken for a member of what the slice holds. A primitive type (`void`) is no longer
+  taken for a declaration that quotes its name (`@"void"`).
+- `textDocument/rename` in a session with no root is refused for a declaration outside the package.
+- An import that only a file's tests use is read: a name that came through it went unfound, by
+  definition, references, hover and rename.
 - A file changed on disk by anything but the editor is read again at the next request, an open
   document with no unsaved edits too.
+- A plain `zig build` compiles: two versions of aegis met in one program, which only a build through
+  bay made one.
 
 ## [0.1.0] - 2026-12-20
 
