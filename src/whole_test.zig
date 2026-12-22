@@ -401,7 +401,7 @@ test "with no session root, only the package asked from is changed" {
 }
 
 test "a file linked into the package is a file of it" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest; // A link there needs a privilege.
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest; // A link there needs a privilege.
     var package: Package = undefined;
     try package.init(&.{.{ "real.txt", "const c = @import(\"counter.zig\");\npub fn f(x: *c.Counter) void {\n    x.bump();\n}\n" }});
     defer package.deinit();

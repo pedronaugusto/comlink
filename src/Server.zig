@@ -363,7 +363,7 @@ fn compiled(self: *Server, update: compiling.Update) !void {
 fn buildChanged(self: *Server) void {
     const changed = self.workspace.behind orelse return;
     self.workspace.behind = null;
-    if (self.build_began) |began| if (changed.nanoseconds < began.nanoseconds) return;
+    if (self.build_began) |began| if (changed.compare(.fromTimestamp(began, .exact)) == .lt) return;
     _ = self.saves.putUncancelable(self.io, &.{.saved}, 0) catch 0;
 }
 

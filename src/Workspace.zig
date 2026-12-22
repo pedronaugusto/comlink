@@ -47,6 +47,9 @@ pub const File = struct {
     lost: bool = false,
 };
 
+/// A moment on the calendar clock, which a file's times are of.
+pub const Moment = aegis.units.Instant(.real, .nanosecond, i96);
+
 /// A file on disk as a read found it: one whose stamp moved is read again.
 pub const Stamp = struct {
     mtime: std.Io.Timestamp,
@@ -59,9 +62,16 @@ pub const Stamp = struct {
         return .{ .mtime = stat.mtime, .ctime = stat.ctime, .size = stat.size, .inode = stat.inode };
     }
 
+    /// When the file last changed, as either of its times has it.
+    fn changed(stamp: Stamp) Moment {
+        const written: Moment = .fromTimestamp(stamp.mtime, .exact);
+        const moved: Moment = .fromTimestamp(stamp.ctime, .exact);
+        return if (written.compare(moved) == .gt) written else moved;
+    }
+
     /// Whether the file may have changed at `time` or later.
     fn since(stamp: Stamp, time: std.Io.Timestamp) bool {
-        return @max(stamp.mtime.nanoseconds, stamp.ctime.nanoseconds) >= time.nanoseconds;
+        return stamp.changed().compare(.fromTimestamp(time, .exact)) != .lt;
     }
 };
 
@@ -137,7 +147,7 @@ compiled: []const *const glint.Compiled = &.{},
 /// Null where no build of the server's gave them.
 compiled_began: ?std.Io.Timestamp = null,
 /// The newest change on disk that kept a query from the compiled types: what a new build is for.
-behind: ?std.Io.Timestamp = null,
+behind: ?Moment = null,
 /// The directory the session started in, canonical: a package below it may be used by the ones
 /// around it, up to here. The server's; null for a session with none.
 root: ?[]const u8 = null,
@@ -960,8 +970,8 @@ fn changedSinceBuilt(self: *Workspace, id: FileId) bool {
     const owner = self.record(id);
     const stamp = owner.stamp orelse owner.disk orelse return false;
     if (self.compiled.len == 0 or !stamp.since(self.compiled_began orelse return false)) return false;
-    const changed: std.Io.Timestamp = .{ .nanoseconds = @max(stamp.mtime.nanoseconds, stamp.ctime.nanoseconds) };
-    if (self.behind == null or self.behind.?.nanoseconds < changed.nanoseconds) self.behind = changed;
+    const changed = stamp.changed();
+    if (self.behind == null or self.behind.?.compare(changed) == .lt) self.behind = changed;
     return true;
 }
 
@@ -1576,7 +1586,7 @@ fn pathDependencies(a: std.mem.Allocator, directory: []const u8, text: []const u
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidLiteral => continue, // No manifest Zig reads.
         };
-        try out.append(a, try std.Io.Dir.path.resolve(a, &.{ directory, given }));
+        try out.append(a, try std.Io.Dir.path.resolveAlloc(a, &.{ directory, given }));
     }
     return out.items;
 }
