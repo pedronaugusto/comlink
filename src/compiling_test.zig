@@ -52,6 +52,15 @@ const root_text =
     \\    return inner.sum();
     \\}
     \\
+    \\pub const Line = struct { len: u32 };
+    \\
+    \\export fn measure(first: u32) usize {
+    \\    var lines: [2]Line = .{ .{ .len = first }, .{ .len = 2 } };
+    \\    lines[0].len += 1;
+    \\    const some: []Line = lines[0..first];
+    \\    return lines.len + some.len + some[0].len;
+    \\}
+    \\
 ;
 
 const Sink = struct {
@@ -198,6 +207,16 @@ test "a member only a type function's instance types is found from the compiled 
     const declared = (try workspace.hover(a, id, std.mem.find(u8, root_text, "sum(").?)).?;
     try std.testing.expect(std.mem.find(u8, declared.text, "```zig\npub fn sum(p: Point) i32\n```") != null);
     try std.testing.expect(std.mem.endsWith(u8, declared.text, "\n\nBoth coordinates added."));
+
+    // An array's own `len` and a slice's are no use of the `len` of what they hold; an element's is.
+    const len = (try workspace.references(a, id, std.mem.find(u8, root_text, "len: u32").?, false)).?;
+    const own = [_]usize{ std.mem.find(u8, root_text, "lines.len").? + "lines.".len, std.mem.find(u8, root_text, "some.len").? + "some.".len };
+    for ([_][]const Workspace.Location{ len.found, len.unsure }) |places| for (places) |place|
+        try std.testing.expect(std.mem.findScalar(usize, &own, place.start) == null);
+    const element = std.mem.find(u8, root_text, "some[0].len").? + "some[0].".len;
+    for (len.found) |place| {
+        if (place.start == element) break;
+    } else return error.ElementNotFound;
 
     // A file whose text the compilation does not hold reads no compiled type.
     try workspace.stale.put(gpa, id, {});

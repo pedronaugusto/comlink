@@ -339,14 +339,14 @@ test "a ZON file's names are the fields of the type its import gives it" {
     try t.expectEqualStrings("counter.zig:4 set.zon:1?", try package.uses("count"));
 }
 
-test "a slice's or an array's own len is not a member of what it holds" {
+test "a slice's own len is not a member of what it holds" {
     var package: Package = undefined;
     try package.init(&.{
-        .{ "src/list.zig", "pub const List = struct { len: u32 = 0 };\npub fn f(many: []List, one: *List) usize {\n    _ = @as([]List, many).len;\n    _ = @as(*const []List, &many).len;\n    _ = @as(*[4]List, many[0..4]).len;\n    _ = many.len;\n    return one.len;\n}\n" },
+        .{ "src/list.zig", "pub const List = struct { len: u32 = 0 };\npub fn f(many: []List, one: *List) usize {\n    _ = @as([]List, many).len;\n    _ = @as(*const []List, &many).len;\n    _ = many.len;\n    return one.len;\n}\n" },
     });
     defer package.deinit();
     // A parameter written as a slice has no type until a build gives it one.
-    try t.expectEqualStrings("list.zig:6? list.zig:7", try package.usesFrom("src/list.zig", "len"));
+    try t.expectEqualStrings("list.zig:5? list.zig:6", try package.usesFrom("src/list.zig", "len"));
 }
 
 test "a name no type establishes has no answer, not an empty one" {
