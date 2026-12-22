@@ -189,7 +189,7 @@ test "a symbol is found by a part of its name in every file of the package, the 
     defer package.deinit();
     try t.expectEqualStrings("Counter.bump Other.bump bumpTwice test \"a bump\"", try package.named("BUMP", null));
     try t.expectEqualStrings("Other.bump", try package.named("other.bump", null));
-    try t.expectEqualStrings("bumpTwice", try package.named("user.bump", null));
+    try t.expectEqualStrings("bumpTwice test \"a bump\"", try package.named("user.bump", null));
     // What holds the container as well, to the file.
     try t.expectEqualStrings("Counter.bump", try package.named("counter.Counter.bump", null));
     try t.expectEqualStrings("", try package.named("user.Counter.bump", null));
@@ -339,13 +339,14 @@ test "a ZON file's names are the fields of the type its import gives it" {
     try t.expectEqualStrings("counter.zig:4 set.zon:1?", try package.uses("count"));
 }
 
-test "a slice's own len is not a member of what it holds" {
+test "a slice's or an array's own len is not a member of what it holds" {
     var package: Package = undefined;
     try package.init(&.{
-        .{ "src/list.zig", "pub const List = struct { len: u32 = 0 };\npub fn f(many: []List, one: *List) usize {\n    _ = many.len;\n    return one.len;\n}\n" },
+        .{ "src/list.zig", "pub const List = struct { len: u32 = 0 };\npub fn f(many: []List, one: *List) usize {\n    _ = @as([]List, many).len;\n    _ = @as(*const []List, &many).len;\n    _ = @as(*[4]List, many[0..4]).len;\n    _ = many.len;\n    return one.len;\n}\n" },
     });
     defer package.deinit();
-    try t.expectEqualStrings("list.zig:4", try package.usesFrom("src/list.zig", "len"));
+    // A parameter written as a slice has no type until a build gives it one.
+    try t.expectEqualStrings("list.zig:6? list.zig:7", try package.usesFrom("src/list.zig", "len"));
 }
 
 test "a name no type establishes has no answer, not an empty one" {
