@@ -2,7 +2,7 @@
   "name": "comlink",
   "displayName": "comlink",
   "description": "Zig language support from comlink, a language server installed with bay: this extension only starts it.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "pedronaugusto",
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/pedronaugusto/comlink" },

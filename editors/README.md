@@ -20,7 +20,7 @@ documentation and not yet checked.
 
 The extension in [vscode/](vscode/) starts `comlink` and nothing else. It bundles no server.
 Build it with `npx @vscode/vsce package` in that directory and install the `.vsix`
-(`code --install-extension comlink-0.1.0.vsix`). Settings `comlink.path`, `comlink.zig` and
+(`code --install-extension comlink-0.2.0.vsix`). Settings `comlink.path`, `comlink.zig` and
 `comlink.bay` name the programs; see [vscode/README.md](vscode/README.md). With the Zig
 extension installed too, set `zig.zls.enabled` to `off`.
 
