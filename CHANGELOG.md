@@ -96,10 +96,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `/w/src/..` for `/w`. Such a root had none linted.
 - A document whose text comlink cannot take is left out of the lint. The session ended with a
   crash where its lint was in line.
-- Formatting, renames and the lint's fixes are made only for the text the editor holds. Where
-  another program wrote an open file since, the first two answer ContentModified, saying to load
-  the file again, and the lint names no version and offers no fix: the edits' places were the
-  file's, and would have been applied to the editor's older text.
+- Formatting, renames, completion and the lint's fixes are made only for the text the editor
+  holds. Where another program wrote an open file since, the first three answer ContentModified,
+  saying to load the file again, and the lint names no version and offers no fix: the edits'
+  places were the file's, and would have been applied to the editor's older text.
 - After a save over what another program wrote to an open file, answers are from the text saved.
 - Closing a document no longer drops the lint of another that was running or waiting: it goes on
   at once.

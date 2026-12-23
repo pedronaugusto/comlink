@@ -645,11 +645,7 @@ fn compose(self: *Server, pending: Pending) Answer {
         .completion => {
             const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
-            const found = self.completion(a, given) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |halt| return halt,
-                else => return self.encode(failure(id, .internal_error, @errorName(err))),
-            };
-            return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
+            return self.answered(a, id, self.completion(a, given));
         },
         .code_action => {
             const given = strand.json.parseLeaky(protocol.CodeActionParams, a, pending.params, protocol.accept) catch
@@ -1338,9 +1334,11 @@ fn hover(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositi
     }, .writtenType = found.written };
 }
 
+/// What may be written at the position, each an edit of the text the editor holds.
 fn completion(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !?protocol.CompletionList {
     const id = try self.document(a, given.textDocument.uri) orelse return null;
     if (!try self.workspace.ensureRead(id)) return null;
+    if (self.workspace.apart(id)) return error.DocumentApart;
     const text = self.workspace.current(id).?.parse.source;
     const at = position.offset(text, given.position, self.encoding);
     const found = try self.workspace.completion(a, id, at) orelse return null;
@@ -2064,8 +2062,10 @@ test "no edit is made for an open document whose file another program wrote: its
     try package.settled();
     try package.harness.send(try a.print("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/rename\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":0,\"character\":6}},\"newName\":\"bits\"}}}}", .{document_uri}));
     try package.settled();
+    try package.harness.send(try a.print("{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/completion\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":0,\"character\":6}}}}}}", .{document_uri}));
+    try package.settled();
     const refused = "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32801,\"message\":\"the file changed on disk since the editor read it*";
-    try package.harness.expect(&.{ try a.print(refused, .{1}), try a.print(refused, .{2}), try a.print(refused, .{3}) });
+    try package.harness.expect(&.{ try a.print(refused, .{1}), try a.print(refused, .{2}), try a.print(refused, .{3}), try a.print(refused, .{4}) });
     // What the lint says is of the file: for no version of the editor's text, and with no fix.
     try package.harness.server.queueLint(try package.id("src/a.zig"), .last);
     try package.harness.server.next(a);
