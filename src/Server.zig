@@ -1079,7 +1079,10 @@ fn prepareCalls(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumen
 }
 
 fn incomingCalls(self: *Server, a: std.mem.Allocator, given: protocol.CallsParams) ![]const protocol.IncomingCall {
-    const id, const at = try self.itemPlace(a, given) orelse return &.{};
+    const id, const place = try self.itemPlace(a, given) orelse return &.{};
+    // Nothing calls a file or a test.
+    const at = place orelse return &.{};
+    if (isTest(given.item.name)) return &.{};
     const found = try self.workspace.callers(a, id, at) orelse return error.DeclarationNotFound;
     var out: std.ArrayList(protocol.IncomingCall) = .empty;
     for ([_][]const Workspace.Calls{ found.found, found.unsure }, [_]bool{ false, true }) |list, unsure| for (list) |calls| try out.append(a, .{
@@ -1103,14 +1106,25 @@ fn outgoingCalls(self: *Server, a: std.mem.Allocator, given: protocol.CallsParam
 }
 
 /// Where the call hierarchy item an editor gives back is: its file, and the byte its name starts
-/// at. `error.ItemMoved` where the text no longer holds the name there: the file
-/// changed since the item was made, and the place is another declaration's.
-fn itemPlace(self: *Server, a: std.mem.Allocator, given: protocol.CallsParams) !?struct { Workspace.FileId, usize } {
+/// at, null for the file itself, which any text of it is. `error.ItemMoved` where the text no
+/// longer holds the name there: the file changed since the item was made, and the place is another
+/// declaration's.
+fn itemPlace(self: *Server, a: std.mem.Allocator, given: protocol.CallsParams) !?struct { Workspace.FileId, ?usize } {
     const id, const text = try self.textOf(a, given.item.uri) orelse return null;
+    if (given.item.kind == symbolKind(.file)) return .{ id, null };
     const start = position.offset(text, given.item.selectionRange.start, self.encoding);
     const end = position.offset(text, given.item.selectionRange.end, self.encoding);
-    if (end < start or !std.mem.eql(u8, text[start..end], if (std.mem.startsWith(u8, given.item.name, "test \"")) given.item.name["test ".len..] else given.item.name)) return error.ItemMoved;
-    return .{ id, start };
+    if (end <= start) return error.ItemMoved;
+    // A test is named as it is written, and its place is what it is named after: `"pairs"`, `add`.
+    const held = text[start..end];
+    const same = if (isTest(given.item.name)) std.mem.endsWith(u8, given.item.name, held) else std.mem.eql(u8, given.item.name, held);
+    return if (same) .{ id, start } else error.ItemMoved;
+}
+
+/// Whether an item's name is a test's: the keyword, alone or before what it is named after.
+fn isTest(item_name: []const u8) bool {
+    if (!std.mem.startsWith(u8, item_name, "test")) return false;
+    return item_name.len == "test".len or !(std.ascii.isAlphanumeric(item_name["test".len]) or item_name["test".len] == '_');
 }
 
 /// `item` as an editor shows it, `doubt` beside it where there is one, else what holds it.
@@ -1770,6 +1784,49 @@ test "a document's symbols, however many are left, stop at a cancel" {
     };
     var task = try Harness.io.concurrent(asked.symbols, .{ &harness.server, harness.arena.allocator(), &harness.gate });
     try std.testing.expectError(error.Canceled, task.cancel(Harness.io));
+}
+
+test "every caller the call hierarchy names can be asked for its own calls" {
+    const source =
+        \\fn add(x: u32) u32 {
+        \\    return x;
+        \\}
+        \\const start = add(1);
+        \\comptime {
+        \\    _ = add(2);
+        \\}
+        \\test add {
+        \\    _ = add(3);
+        \\}
+        \\test "named" {
+        \\    _ = add(4);
+        \\}
+        \\test {
+        \\    _ = add(5);
+        \\}
+        \\
+    ;
+    var package: Packaged = undefined;
+    try package.init(false, &.{.{ "src/a.zig", source }});
+    defer package.deinit();
+    const a = package.arena.allocator();
+    const server = &package.harness.server;
+    try package.open("src/a.zig", source);
+    try package.settled();
+    const incoming = try server.incomingCalls(a, .{ .item = .{ .uri = try package.uriOf("src/a.zig"), .name = "add", .kind = 12, .selectionRange = .{ .start = .{ .line = 0, .character = 3 }, .end = .{ .line = 0, .character = 6 } } } });
+    const callers = [_][]const u8{ "start", "a.zig", "test add", "test \"named\"", "test" };
+    try std.testing.expectEqual(callers.len, incoming.len);
+    for (callers) |caller| {
+        const from = for (incoming) |call| {
+            if (std.mem.eql(u8, call.from.name, caller)) break call.from;
+        } else return error.CallerNotNamed;
+        const item: protocol.CallsParams = .{ .item = .{ .uri = from.uri, .name = from.name, .kind = from.kind, .selectionRange = from.selectionRange } };
+        const outgoing = try server.outgoingCalls(a, item);
+        try std.testing.expectEqual(@as(usize, 1), outgoing.len);
+        try std.testing.expectEqualStrings("add", outgoing[0].to.name);
+        // Nothing calls a test or a file.
+        if (!std.mem.eql(u8, caller, "start")) try std.testing.expectEqual(@as(usize, 0), (try server.incomingCalls(a, item)).len);
+    }
 }
 
 test "a text that does not parse has one error, what the parser notes of it beside it" {

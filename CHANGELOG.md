@@ -26,6 +26,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   directory the session is in, `drain` the one file to forget. `Watch.Answer` has `joined`, for the
   first question from a directory not watched before, and `Watch` no `root`. The two ends are one version's: end a session's watcher with the session, or
   its hooks say it did not run.
+- `Workspace.callees` takes a null byte for the calls in no declaration of a file.
 - `Workspace.opened` takes no allocator, `Workspace.savedAs` fails as a read does, and
   `Workspace.textGiven` gives a text comlink could not take, where it gave null.
 
@@ -56,6 +57,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A document opened with a text its file does not hold (an editor's kept buffer) reads the types
   its source writes, not those compiled for the file's text; and one an editor loaded again from
   disk reads the compiled types, without a save.
+- A call hierarchy item for a test named after a declaration (`test add`), for a file, or for a
+  declaration whose value calls, is expanded: its calls are given, and none call a test or a file.
+  The first two answered that the file had changed, the last with no calls.
 - The Bash hook says which changed file it could not check, one past glint's limits or not to be
   read, and checks the others. Such a file ended the hook with nothing said of any.
 - A session that moves to another Zig tree has it watched: its first command there is said not to

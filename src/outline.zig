@@ -143,6 +143,12 @@ pub fn innermost(outline: []const Symbol, at: usize) ?u32 {
     return found;
 }
 
+/// The declaration a call at byte `at` is written in, as the call hierarchy names it: the function
+/// or test it runs in, else the declaration whose value it is part of; null in none, the file's own.
+pub fn holder(outline: []const Symbol, at: usize) ?u32 {
+    return running(outline, at) orelse innermost(outline, at);
+}
+
 fn add(a: std.mem.Allocator, tree: *const Ast, member: Ast.Node.Index, container: ?std.zig.Token.Tag, out: *std.ArrayList(Symbol)) std.mem.Allocator.Error!void {
     var buffer: [1]Ast.Node.Index = undefined;
     const name_token, const kind: Kind = if (tree.fullFnProto(&buffer, member)) |function|

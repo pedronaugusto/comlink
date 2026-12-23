@@ -2087,7 +2087,7 @@ pub fn callers(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (P
             }
             const declared = read.value_ptr.declared;
             if (read.value_ptr.called.contains(each.start)) {
-                const caller: Item = if (outline.running(declared, each.start) orelse outline.innermost(declared, each.start)) |index| .of(each.file, declared, index) else self.fileItem(each.file);
+                const caller: Item = if (outline.holder(declared, each.start)) |index| .of(each.file, declared, index) else self.fileItem(each.file);
                 try gather(a, into, caller, .{ .start = each.start, .end = each.end });
             } else if (into == &out) if (outline.innermost(declared, each.start)) |index| {
                 if (outline.aliased(tree, declared[index])) |value| if (value == each.start) try names.put(a, .{ .file = each.file, .at = declared[index].name_start }, {});
@@ -2097,10 +2097,11 @@ pub fn callers(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (P
     return .{ .found = try finish(a, &out), .unsure = try finish(a, &unsure) };
 }
 
-/// Every call written in the function or test at byte `at` of `id`, those of a function declared
-/// in it left to that one, by the declaration it calls. A call no type establishes is `unsure`,
-/// and its `item` is the name where it is called.
-pub fn callees(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (ViewError || glint.Typed.Error)!Calling {
+/// Every call written in the declaration at byte `at` of `id`, in any that `callers` names one by,
+/// or, for null, in none of the file's; those of a function declared in it are left to that one.
+/// By the declaration each calls: a call no type establishes is `unsure`, and its `item` is the
+/// name where it is called.
+pub fn callees(self: *Workspace, a: std.mem.Allocator, id: FileId, at: ?usize) (ViewError || glint.Typed.Error)!Calling {
     var projected = try self.view(&.{id});
     defer projected.deinit(self.gpa);
     const project = &projected.project;
@@ -2108,7 +2109,7 @@ pub fn callees(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (V
     const source = project.at(here);
     const tree = &source.file.tree;
     const declared = try outline.of(a, tree);
-    const caller = outline.running(declared, at) orelse return .{ .found = &.{}, .unsure = &.{} };
+    const caller: ?u32 = if (at) |place| outline.holder(declared, place) orelse return .{ .found = &.{}, .unsure = &.{} } else null;
     var types = self.reader(&projected, a);
     defer types.deinit();
     const members = try memberPlaces(a, tree);
@@ -2117,7 +2118,7 @@ pub fn callees(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (V
     var unsure: Gathered = .empty;
     for (try outline.calls(a, tree)) |token| {
         const start, const end = tokenSpan(tree, token);
-        if (outline.running(declared, start) != caller) continue;
+        if (outline.holder(declared, start) != caller) continue;
         try self.io.checkCancel();
         const place: ?Place = members.get(token) orelse for (source.model.references) |reference| {
             if (reference.token == token) break .{ .bound = reference.node };
