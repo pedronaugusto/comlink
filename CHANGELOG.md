@@ -48,6 +48,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A document opened with a text its file does not hold (an editor's kept buffer) reads the types
   its source writes, not those compiled for the file's text; and one an editor loaded again from
   disk reads the compiled types, without a save.
+- A text that does not parse has the one error `zig ast-check` prints, its notes in
+  `relatedInformation`, and a string cut short is said to be. The notes were errors of their own,
+  and so was what the parser said while it recovered. The Bash hook says the same.
 - An answer's places are found through a table of the text's lines, made once for each text, not
   by reading the text from its start for each: a file's symbols take time in proportion to the
   file, where they took its declarations times its lines. A cancel or an edit stops such an answer

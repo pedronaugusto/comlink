@@ -1431,20 +1431,13 @@ fn publish(self: *Server, a: std.mem.Allocator, id: Workspace.FileId, document_u
     return self.queueLint(id, .last);
 }
 
-/// A parse's syntax errors, else its lowering's compile errors.
+/// A parse's syntax error, else its lowering's compile errors, as `zig ast-check` prints them.
 pub fn diagnose(a: std.mem.Allocator, parse: anytype, path: []const u8, document_uri: []const u8, encoding: position.Encoding) ![]const protocol.Diagnostic {
     const tree = &parse.tree;
     const text = parse.source;
     var out: std.ArrayList(protocol.Diagnostic) = .empty;
     if (tree.errors.len != 0) {
-        const lines: position.Lines = try .init(a, text, encoding);
-        for (tree.errors) |parse_error| {
-            var message: std.Io.Writer.Allocating = .init(a);
-            try tree.renderError(parse_error, &message.writer);
-            const start = tree.tokens.items(.start)[parse_error.token] + @as(u32, if (parse_error.token_is_prev) @intCast(tree.tokenSlice(parse_error.token).len) else 0);
-            const end = if (parse_error.token_is_prev) start else start + @as(u32, @intCast(tree.tokenSlice(parse_error.token).len));
-            try out.append(a, .{ .range = lines.range(start, end), .message = message.written() });
-        }
+        try out.append(a, try syntaxError(a, tree, document_uri, try .init(a, text, encoding)));
         return out.items;
     }
     const zir = parse.zir orelse return out.items;
@@ -1465,6 +1458,47 @@ pub fn diagnose(a: std.mem.Allocator, parse: anytype, path: []const u8, document
         try out.append(a, .{ .range = rangeOf(bundle, message.src_loc, lines), .message = bundle.nullTerminatedString(message.msg), .relatedInformation = related });
     }
     return out.items;
+}
+
+/// The syntax error std's AstGen reports of a tree with some: the first, its notes with it. What
+/// the parser says after it may only follow from it. A string, a character or a comment cut short
+/// or with a control byte in it is said to hold that byte, whatever the parser expected there.
+fn syntaxError(a: std.mem.Allocator, tree: *const std.zig.Ast, document_uri: []const u8, lines: position.Lines) !protocol.Diagnostic {
+    const first = tree.errors[0];
+    const token = first.token + @intFromBool(first.token_is_prev);
+    const start = tree.tokenStart(token);
+    const written = tree.source[start..];
+    if (tree.tokenTag(token) == .invalid) for ([_][]const u8{ "\"", "'", "/", "\\\\" }) |opening| {
+        if (!std.mem.startsWith(u8, written, opening)) continue;
+        const slice = tree.tokenSlice(token);
+        const at = for (slice, 0..) |byte, index| {
+            if (byte != '\n' and std.ascii.isControl(byte)) break index;
+        } else slice.len;
+        return .{ .range = lines.range(start + at, start + slice.len), .message = try rendered(a, tree, .{ .tag = .invalid_byte, .token = token, .extra = .{ .offset = at } }) };
+    };
+    var related: std.ArrayList(protocol.Diagnostic.Related) = .empty;
+    for (tree.errors[1..]) |note| {
+        if (!note.is_note) break;
+        try related.append(a, .{ .location = .{ .uri = document_uri, .range = tokenRange(tree, note, lines) }, .message = try rendered(a, tree, note) });
+    }
+    return .{
+        .range = tokenRange(tree, first, lines),
+        .message = try rendered(a, tree, first),
+        .relatedInformation = if (related.items.len == 0) null else related.items,
+    };
+}
+
+/// The token a syntax error names, or the end of the one before what is missing.
+fn tokenRange(tree: *const std.zig.Ast, of: std.zig.Ast.Error, lines: position.Lines) protocol.Range {
+    const start = tree.tokenStart(of.token);
+    const end = start + tree.tokenSlice(of.token).len;
+    return lines.range(if (of.token_is_prev) end else start, end);
+}
+
+fn rendered(a: std.mem.Allocator, tree: *const std.zig.Ast, of: std.zig.Ast.Error) ![]const u8 {
+    var message: std.Io.Writer.Allocating = .init(a);
+    try tree.renderError(of, &message.writer);
+    return message.written();
 }
 
 /// Where an AstGen message points; the file's start for one that points nowhere.
@@ -1736,6 +1770,25 @@ test "a document's symbols, however many are left, stop at a cancel" {
     };
     var task = try Harness.io.concurrent(asked.symbols, .{ &harness.server, harness.arena.allocator(), &harness.gate });
     try std.testing.expectError(error.Canceled, task.cancel(Harness.io));
+}
+
+test "a text that does not parse has one error, what the parser notes of it beside it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_]struct { text: []const u8, message: []const u8, notes: usize, start: u32, end: u32 }{
+        .{ .text = "const S = struct { a: u8, const x = 1; b: u8 };\n", .message = "declarations are not allowed between container fields", .notes = 2, .start = 26, .end = 31 },
+        .{ .text = "const x = \"cut;\nconst y = 1 1;\n", .message = "string literal contains invalid byte: '\\n'", .notes = 0, .start = 15, .end = 15 },
+    };
+    for (cases) |case| {
+        var parse: Workspace.Parse = try .initWithLowering(std.testing.allocator, case.text, .{}, true, .zig);
+        defer parse.deinit();
+        const found = try diagnose(a, &parse, "/w/a.zig", "file:///w/a.zig", .@"utf-8");
+        try std.testing.expectEqual(@as(usize, 1), found.len);
+        try std.testing.expectEqualStrings(case.message, found[0].message);
+        try std.testing.expectEqual(position.Range{ .start = .{ .line = 0, .character = case.start }, .end = .{ .line = 0, .character = case.end } }, found[0].range);
+        try std.testing.expectEqual(case.notes, if (found[0].relatedInformation) |notes| notes.len else 0);
+    }
 }
 
 test "a save stops the running query before it writes the workspace" {
