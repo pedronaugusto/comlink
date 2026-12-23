@@ -48,6 +48,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A document opened with a text its file does not hold (an editor's kept buffer) reads the types
   its source writes, not those compiled for the file's text; and one an editor loaded again from
   disk reads the compiled types, without a save.
+- A document whose text comlink cannot take is left out of the lint. The session ended with a
+  crash where its lint was in line.
 - Formatting, renames and the lint's fixes are made only for the text the editor holds. Where
   another program wrote an open file since, the first two answer ContentModified, saying to load
   the file again, and the lint names no version and offers no fix: the edits' places were the

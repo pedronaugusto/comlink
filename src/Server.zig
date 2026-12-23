@@ -777,14 +777,15 @@ fn stop(self: *Server, a: std.mem.Allocator, why: protocol.Code) !void {
 /// reports a warning; and before them each of the two files' problems, an empty list clearing a
 /// file's earlier ones, a deleted `glint.json`'s among them. The document's name no version and
 /// offer no fix where another program wrote its file since (`Workspace.apart`): they are of the
-/// file, not of the editor's text. Nothing for a document no longer open, outside the package, or
-/// one the gate does not read.
+/// file, not of the editor's text. Nothing for a document no longer open, outside the package, one
+/// the gate does not read, or one whose text comlink cannot take.
 fn lint(self: *Server, a: std.mem.Allocator, file: Workspace.FileId) Answer {
     try self.io.sleep(self.options.pause.toIoDuration(), .awake);
     var framed: std.Io.Writer.Allocating = .init(self.gpa);
     errdefer framed.deinit();
     const root = self.root orelse return framed.toOwnedSlice();
     const version = self.workspace.record(file).version orelse return framed.toOwnedSlice();
+    if (self.workspace.current(file) == null) return framed.toOwnedSlice();
     const relative = try packagePath(a, root, self.workspace.path(file)) orelse return framed.toOwnedSlice();
     const manifest = try readPackageFile(self.io, a, root, Policy.manifest_path) orelse return framed.toOwnedSlice();
     const glint_json = try readPackageFile(self.io, a, root, Policy.document_path);
@@ -1202,23 +1203,30 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         const id = try self.document(a, given.textDocument.uri) orelse return;
         // What is read of it from now on is the file on disk.
         self.workspace.close(id);
-        for (self.linting.items, 0..) |queued, at| if (std.meta.eql(queued, id)) {
-            _ = self.linting.orderedRemove(at);
-            break;
-        };
+        self.dropLint(id);
         // A closed document's diagnostics are cleared.
         return self.notify(a, "textDocument/publishDiagnostics", protocol.PublishDiagnosticsParams{ .uri = given.textDocument.uri, .diagnostics = &.{} });
     }
 }
 
+/// Takes the document's lint out of line, if it is in it.
+fn dropLint(self: *Server, id: Workspace.FileId) void {
+    for (self.linting.items, 0..) |queued, at| if (std.meta.eql(queued, id)) {
+        _ = self.linting.orderedRemove(at);
+        return;
+    };
+}
+
 /// Says in the document's diagnostics that comlink could not take its text: until it is given one
-/// it can, a question about it fails rather than be answered from the text before.
+/// it can, a question about it fails rather than be answered from the text before, and it is not
+/// linted.
 fn untaken(self: *Server, a: std.mem.Allocator, id: Workspace.FileId, document_uri: []const u8, err: anyerror) !void {
     switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
         else => {},
     }
+    self.dropLint(id);
     const at: position.Position = .{ .line = 0, .character = 0 };
     return self.notify(a, "textDocument/publishDiagnostics", protocol.PublishDiagnosticsParams{
         .uri = document_uri,
@@ -1789,6 +1797,28 @@ test "a document closed while another's lint runs leaves that lint running" {
     try std.testing.expectEqual(try package.id("src/a.zig"), package.harness.server.running.?.pending.file.?);
     try package.tell("", "textDocument/didClose", "src/b.zig");
     try std.testing.expectEqual(try package.id("src/a.zig"), package.harness.server.running.?.pending.file.?);
+}
+
+test "a document whose text cannot be taken is not linted, however it came" {
+    var package: Packaged = undefined;
+    // A configuration refused, so the lint has no more to say than the document's own errors.
+    try package.init(false, &.{.{ "glint.json", "{\"function_limit\":20}" }});
+    defer package.deinit();
+    try package.open("src/a.zig", "const x = 1;\n");
+    // Its lint is running, or waiting.
+    try package.change("src/a.zig", 2, "[{\"text\":\"const @\\\"\\\\q\\\" = 1;\\n\"}]");
+    try package.settled();
+    package.harness.out.clearRetainingCapacity();
+    // Another program wrote such a text.
+    try package.write("src/b.zig", "const y = 1;\n");
+    try package.open("src/b.zig", "const y = 1;\n");
+    try package.settled();
+    package.harness.out.clearRetainingCapacity();
+    try package.write("src/b.zig", "const @\"\\q\" = 1;\n");
+    try package.harness.server.queueLint(try package.id("src/b.zig"), .last);
+    try package.harness.server.next(package.arena.allocator());
+    try package.settled();
+    try package.harness.expect(&.{});
 }
 
 test "no edit is made for an open document whose file another program wrote: its editor holds another text" {
