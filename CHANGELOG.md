@@ -51,6 +51,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A document opened with a text its file does not hold (an editor's kept buffer) reads the types
   its source writes, not those compiled for the file's text; and one an editor loaded again from
   disk reads the compiled types, without a save.
+- The session's watcher leaves out a directory or a file it cannot read, and watches the rest. One
+  such directory ended it as it started, and one such file every question after.
 - After an Edit or a Write the session's watcher forgets the file they wrote alone. A `.zig` file
   that a command still running, or the user, had changed was forgotten with it, and its errors
   never said; and so was that a tree holds more files than the watcher does.

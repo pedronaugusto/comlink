@@ -150,24 +150,37 @@ const Held = struct {
     }
 
     /// Holds each `.zig` file under `root` not held yet: stamped as it is now when `seeding`,
-    /// else unstamped, a file the next question names.
+    /// else unstamped, a file the next question names. A directory below it that cannot be read is
+    /// left out, as the watch leaves it out.
     fn walk(h: *Held, gpa: std.mem.Allocator, io: std.Io, root: []const u8, seeding: bool) !void {
         var dir = try std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
         defer dir.close(io);
         var walker = try dir.walkSelectively(gpa);
         defer walker.deinit();
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        while (try walker.next(io)) |entry| switch (entry.kind) {
-            .directory => if (!isIgnored(entry.basename)) try walker.enter(io, entry),
-            .file => if (std.mem.endsWith(u8, entry.basename, ".zig")) {
-                // glint-ignore: Z026 -- a path past the system's longest is no file to check
-                const path = std.mem.print(&buffer, "{s}/{s}", .{ root, entry.path }) catch continue;
-                // A file that cannot be looked at now is unstamped: named at the next question.
-                const stamp: ?Stamp = if (!seeding) null else if (entry.dir.statFile(io, entry.basename, .{})) |stat| .of(stat) else |_| null;
-                try h.hold(gpa, path, stamp);
-            },
-            else => {},
-        };
+        while (true) {
+            const entry = walker.next(io) catch |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |halt| return halt,
+                else => {
+                    log.warn("a directory in {s} was not read to its end: {t}", .{ root, err });
+                    continue;
+                },
+            } orelse return;
+            switch (entry.kind) {
+                .directory => if (!isIgnored(entry.basename)) walker.enter(io, entry) catch |err| switch (err) {
+                    error.OutOfMemory, error.Canceled => |halt| return halt,
+                    else => log.warn("{s}/{s} is not watched: {t}", .{ root, entry.path, err }),
+                },
+                .file => if (std.mem.endsWith(u8, entry.basename, ".zig")) {
+                    // glint-ignore: Z026 -- a path past the system's longest is no file to check
+                    const path = std.mem.print(&buffer, "{s}/{s}", .{ root, entry.path }) catch continue;
+                    // A file that cannot be looked at now is unstamped: named at the next question.
+                    const stamp: ?Stamp = if (!seeding) null else if (entry.dir.statFile(io, entry.basename, .{})) |stat| .of(stat) else |_| null;
+                    try h.hold(gpa, path, stamp);
+                },
+                else => {},
+            }
+        }
     }
 };
 
@@ -218,7 +231,8 @@ pub fn poll(w: *Watch, io: std.Io, polling: *const aegis.Atomic(Polling)) !void 
 }
 
 /// The `.zig` files whose stamps moved since the last question for changes, and those new since,
-/// in `a`; each is held as it is now. A file gone is let go. None for any other request.
+/// in `a`; each is held as it is now. A file gone is let go, and one that cannot be looked at now
+/// waits for a question at which it can. None for any other request.
 pub fn answer(w: *Watch, io: std.Io, a: std.mem.Allocator, request: Request) !Answer {
     var guard = try w.held.acquire(io);
     defer guard.deinit(io);
@@ -244,7 +258,11 @@ pub fn answer(w: *Watch, io: std.Io, a: std.mem.Allocator, request: Request) !An
                 held.files.swapRemoveAt(i);
                 continue;
             },
-            else => |e| return e,
+            error.Canceled => return error.Canceled,
+            else => {
+                i += 1;
+                continue;
+            },
         };
         const stamp = &held.files.values()[i];
         i += 1;
@@ -496,6 +514,36 @@ test "a question names the .zig files a command changed, at once, and a drain ta
     try tmp.dir.deleteFile(io, "src/b.zig");
     try std.testing.expectEqual(@as(usize, 0), (try w.answer(io, a, .changes)).changed.len);
     try std.testing.expectEqual(@as(usize, 1), w.held.aegis_data.files.count());
+}
+
+test "a directory that cannot be read, from the start or since, leaves the rest of the tree watched" {
+    if (!supported) return error.SkipZigTest;
+    // The system's superuser reads every directory.
+    if (std.posix.system.geteuid() == 0) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
+    try tmp.dir.createDirPath(io, "shut");
+    try tmp.dir.createDirPath(io, "later");
+    try tmp.dir.writeFile(io, .{ .sub_path = "later/b.zig", .data = "const y = 1;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const x = 1;\n" });
+    try tmp.dir.setFilePermissions(io, "shut", .fromMode(0), .{});
+    defer tmp.dir.setFilePermissions(io, "shut", .fromMode(0o755), .{}) catch {};
+    var w: Watch = try .init(gpa, io, root, .poll);
+    defer w.deinit(io);
+    try std.testing.expectEqual(@as(usize, 2), w.held.aegis_data.files.count());
+    try tmp.dir.setFilePermissions(io, "later", .fromMode(0), .{});
+    defer tmp.dir.setFilePermissions(io, "later", .fromMode(0o755), .{}) catch {};
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const x = 22;\n" });
+    const changed = (try w.answer(io, a, .changes)).changed;
+    try std.testing.expectEqual(@as(usize, 1), changed.len);
+    try std.testing.expect(std.mem.endsWith(u8, changed[0], "/a.zig"));
 }
 
 test "a new .zig file is named once the watch tells of it, and one in an ignored directory is not" {
