@@ -522,12 +522,14 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .outgoing_calls
     else
         return self.fail(a, id, .method_not_found, method);
-    var pending: Pending = .{ .id = try self.gpa.dupe(u8, id.bytes), .query = query, .params = undefined };
-    errdefer self.gpa.free(pending.id);
-    pending.params = try self.gpa.dupe(u8, params.bytes);
-    errdefer self.gpa.free(pending.params);
-    try self.waiting.append(self.gpa, pending);
-    // A lint gives way to a request.
+    {
+        const kept_id = try self.gpa.dupe(u8, id.bytes);
+        errdefer self.gpa.free(kept_id);
+        const kept_params = try self.gpa.dupe(u8, params.bytes);
+        errdefer self.gpa.free(kept_params);
+        try self.waiting.append(self.gpa, .{ .id = kept_id, .query = query, .params = kept_params });
+    }
+    // In line, it is the queue's to free. A lint gives way to a request.
     if (self.running) |running| if (running.pending.query == .lint) try self.stop(a, .request_cancelled);
     return self.next(a);
 }
@@ -1818,6 +1820,21 @@ test "a document's symbols, however many are left, stop at a cancel" {
     };
     var task = try Harness.io.concurrent(asked.symbols, .{ &harness.server, harness.arena.allocator(), &harness.gate });
     try std.testing.expectError(error.Canceled, task.cancel(Harness.io));
+}
+
+test "a request that cannot be started nor refused is let go once" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const out = harness.server.out;
+    var closed: std.Io.Writer = .failing;
+    harness.server.io = .failing;
+    harness.server.out = &closed;
+    const asked = harness.define("1");
+    harness.server.io = Harness.io;
+    harness.server.out = out;
+    try std.testing.expectError(error.WriteFailed, asked);
+    try std.testing.expectEqual(@as(usize, 0), harness.server.waiting.items.len);
 }
 
 test "the build's modules are read again once a build file is saved, and once for all by initialized" {
