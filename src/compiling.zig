@@ -18,6 +18,7 @@ const conduit = @import("conduit");
 const glint = @import("glint");
 const build = @import("gantry").zig_build;
 const seam = @import("input.zig");
+const Parse = @import("Workspace.zig").Parse;
 const C = std.Build.Configuration;
 const log = std.log.scoped(.comlink);
 /// A build's time and its roots' reading, as logged.
@@ -88,12 +89,16 @@ pub fn command(a: std.mem.Allocator, manifest: ?[]const u8, zig: []const u8, bay
     return if (developed) a.dupe([]const u8, &.{ bay, "dev" }) else a.dupe([]const u8, &.{ zig, "build" });
 }
 
-/// Whether the manifest `bytes` declares one of `development_lists`.
-pub fn developedWithBay(a: std.mem.Allocator, bytes: []const u8) !bool {
-    const source = try a.dupeSentinel(u8, bytes, 0);
-    defer a.free(source);
-    var tree = try std.zig.Ast.parse(a, source, .{ .mode = .zon });
-    defer tree.deinit(a);
+/// Whether the manifest `bytes` declares one of `development_lists`; false for one that is no
+/// manifest, past glint's limits among them.
+pub fn developedWithBay(a: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!bool {
+    var parse: Parse = Parse.initWithLowering(a, bytes, .{}, false, .zon) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SourceTooLarge, error.SourceTooComplex => return false,
+    };
+    defer parse.deinit();
+    const tree = &parse.tree;
+    if (tree.errors.len != 0) return false;
     var buffer: [2]std.zig.Ast.Node.Index = undefined;
     const fields = (tree.fullStructInit(&buffer, tree.nodeData(.root).node) orelse return false).ast.fields;
     for (fields) |field| {
@@ -296,6 +301,11 @@ test "a manifest with development dependencies is bay's" {
     const a = std.testing.allocator;
     try std.testing.expect(try developedWithBay(a, ".{ .name = .x, .version = \"0.1.0\", .dev_dependencies = .{} }"));
     try std.testing.expect(!try developedWithBay(a, ".{ .name = .x, .version = \"0.1.0\", .dependencies = .{} }"));
+    // Nested past what a parser's stack holds, it is no manifest.
+    const deep = try a.alloc(u8, 1 << 20);
+    defer a.free(deep);
+    for (deep, 0..) |*byte, index| byte.* = if (index % 2 == 0) '.' else '{';
+    try std.testing.expect(!try developedWithBay(a, deep));
     const argv = try command(a, ".{ .dev_dependencies = .{} }", "zig", "bay");
     defer a.free(argv);
     try std.testing.expectEqualStrings("bay", argv[0]);

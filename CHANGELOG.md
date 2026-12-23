@@ -57,6 +57,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A document opened with a text its file does not hold (an editor's kept buffer) reads the types
   its source writes, not those compiled for the file's text; and one an editor loaded again from
   disk reads the compiled types, without a save.
+- A `build.zig.zon` anywhere in the session's root is parsed within glint's limits: one nested past
+  them names no dependencies. It ended the session with a crash.
 - A request that fails once it is in line is let go once. The session ended with a crash where its
   task could not start and the reply could not be written.
 - The build's modules are read again after a save of `build.zig` or `build.zig.zon`, so an import

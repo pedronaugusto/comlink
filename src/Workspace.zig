@@ -1651,9 +1651,14 @@ fn readDependents(self: *Workspace, a: std.mem.Allocator, package: []const u8) P
     };
 }
 
-/// Each `.path = "..."` of the manifest `text` in `directory`, as an absolute path.
+/// Each `.path = "..."` of the manifest `text` in `directory`, as an absolute path; none of one
+/// past glint's limits, which is no manifest.
 fn pathDependencies(a: std.mem.Allocator, directory: []const u8, text: []const u8) std.mem.Allocator.Error![]const []const u8 {
-    const tree = try std.zig.Ast.parse(a, try a.dupeSentinel(u8, text, 0), .{ .mode = .zon });
+    const parse = Parse.initWithLowering(a, text, .{}, false, .zon) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.SourceTooLarge, error.SourceTooComplex => return &.{},
+    };
+    const tree = &parse.tree;
     const tags = tree.tokens.items(.tag);
     var out: std.ArrayList([]const u8) = .empty;
     for (tags, 0..) |tag, index| {
@@ -2560,4 +2565,17 @@ test "a project holds its files however the root and the file spell the path: Wi
     try std.testing.expect(withinIn(.posix, "/", "/w/b.zig"));
     try std.testing.expect(!withinIn(.posix, "/w", "/w/zig-pkg/dep/x.zig"));
     try std.testing.expect(withinIn(.posix, "/w", "/w/zig-pkgs/x.zig"));
+}
+
+test "a manifest names its path dependencies, and one nested past what a parser's stack holds names none" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const paths = try pathDependencies(a, "/w/app", ".{ .name = .app, .dependencies = .{ .lib = .{ .path = \"../lib\" } } }\n");
+    try std.testing.expectEqual(@as(usize, 1), paths.len);
+    const lib = try std.Io.Dir.path.resolveAlloc(a, &.{"/w/lib"});
+    try std.testing.expectEqualStrings(lib, paths[0]);
+    const deep = try a.alloc(u8, 1 << 20);
+    for (deep, 0..) |*byte, index| byte.* = if (index % 2 == 0) '.' else '{';
+    try std.testing.expectEqual(@as(usize, 0), (try pathDependencies(a, "/w/app", deep)).len);
 }
