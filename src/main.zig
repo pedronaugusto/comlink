@@ -59,7 +59,6 @@ pub fn main(init: std.process.Init) !void {
         .stack_classes = &.{.{ .size = answer_stack, .count = comlink.Server.answer_stacks }},
     });
     defer runtime.deinit();
-    try runtime.start();
     const io = runtime.io();
     if (cli.command) |command| switch (command) {
         .hook => |h| {

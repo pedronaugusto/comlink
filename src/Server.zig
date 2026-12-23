@@ -523,7 +523,7 @@ fn next(self: *Server, a: std.mem.Allocator) !void {
 fn startAnswer(self: *Server, pending: Pending) std.Io.ConcurrentError!std.Io.Future(Answer) {
     const args: std.meta.ArgsTuple(@TypeOf(answer)) = .{ self, pending, self.tickets };
     const size = self.options.answer_stack orelse return self.io.concurrent(answer, args);
-    return reactor.concurrentWith(self.io, .{ .stack_size = size }, answer, args);
+    return reactor.concurrent(self.io, answer, args, .{ .stack_size = size });
 }
 
 /// Starts the first open document's lint, when nothing else is asked.
