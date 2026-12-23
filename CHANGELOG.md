@@ -24,8 +24,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it took `tmpdir`.
 - `Watch.Request` is a union: `present` asks only whether the watcher is there, `changes` names the
   directory the session is in, `drain` the one file to forget. `Watch.Answer` has `joined`, for the
-  first question from a directory not watched before, and `Watch` no `root`. The two ends are one version's: end a session's watcher with the session, or
-  its hooks say it did not run.
+  first question from a directory not watched before, and `Watch` no `root`. The two ends are one
+  version's: end a session's watcher with the session, or its hooks say it did not run.
 - `Workspace.callees` takes a null byte for the calls in no declaration of a file.
 - `Workspace.opened` takes no allocator, `Workspace.savedAs` fails as a read does, and
   `Workspace.textGiven` gives a text comlink could not take, where it gave null.

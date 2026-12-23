@@ -323,8 +323,8 @@ comlink doesn't write (another server's) is passed over.
   - before `initialize`, every request is refused (-32002);
   - after `shutdown`, every request but `exit` is refused;
   - `exit` ends the process with status 0 after a `shutdown`, else 1.
-- **Logs** go through blackbox's `std.log` backend to the editor's log (`window/logMessage`)
-  and to a file the user names. They never go to stdout, which belongs to the protocol.
+- **Logs** go to stderr (`std.log`), which editors show as the server's log. They never go to
+  stdout, which belongs to the protocol.
 
 ## Each family package's part
 
@@ -336,8 +336,9 @@ comlink doesn't write (another server's) is passed over.
 | strand | Every JSON body, both ways |
 | reactor | The evented `std.Io`: stdin, timers, cancellation |
 | conduit | The configuring build and each build of the compiled roots, as children whose descendants end with them |
-| ensign | The command line (`comlink`, `comlink --log <file>`, `comlink --version`) |
-| blackbox | Logs |
+| ensign | The command line (`comlink`, `comlink hook`, `comlink watch`, `comlink --version`) |
+| lookout | The system's file events for a Claude Code session's watcher |
+| blackbox | Not used: the logs are `std.log`'s, on stderr |
 | shakedown | Simulated `Io` for the protocol tests, properties on the index, fuzzing the request path, the benchmarks |
 | bay | Installs it (`bay install comlink`) and develops it |
 | preflight | Its gate, a development tool: nothing of it is in what comlink ships |
