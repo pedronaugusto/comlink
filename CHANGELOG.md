@@ -48,6 +48,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A document opened with a text its file does not hold (an editor's kept buffer) reads the types
   its source writes, not those compiled for the file's text; and one an editor loaded again from
   disk reads the compiled types, without a save.
+- The session's root is kept in the one spelling its documents' paths are, so its documents are
+  linted whatever the editor writes: a drive's letter in the other case, `/` for `\`, `/w/.` or
+  `/w/src/..` for `/w`. Such a root had none linted.
 - A document whose text comlink cannot take is left out of the lint. The session ended with a
   crash where its lint was in line.
 - Formatting, renames and the lint's fixes are made only for the text the editor holds. Where

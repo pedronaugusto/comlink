@@ -440,8 +440,12 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         };
         self.state = .running;
         const root_uri = given.rootUri orelse if (given.workspaceFolders) |folders| (if (folders.len > 0) folders[0].uri else null) else null;
-        if (root_uri) |given_uri| self.root = try uri.toPath(self.gpa, given_uri);
-        if (self.root) |root| self.workspace.root = self.workspace.names.get(try self.workspace.names.intern(try Workspace.canonical(a, root)));
+        // In the one spelling a document's path has, so a document of the package is known as one.
+        if (root_uri) |given_uri| if (try uri.toPath(a, given_uri)) |path| {
+            const root = try Workspace.canonical(self.gpa, path);
+            self.root = root;
+            self.workspace.root = self.workspace.names.get(try self.workspace.names.intern(root));
+        };
         log.info("initialize: root {s}, positions in {t}", .{ self.root orelse "none", self.encoding });
         return self.reply(a, id, protocol.InitializeResult{
             .capabilities = .{ .positionEncoding = @tagName(self.encoding) },
@@ -1797,6 +1801,22 @@ test "a document closed while another's lint runs leaves that lint running" {
     try std.testing.expectEqual(try package.id("src/a.zig"), package.harness.server.running.?.pending.file.?);
     try package.tell("", "textDocument/didClose", "src/b.zig");
     try std.testing.expectEqual(try package.id("src/a.zig"), package.harness.server.running.?.pending.file.?);
+}
+
+test "the package's documents are linted however the editor spells its root" {
+    var package: Packaged = undefined;
+    try package.init(false, &.{});
+    defer package.deinit();
+    var harness: Harness = undefined;
+    try harness.initAt(false, try package.arena.allocator().print("{s}/src/..", .{package.root_uri}));
+    defer harness.deinit();
+    while (harness.server.running != null) try harness.take();
+    const id = (try harness.server.document(harness.arena.allocator(), try package.uriOf("src/a.zig"))).?;
+    try harness.server.workspace.opened(id, "pub const mask = 6 & 2 | 1;\n", 1);
+    try harness.server.queueLint(id, .last);
+    try harness.server.next(harness.arena.allocator());
+    while (harness.server.running != null) try harness.take();
+    try std.testing.expect(std.mem.find(u8, harness.out.written(), "\"code\":\"Z034\"") != null);
 }
 
 test "a document whose text cannot be taken is not linted, however it came" {
