@@ -18,6 +18,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   where it was `preflight`.
 - `compiling.step_name` and `compiling.directory` are gone from the `comlink` module: read
   `glint.Compiled.step_name` and `glint.Compiled.directory`.
+- `Workspace.opened` takes no allocator, `Workspace.savedAs` fails as a read does, and
+  `Workspace.textGiven` gives a text comlink could not take, where it gave null.
 
 ### Changed
 
@@ -40,6 +42,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the session ended.
 - A save stops the query that is running before it is taken, as an edit does: the two never read
   and write the files' records at once.
+- A text comlink cannot take holds up a document only until the edit that mends it: edits made as
+  ranges are counted in it. The document was dead until it was closed and opened again. A file
+  another program wrote so and then mended is read again too.
+- A document opened with a text its file does not hold (an editor's kept buffer) reads the types
+  its source writes, not those compiled for the file's text; and one an editor loaded again from
+  disk reads the compiled types, without a save.
+- After a save over what another program wrote to an open file, answers are from the text saved.
 - Closing a document no longer drops the lint of another that was running or waiting: it goes on
   at once.
 

@@ -181,8 +181,9 @@ them.
 - **Types.** After a build whose step succeeded, every installed root is read
   (`glint.Compiled.load`) and the set replaces the last. A failed build keeps the last set.
   Definition, references and hover read types from it first (`Typed.Types.compiled_or_written`).
-- **Saved text only.** The build reads files from disk. A query whose project holds a file with
-  unsaved edits, or saved since the running build began, or in a build that failed, reads no
+- **Saved text only.** The build reads files from disk. A query whose project holds a document
+  whose text is not its file's (edited, or opened so), or a file saved since the running build
+  began or in a build that failed, reads no
   compiled type at all and falls back to written types: the compilation's lines are not that
   text's. Unsaved buffers are "Next".
 - **The process.** Each build is a conduit child whose descendants end with it (`.contain`), its
@@ -242,7 +243,9 @@ answered over whole packages, read before the answer (`Workspace.readPackage`):
 - **As they are now.** Each question looks once at every file it holds from disk (time, size,
   inode) and reads again those that changed, so a file Bash or git wrote is never answered from
   its old text. An open document's text is the editor's while it holds edits not saved, else the
-  disk's too. Within one question no text changes.
+  disk's too. It holds edits while its text is not what its file holds: an editor that loaded the
+  file again holds none. The editor's own text is kept beside the disk's, as its edits are counted
+  in it, and a save of it is what the document says again. Within one question no text changes.
 - **Every place accounted for.** The index gives each place that spells the name, `@"..."` as
   what it quotes, and a string given to a builtin (`@field(x, "count")`). A place is left out
   only where something says it names another declaration. Where nothing does, it is given and

@@ -37,7 +37,7 @@ const Package = struct {
         try self.workspace.init(t.allocator, t.io);
         errdefer self.workspace.deinit();
         self.opened = try self.workspace.file(try std.Io.Dir.path.join(a, &.{ self.root, "src/counter.zig" }));
-        try self.workspace.opened(a, self.opened, counter, 1);
+        try self.workspace.opened(self.opened, counter, 1);
     }
 
     fn deinit(self: *Package) void {
@@ -424,16 +424,60 @@ test "an open document another program wrote is read from disk, unless it holds 
     try t.expectEqualStrings("counter.zig:6", try package.uses("count"));
 }
 
-test "a document whose text cannot be taken has none, not the one before" {
+test "a save over what another program wrote is the document's text again" {
     var package: Package = undefined;
     try package.init(&.{});
     defer package.deinit();
-    try t.expectError(error.InvalidIdentifier, package.workspace.give(package.opened, "const @\"\\q\" = 1;\n", 2));
+    try package.write("src/counter.zig", "// A line more.\n" ++ counter);
+    try t.expectEqualStrings("counter.zig:5", try package.uses("count"));
+    try package.write("src/counter.zig", counter);
+    try package.workspace.savedAs(package.opened);
+    try t.expectEqualStrings("counter.zig:4", try package.uses("count"));
+}
+
+test "a document holds edits only while its text is not the disk's, as it is opened and at each question" {
+    var package: Package = undefined;
+    try package.init(&.{});
+    defer package.deinit();
+    const record = package.workspace.record(package.opened);
+    try t.expect(!record.edited);
+    // Another program wrote the file, and the editor loaded it again.
+    const longer = "// A line more.\n" ++ counter;
+    try package.write("src/counter.zig", longer);
+    try package.workspace.give(package.opened, longer, 2);
+    try t.expect(record.edited);
+    try package.workspace.begin();
+    try t.expect(!record.edited);
+    // Opened with a text the disk does not hold: an editor that kept it from its last session.
+    package.workspace.close(package.opened);
+    try package.workspace.opened(package.opened, counter, 1);
+    try t.expect(record.edited);
+}
+
+test "a document whose text cannot be taken has none to answer from, not the one before" {
+    var package: Package = undefined;
+    try package.init(&.{});
+    defer package.deinit();
+    const untaken = "const @\"\\q\" = 1;\n";
+    try t.expectError(error.InvalidIdentifier, package.workspace.give(package.opened, untaken, 2));
     try package.workspace.begin();
     try t.expect(!try package.workspace.ensureRead(package.opened));
-    try t.expect(package.workspace.textGiven(package.opened) == null);
+    // Its next edit is counted in it all the same.
+    try t.expectEqualStrings(untaken, package.workspace.textGiven(package.opened).?);
     try package.workspace.give(package.opened, counter, 3);
     try t.expectEqualStrings("counter.zig:4", try package.uses("count"));
+}
+
+test "a file another program wrote so that it cannot be taken is read again once it can" {
+    var package: Package = undefined;
+    try package.init(&.{});
+    defer package.deinit();
+    try package.write("src/counter.zig", "const @\"\\q\" = 1;\n");
+    try package.workspace.begin();
+    try t.expect(!try package.workspace.ensureRead(package.opened));
+    try t.expectEqualStrings(counter, package.workspace.textGiven(package.opened).?);
+    try package.write("src/counter.zig", "// A line more.\n" ++ counter);
+    try t.expectEqualStrings("counter.zig:5", try package.uses("count"));
 }
 
 test "a call through another name of a function is a call of it" {

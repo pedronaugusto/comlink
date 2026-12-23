@@ -223,6 +223,10 @@ test "a member only a type function's instance types is found from the compiled 
     try std.testing.expect(try workspace.definition(a, id, use) == null);
     _ = workspace.stale.remove(id);
 
+    // Nor does a document opened with a text its file does not hold.
+    try workspace.opened(id, root_text ++ "// Not saved.\n", 1);
+    try std.testing.expect(try workspace.definition(a, id, use) == null);
+
     // Nor does one read from disk that changed there since the build began, which asks for another.
     workspace.close(id);
     workspace.compiled_began = .zero;

@@ -127,8 +127,6 @@ fresh: ?*compiling.Compilation = null,
 /// When the build that gave `fresh` began, and when the last one did, whatever came of it.
 fresh_began: ?std.Io.Timestamp = null,
 build_began: ?std.Io.Timestamp = null,
-/// The open documents edited since they were saved or opened.
-unsaved: std.AutoHashMapUnmanaged(Workspace.FileId, void) = .empty,
 /// The files saved since the last build began, which no build has compiled yet.
 uncompiled: std.AutoHashMapUnmanaged(Workspace.FileId, void) = .empty,
 /// The files saved before the running build began, compiled once it ends well.
@@ -150,7 +148,6 @@ pub fn init(self: *Server, gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writ
 pub fn deinit(self: *Server) void {
     if (self.compilation) |compilation| compilation.destroy();
     if (self.fresh) |compilation| compilation.destroy();
-    self.unsaved.deinit(self.gpa);
     self.uncompiled.deinit(self.gpa);
     self.building.deinit(self.gpa);
     self.workspace.deinit();
@@ -378,7 +375,7 @@ fn refresh(self: *Server) !void {
     }
     const stale = &self.workspace.stale;
     stale.clearRetainingCapacity();
-    inline for (.{ &self.unsaved, &self.uncompiled, &self.building }) |set| {
+    inline for (.{ &self.uncompiled, &self.building }) |set| {
         var each = set.keyIterator();
         while (each.next()) |file| try stale.put(self.gpa, file.*, {});
     }
@@ -1179,19 +1176,14 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
     if (std.mem.eql(u8, method, "textDocument/didOpen")) {
         const given = try strand.json.parseLeaky(protocol.DidOpenParams, a, params.bytes, protocol.accept);
         const id = try self.document(a, given.textDocument.uri) orelse return;
-        self.workspace.opened(a, id, given.textDocument.text, given.textDocument.version) catch |err| return self.untaken(a, id, given.textDocument.uri, err);
+        self.workspace.opened(id, given.textDocument.text, given.textDocument.version) catch |err| return self.untaken(a, id, given.textDocument.uri, err);
         return self.publish(a, id, given.textDocument.uri);
     }
     if (std.mem.eql(u8, method, "textDocument/didChange")) {
         const given = try strand.json.parseLeaky(protocol.DidChangeParams, a, params.bytes, protocol.accept);
         const id = try self.document(a, given.textDocument.uri) orelse return;
         if (self.workspace.record(id).version == null) return; // Not opened: nothing to change.
-        try self.unsaved.put(self.gpa, id, {});
-        // After a text comlink could not take, only a whole one says what the document holds.
-        const whole = for (given.contentChanges) |change| {
-            if (change.range == null) break true;
-        } else false;
-        const before = self.workspace.textGiven(id) orelse if (whole) "" else return;
+        const before = self.workspace.textGiven(id) orelse return;
         const text = try applyChanges(a, before, given.contentChanges, self.encoding);
         self.workspace.give(id, text, given.textDocument.version) catch |err| return self.untaken(a, id, given.textDocument.uri, err);
         return self.publish(a, id, given.textDocument.uri);
@@ -1200,7 +1192,6 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         // The file on disk is the document's text now: the next build compiles it.
         const given = try strand.json.parseLeaky(protocol.DidSaveParams, a, params.bytes, protocol.accept);
         const id = try self.document(a, given.textDocument.uri) orelse return;
-        _ = self.unsaved.remove(id);
         if (self.workspace.record(id).version != null) try self.workspace.savedAs(id);
         try self.uncompiled.put(self.gpa, id, {});
         // The builds take it after the one running, if one is: one more however many come.
@@ -1210,9 +1201,8 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
     if (std.mem.eql(u8, method, "textDocument/didClose")) {
         const given = try strand.json.parseLeaky(protocol.DidCloseParams, a, params.bytes, protocol.accept);
         const id = try self.document(a, given.textDocument.uri) orelse return;
-        self.workspace.close(id);
         // What is read of it from now on is the file on disk.
-        _ = self.unsaved.remove(id);
+        self.workspace.close(id);
         for (self.linting.items, 0..) |queued, at| if (std.meta.eql(queued, id)) {
             _ = self.linting.orderedRemove(at);
             break;
@@ -1629,6 +1619,11 @@ const Packaged = struct {
         try self.harness.send(try self.arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"languageId\":\"zig\",\"version\":1,\"text\":{f}}}}}}}", .{ try self.uriOf(path), std.json.fmt(text, .{}) }));
     }
 
+    /// The document at `path` changed to `version` by `changes`, a JSON array of them.
+    fn change(self: *Packaged, path: []const u8, version: i32, changes: []const u8) !void {
+        try self.harness.send(try self.arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"version\":{d}}},\"contentChanges\":{s}}}}}", .{ try self.uriOf(path), version, changes }));
+    }
+
     /// The document's notification or request `method`, whose `params` hold no more than its URI.
     fn tell(self: *Packaged, head: []const u8, method: []const u8, path: []const u8) !void {
         try self.harness.send(try self.arena.allocator().print("{{\"jsonrpc\":\"2.0\",{s}\"method\":\"{s}\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}", .{ head, method, try self.uriOf(path) }));
@@ -1788,6 +1783,24 @@ test "a document closed while another's lint runs leaves that lint running" {
     try std.testing.expectEqual(try package.id("src/a.zig"), package.harness.server.running.?.pending.file.?);
 }
 
+test "an edit is counted in the text the editor holds, though comlink could not take that one" {
+    var package: Packaged = undefined;
+    try package.init(true, &.{});
+    defer package.deinit();
+    const a = package.arena.allocator();
+    try package.open("src/a.zig", "const @\"x\" = 1;\n");
+    package.harness.out.clearRetainingCapacity();
+    // `@"\x"`, as an editor that closes quotes by itself passes through on the way to `@"\x41"`.
+    try package.change("src/a.zig", 2, "[{\"range\":{\"start\":{\"line\":0,\"character\":8},\"end\":{\"line\":0,\"character\":8}},\"text\":\"\\\\\"}]");
+    try package.change("src/a.zig", 3, "[{\"range\":{\"start\":{\"line\":0,\"character\":10},\"end\":{\"line\":0,\"character\":10}},\"text\":\"41\"}]");
+    const published = "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":{d},\"diagnostics\":{s}";
+    try package.harness.expect(&.{
+        try a.print(published, .{ try package.uriOf("src/a.zig"), 2, "[{*" }),
+        try a.print(published, .{ try package.uriOf("src/a.zig"), 3, "[]}}" }),
+    });
+    try std.testing.expectEqualStrings("const @\"\\x41\" = 1;\n", package.harness.server.workspace.current(try package.id("src/a.zig")).?.parse.source);
+}
+
 test "a document's findings have the severity the gate gives them: glint.json and build.zig.zon say it, and no other file" {
     // One finding under glint's defaults, at gate: Z034, on the `&` of the second line.
     const source = "pub fn mask(a: u32, b: u32) u32 {\n    return a & b | 1;\n}\n";
@@ -1863,17 +1876,15 @@ test "a document's findings have the severity the gate gives them: glint.json an
     }
 }
 
-test "the compiled roots reach the workspace with the files they do not hold as they are: unsaved, saved since a build began, or in a build that failed" {
+test "the compiled roots reach the workspace with the files they do not hold as they are: saved since a build began, or in a build that failed" {
     var harness: Harness = undefined;
     try harness.init(false);
     defer harness.deinit();
     const a_file = (try harness.server.workspace.find("/w/a.zig")).?;
     const stale = &harness.server.workspace.stale;
     const a = harness.arena.allocator();
-    // An edit: unsaved, so no query of it reads a compiled type.
+    // An edit, then its save: not compiled yet.
     try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\",\"version\":2},\"contentChanges\":[{\"text\":\"const z = 1;\\n\"}]}}");
-    try std.testing.expect(stale.contains(a_file));
-    // Saved: still not compiled.
     try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"}}}");
     _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
     try std.testing.expect(stale.contains(a_file));

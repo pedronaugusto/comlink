@@ -37,12 +37,14 @@ pub const File = struct {
     looked: ?u32 = null,
     /// What the disk said of an open document when its text was the disk's; null where it never was.
     disk: ?Stamp = null,
-    /// Whether an open document has edits its editor has not saved: the disk does not change it.
+    /// Whether an open document's text is not the one its file on disk held when they were last
+    /// compared: the disk does not change it, and no compiled type is read for it.
     edited: bool = false,
-    /// The editor's text of an open document whose file another program wrote since, on `gpa`: what
-    /// its next edit is counted in. The current generation is then the disk's.
+    /// The editor's text of an open document where the current generation is not made from it, on
+    /// `gpa`: another program wrote the file since, or comlink cannot take the text. What its next
+    /// edit is counted in.
     given: ?[]const u8 = null,
-    /// Whether the editor gave a text comlink cannot take (`lose`): it has none to answer from.
+    /// Whether comlink cannot take the document's newest text (`lose`): it has none to answer from.
     lost: bool = false,
 };
 
@@ -150,9 +152,10 @@ behind: ?Moment = null,
 /// The directory the session started in, canonical: a package below it may be used by the ones
 /// around it, up to here. The server's; null for a session with none.
 root: ?[]const u8 = null,
-/// The files whose text the compiled roots do not hold: an unsaved edit, or a save no completed
-/// build has compiled yet. A query whose project holds one reads no compiled type, as the
-/// compilation's lines and names are not that text's.
+/// The files whose text on disk the compiled roots do not hold: a save no completed build has
+/// compiled yet. A query whose project holds one, or a document with edits not saved
+/// (`File.edited`), reads no compiled type, as the compilation's lines and names are not that
+/// text's.
 stale: std.AutoHashMapUnmanaged(FileId, void) = .empty,
 
 pub const InitError = Names.InitError || error{ OutOfMemory, InvalidInstance, InstanceExhausted };
@@ -309,50 +312,80 @@ pub fn update(self: *Workspace, id: FileId, text: []const u8) UpdateError!void {
 }
 
 /// The editor's `text` of the open document `id`, at `version`: one with edits not saved, until
-/// `savedAs`. A text comlink cannot take leaves the document with none.
+/// `savedAs`, or until a question finds the file on disk holds the same (`begin`). A text comlink
+/// cannot take leaves the document with nothing to answer from, and the text its next edit is
+/// counted in.
 pub fn give(self: *Workspace, id: FileId, text: []const u8, version: i32) UpdateError!void {
     const owner = self.record(id);
     owner.version = version;
     owner.edited = true;
-    // `text` may be made from what was given before, which goes only once it is taken.
+    return self.take(id, text);
+}
+
+/// Makes the editor's `text` the document's current generation, or, where comlink cannot take it,
+/// keeps it as the text given.
+fn take(self: *Workspace, id: FileId, text: []const u8) UpdateError!void {
+    const owner = self.record(id);
+    // `text` may be made from what was given before, or be it, which goes only once it is taken.
     const before = owner.given;
     owner.given = null;
     defer if (before) |old| self.gpa.free(old);
     self.update(id, text) catch |err| {
+        const kept = self.gpa.dupe(u8, text) catch null; // With no memory for it, the document has no text at all.
         self.lose(id);
+        self.record(id).given = kept;
         return err;
     };
 }
 
 /// `give`, as the editor opens the document: one the file on disk holds as it is has no edits.
-pub fn opened(self: *Workspace, a: std.mem.Allocator, id: FileId, text: []const u8, version: i32) ReadError!void {
+pub fn opened(self: *Workspace, id: FileId, text: []const u8, version: i32) ReadError!void {
     try self.give(id, text, version);
-    // Looked at before it is read: a change made between the two is seen at the next question.
-    try self.savedAs(id);
-    const bytes = seam.file(self.io, self.path(id), a, .fromRaw(max_file)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        else => "",
-    };
-    if (!std.mem.eql(u8, bytes, text)) self.record(id).edited = true;
+    try self.compare(id);
 }
 
-/// Notes that the open document `id` was saved: a change of the file after now is another's.
-pub fn savedAs(self: *Workspace, id: FileId) std.Io.Cancelable!void {
+/// Notes that the open document `id` has no edits where its file on disk holds the text the editor
+/// gave: an editor that loaded the file again, or whose edits came back to it.
+fn compare(self: *Workspace, id: FileId) ReadError!void {
+    const text = self.textGiven(id) orelse return;
+    // Looked at before it is read: a change made between the two is seen at the next question.
+    const stamp: Stamp = if (std.Io.Dir.cwd().statFile(self.io, self.path(id), .{})) |stat| .of(stat) else |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return, // Not on disk: a document of a directory not made yet.
+    };
+    if (stamp.size != text.len) return;
+    const bytes = seam.file(self.io, self.path(id), self.gpa, .fromRaw(max_file)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return error.Canceled,
+        else => return,
+    };
+    defer self.gpa.free(bytes);
+    if (!std.mem.eql(u8, bytes, text)) return;
+    const owner = self.record(id);
+    owner.edited = false;
+    owner.disk = stamp;
+}
+
+/// Notes that the open document `id` was saved: the file on disk is the editor's text, whatever
+/// another program had written there before, and a change of it after now is another's.
+pub fn savedAs(self: *Workspace, id: FileId) ReadError!void {
     const owner = self.record(id);
     owner.edited = false;
     owner.disk = if (std.Io.Dir.cwd().statFile(self.io, self.path(id), .{})) |stat| .of(stat) else |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => null, // Not on disk: a document of a directory not made yet.
     };
+    if (owner.given) |text| self.take(id, text) catch |err| switch (err) {
+        // Said when the editor gave it.
+        error.SourceTooLarge, error.SourceTooComplex, error.InvalidIdentifier => {},
+        else => |other| return other,
+    };
 }
 
-/// The text the editor holds of the open document `id`, which its edits are counted in; null where
-/// comlink could not take it.
+/// The text the editor holds of the open document `id`, which its edits are counted in, whether
+/// comlink could take it or not; null for a document not open.
 pub fn textGiven(self: *Workspace, id: FileId) ?[]const u8 {
-    const owner = self.record(id);
-    if (owner.lost) return null;
-    return owner.given orelse (self.current(id) orelse return null).parse.source;
+    return self.record(id).given orelse (self.current(id) orelse return null).parse.source;
 }
 
 /// Lets go of the text of an open document whose newest one comlink cannot take: an answer from the
@@ -380,15 +413,22 @@ fn follow(self: *Workspace, id: FileId) ReadError!void {
         else => return,
     };
     defer self.gpa.free(bytes);
-    const before = (self.current(id) orelse return).parse.source;
-    if (!std.mem.eql(u8, before, bytes)) {
-        if (owner.given == null) owner.given = try self.gpa.dupe(u8, before);
+    // With no current generation the text given is one comlink could not take, or the disk's was.
+    const before: ?[]const u8 = if (self.current(id)) |generation| generation.parse.source else null;
+    if (before == null or !std.mem.eql(u8, before.?, bytes)) {
+        if (owner.given == null) owner.given = try self.gpa.dupe(u8, before orelse return);
         self.update(id, bytes) catch |err| switch (err) {
             error.SourceTooLarge, error.SourceTooComplex, error.InvalidIdentifier => self.lose(id),
             else => |other| return other,
         };
     }
-    self.record(id).disk = stamp;
+    const now = self.record(id);
+    now.disk = stamp;
+    // The file is again what the editor holds.
+    if (now.given) |text| if (!now.lost and std.mem.eql(u8, text, bytes)) {
+        self.gpa.free(text);
+        now.given = null;
+    };
 }
 
 /// The name an identifier's text spells: `@"..."` read as what it quotes.
@@ -537,11 +577,14 @@ pub fn begin(self: *Workspace) ReadError!void {
     var each = self.paths.valueIterator();
     while (each.next()) |id| {
         const owner = self.record(id.*);
-        if (owner.stamp != null or (owner.version != null and !owner.edited)) try held.append(self.gpa, id.*);
+        if (owner.stamp != null or owner.version != null) try held.append(self.gpa, id.*);
     }
-    for (held.items) |id| if (self.record(id).version != null) try self.follow(id) else {
-        _ = try self.ensureRead(id);
-    };
+    for (held.items) |id| {
+        const owner = self.record(id);
+        if (owner.version == null) {
+            _ = try self.ensureRead(id);
+        } else if (owner.edited) try self.compare(id) else try self.follow(id);
+    }
 }
 
 /// The file's text, read from disk when it has none or the disk's changed, looked at once a
@@ -954,11 +997,11 @@ pub const Location = struct { file: FileId, start: u32, end: u32, written: bool 
 /// The view's reader of types for a query: the compilation's first, else the type a parameter,
 /// field or variable writes (`Typed.Types.compiled_or_written`), so a member of `self` is found
 /// in code no compile has reached. A view holding a file the compilation does not hold as it
-/// is (`stale`, or changed on disk since the build began) reads written types alone. Ended with
-/// `deinit`.
+/// is (`stale`, edited, or changed on disk since the build began) reads written types alone. Ended
+/// with `deinit`.
 fn reader(self: *Workspace, projected: *const View, a: std.mem.Allocator) glint.Typed {
     const compiled: []const *const glint.Compiled = for (projected.files) |each| {
-        if (self.stale.contains(each) or self.changedSinceBuilt(each)) break &.{};
+        if (self.stale.contains(each) or self.record(each).edited or self.changedSinceBuilt(each)) break &.{};
     } else self.compiled;
     return .{ .project = &projected.project, .gpa = a, .compiled = compiled, .types = .compiled_or_written };
 }
