@@ -56,6 +56,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A document opened with a text its file does not hold (an editor's kept buffer) reads the types
   its source writes, not those compiled for the file's text; and one an editor loaded again from
   disk reads the compiled types, without a save.
+- The Bash hook says which changed file it could not check, one past glint's limits or not to be
+  read, and checks the others. Such a file ended the hook with nothing said of any.
 - A session that moves to another Zig tree has it watched: its first command there is said not to
   have been checked, and those after are. Nothing changed there was ever said.
 - A session has one watcher, held by a lock for its life: two started at once could take the

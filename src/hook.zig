@@ -104,13 +104,16 @@ fn below(io: std.Io, dir: []const u8, depth: u8) bool {
 pub const Checked = struct {
     path: []const u8,
     diagnostics: []const protocol.Diagnostic,
+    /// Why the file could not be checked (`check`'s error), where it could not.
+    unchecked: ?[]const u8 = null,
 };
 
 /// The parse and AstGen errors of the `.zig` file at `path`, as the server reports an opened
-/// file's; none for a file that is gone or past `max_file`.
+/// file's; none for a file that is gone. Fails for one that cannot be read or taken: past
+/// `max_file`, or past glint's limits.
 pub fn check(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, path: []const u8) ![]const protocol.Diagnostic {
     const bytes = input.file(io, path, a, .fromRaw(max_file)) catch |err| switch (err) {
-        error.FileNotFound, error.StreamTooLong, error.IsDir => return &.{},
+        error.FileNotFound, error.IsDir => return &.{},
         else => return err,
     };
     var parse: Workspace.Parse = try .initWithLowering(gpa, bytes, .{}, true, .zig);
@@ -123,7 +126,8 @@ pub fn check(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, path: []c
 }
 
 /// The errors as Claude Code writes the Edit diagnostics: each file by its path from `root`,
-/// each error at its line and column counted from 1. Empty where there are none.
+/// each error at its line and column counted from 1; then each file that could not be checked, and
+/// how many more there were. Empty where there are none.
 pub fn report(a: std.mem.Allocator, root: []const u8, checked: []const Checked, unchecked: usize) ![]const u8 {
     var out: std.Io.Writer.Allocating = .init(a);
     const w = &out.writer;
@@ -132,10 +136,14 @@ pub fn report(a: std.mem.Allocator, root: []const u8, checked: []const Checked, 
         if (file.diagnostics.len == 0) continue;
         if (!any) try w.writeAll("<new-diagnostics>The following new diagnostic issues were detected in .zig files this Bash command changed (comlink):\n");
         any = true;
-        const shown = if (std.mem.startsWith(u8, file.path, root) and file.path.len > root.len and file.path[root.len] == '/') file.path[root.len + 1 ..] else file.path;
-        try w.print("\n{s}:\n", .{shown});
+        try w.print("\n{s}:\n", .{shownPath(root, file.path)});
         for (file.diagnostics) |one| try w.print("  ✘ [Line {d}:{d}] {s} (zig)\n", .{ one.range.start.line + 1, one.range.start.character + 1, one.message });
     }
+    for (checked) |file| if (file.unchecked) |why| {
+        if (!any) try w.writeAll("<new-diagnostics>");
+        any = true;
+        try w.print("comlink could not check {s}: {s}.\n", .{ shownPath(root, file.path), why });
+    };
     if (unchecked != 0) {
         if (!any) try w.writeAll("<new-diagnostics>");
         try w.print("comlink checked {d} of the .zig files this command changed; {d} more were not checked.\n", .{ max_checked, unchecked });
@@ -143,6 +151,11 @@ pub fn report(a: std.mem.Allocator, root: []const u8, checked: []const Checked, 
     }
     if (any) try w.writeAll("</new-diagnostics>");
     return out.written();
+}
+
+/// `path` from `root`, where it is below it.
+fn shownPath(root: []const u8, path: []const u8) []const u8 {
+    return if (std.mem.startsWith(u8, path, root) and path.len > root.len and path[root.len] == '/') path[root.len + 1 ..] else path;
 }
 
 /// What a hook writes on standard output, as Claude Code reads it.
@@ -203,7 +216,11 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, event: Even
             };
             const taken = paths[0..@min(paths.len, max_checked)];
             const checked = try a.alloc(Checked, taken.len);
-            for (checked, taken) |*each, file| each.* = .{ .path = file, .diagnostics = try check(gpa, io, a, file) };
+            // Each on its own: one that cannot be checked is said, and the others are checked.
+            for (checked, taken) |*each, file| each.* = if (check(gpa, io, a, file)) |found| .{ .path = file, .diagnostics = found } else |err| switch (err) {
+                error.OutOfMemory, error.Canceled => |halt| return halt,
+                else => .{ .path = file, .diagnostics = &.{}, .unchecked = @errorName(err) },
+            };
             const found = try report(a, root, checked, paths.len - taken.len);
             const gap = if (found.len == 0) "" else "\n";
             return switch (answer) {
@@ -322,6 +339,10 @@ test "the report reads as the Edit diagnostics do, each path from the session's 
         "<new-diagnostics>comlink checked 64 of the .zig files this command changed; 3 more were not checked.\n</new-diagnostics>",
         try report(a, "/w", &.{}, 3),
     );
+    try std.testing.expectEqualStrings(
+        "<new-diagnostics>comlink could not check src/deep.zig: SourceTooComplex.\n</new-diagnostics>",
+        try report(a, "/w", &.{.{ .path = "/w/src/deep.zig", .diagnostics = &.{}, .unchecked = "SourceTooComplex" }}, 0),
+    );
 }
 
 test "a hook writes its context as Claude Code reads it, and nothing where it has none" {
@@ -405,6 +426,7 @@ test "a Bash command's changed files come back with their errors, through the se
     const path = Watch.socketPath(&path_buffer, sockets, self).?;
     // Held when the watcher starts, so a change to it is named at the next question.
     try tmp.dir.writeFile(io, .{ .sub_path = "bad.zig", .data = "fn f() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "aside.zig", .data = "fn f() void {}\n" });
     var serving = try io.concurrent(Watch.serve, .{ gpa, io, path, root, self });
     defer serving.cancel(io) catch {};
     // Wait for the socket to answer.
@@ -419,6 +441,12 @@ test "a Bash command's changed files come back with their errors, through the se
     try std.testing.expect(std.mem.find(u8, told, "bad.zig:\n  ✘ [Line 2:11] unused local constant (zig)") != null);
     // Nothing changed since: no error to tell.
     try std.testing.expect(std.mem.find(u8, try run(gpa, io, a, .bash, given, self, sockets, .{ .program = null }), "✘") == null);
+    // A file that cannot be taken is said, and keeps no other from being checked.
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.zig", .data = "fn f() void {\n    const xyz = 1;\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "aside.zig", .data = "const x = " ++ @as([300]u8, @splat('(')) ++ "1" ++ @as([300]u8, @splat(')')) ++ ";\n" });
+    const both = try run(gpa, io, a, .bash, given, self, sockets, .{ .program = null });
+    try std.testing.expect(std.mem.find(u8, both, "bad.zig:\n  ✘ [Line 2:11] unused local constant (zig)") != null);
+    try std.testing.expect(std.mem.find(u8, both, "comlink could not check aside.zig: SourceTooComplex.") != null);
     // A session that moved to another tree is told its first command there was not checked, and
     // the ones after are.
     var moved: Outside = try .init(io);
