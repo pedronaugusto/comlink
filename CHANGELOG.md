@@ -6,6 +6,27 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- The build step comlink reads compiled types from is `compiled-roots`, glint's name for it
+  (glint 0.11, preflight 0.25), where it was `preflight-compiled-roots`. A package whose build has
+  only the old one shows the types its source writes: move it to preflight 0.25, or declare the
+  step with glint's `addCompiledRoots`.
+- What the lint is held to is read from `glint.json` and `build.zig.zon` alone, by glint's own
+  `glint.Policy`. `ci/preflight.json` is not read: move what its `glint` and its lists of files say
+  to `glint.json`. A problem in either file is published on that file with the source `glint`,
+  where it was `preflight`.
+- `compiling.step_name` and `compiling.directory` are gone from the `comlink` module: read
+  `glint.Compiled.step_name` and `glint.Compiled.directory`.
+
+### Changed
+
+- A finding's severity follows `glint.json`'s `profile` and `rules`, glint's `standard` where the
+  package has neither. A rule set below its profile is noted on `glint.json`.
+- A file `glint.json` lists as vendored has no findings while it is its upstream's unchanged copy,
+  where only those of the rules for what a package ships were left out.
+- preflight is no dependency of comlink: a project that depends on comlink does not fetch it.
+
 ### Added
 
 - Compiled types for a package whose `build.zig.zon` has `.tools` and no `.dev_dependencies`:

@@ -10,7 +10,6 @@ const aegis = @import("aegis");
 const glint = @import("glint");
 const gantry = @import("gantry");
 const outline = @import("outline.zig");
-const gantry_zig = @import("gantry.zig");
 const Names = @import("Names.zig");
 const seam = @import("input.zig");
 const Workspace = @This();
@@ -726,7 +725,7 @@ fn holdsFile(self: *Workspace, a: std.mem.Allocator, directory: []const u8, name
 
 /// Each `@import` spelling of `source` once, resolved from the file `id`.
 fn importsOf(self: *Workspace, a: std.mem.Allocator, id: FileId, source: []const u8) UpdateError![]Import {
-    var found = gantry.imports(self.gpa, source, .{ .frontend = gantry_zig.frontend }) catch |err| switch (err) {
+    var found = gantry.imports(self.gpa, source, .{ .language = .zig }) catch |err| switch (err) {
         // A literal recovery cannot decode resolves to nothing; the parse reports it.
         error.InvalidEscape, error.InvalidLiteral, error.SourceTooLarge => return &.{},
         else => |other| return other,

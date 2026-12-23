@@ -1,5 +1,5 @@
 //! The compiled roots' build against a real Zig: a package whose build declares the step as
-//! preflight's does, built as the session starts and after a save, its roots read into the
+//! glint names it, built as the session starts and after a save, its roots read into the
 //! workspace's types.
 const std = @import("std");
 const compiling = @import("compiling.zig");
@@ -17,7 +17,7 @@ const build_text =
     \\        .use_llvm = false,
     \\        .use_lld = false,
     \\    });
-    \\    const roots = b.step("preflight-compiled-roots", "Compile the roots glint reads types from");
+    \\    const roots = b.step("compiled-roots", "Compile the roots glint reads types from");
     \\    roots.dependOn(&b.addInstallFileWithDir(object.getEmittedBin(), .prefix, "compiled-roots/shapes.o").step);
     \\}
     \\

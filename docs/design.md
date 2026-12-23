@@ -18,7 +18,7 @@ own.
 | `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls` | A function's calls, by the function or test they are written in, and the calls it makes, by what they name; a call no type establishes is given apart, marked `unsure` | `references`' places that are calls, and the binder over the function's own calls |
 | `textDocument/rename` | The declaration and every place `references` finds, or a refusal saying why | the same, refused where a file spelling the name does not parse, the new name would collide with or shadow a declaration, or `references` marks a place `unsure` (below) |
 | `textDocument/publishDiagnostics` | Parse and AstGen errors as you type, then glint's findings | `std.zig.Ast` and `std.zig.AstGen` in-process, then `glint.run` |
-| `textDocument/hover` | The declaration's first line, the type the compiled roots give a value, its doc comment | `glint.Typed` over the package's compiled roots (`glint.Compiled`, the DWARF of the gate's `preflight-compiled-roots` objects), reloaded after each build |
+| `textDocument/hover` | The declaration's first line, the type the compiled roots give a value, its doc comment | `glint.Typed` over the package's compiled roots (`glint.Compiled`, the DWARF of the `compiled-roots` step's objects), reloaded after each build |
 | `textDocument/completion` | A holder's members after `.`, an enum literal's tags, the declarations in scope, an `@import` string's files and modules | `glint.Typed` for a holder's type, glint's scopes for the rest, over the text completed at the cursor until it parses |
 | `textDocument/formatting` | The document as `zig fmt` writes it | `std.zig.Ast.render` in-process |
 | `textDocument/codeAction` | Each glint finding's fix as a quick fix | glint's fixes (`Report.Edit`, `glint.Fix`) |
@@ -135,10 +135,10 @@ The module table comes from the build itself, through the build protocol: `zig b
 --listen=-` and its `std.Build.Configuration`, read once at startup and again when
 `build.zig` or `build.zig.zon` changes. Under bay, `bay dev --listen=-` does the same.
 
-Today preflight's `facts.zig` reads that configuration privately. One reader must serve both
-preflight and comlink, and gantry owns build and import graphs, so the reader moves to gantry
-(under "Changes in other packages"). gantry also gives comlink the import graph's edges, from
-which the reverse import graph above is kept.
+gantry owns build and import graphs, so the configuration's reader is gantry's
+(`gantry.zig_build`: `notification`, `load`, `modules`), one for preflight and comlink both.
+gantry also gives comlink the import graph's edges (`gantry.imports`), from which the reverse
+import graph above is kept.
 
 ## Diagnostics
 
@@ -147,25 +147,31 @@ which the reverse import graph above is kept.
   are the diagnostics `zig ast-check` would print. They are made in-process, with no child
   process per keystroke, and published for that version.
 - **When typing pauses:** glint's rules run on the file's project (`glint.run`), held to the
-  package's `glint.json`, and their findings join the diagnostics. Any change cancels that
-  pass.
+  package's policy, and their findings join the diagnostics. Any change cancels that pass.
+  The policy is glint's own reading of `glint.json` and `build.zig.zon` (`glint.Policy`), the
+  one the gate runs by, so the editor and the gate cannot differ over a level or over which
+  files are read. A finding that fails the gate is an error, another a warning, and a file that
+  is its upstream's unchanged copy has none. What the policy refuses or notes is published on
+  the file it is about.
 
 ## Types (hover)
 
 comlink builds the package's compiled roots as the session starts and again after each save: `bay
 dev` for a package whose manifest declares `.dev_dependencies` or `.tools`, `zig build` for another,
-run for preflight's `preflight-compiled-roots` step to its end, configured for x86_64 Linux
+run for its `compiled-roots` step to its end, configured for x86_64 Linux
 (`-Dtarget=x86_64-linux`, the target glint reads) with an install prefix and a local cache of its
-own (`.zig-cache/comlink/compiled-roots`, `.zig-cache/comlink/cache`). The step is the
-gate's own: each test, each exported module's API root, each program and the build scripts as
-objects by Zig's self-hosted backend, so the types the editor shows are the ones the lint decides
-with, and generic code nothing instantiates is the only code without them.
+own (`.zig-cache/comlink/compiled-roots`, `.zig-cache/comlink/cache`). The step is
+glint's (`glint.Compiled.step_name`), declared by glint's `addCompiledRoots` or by preflight's
+gate, which lints by the same objects: each test, each exported module's API root, each program
+and the build scripts, compiled by Zig's self-hosted backend. So the types the editor shows are
+the ones the lint decides with, and generic code nothing instantiates is the only code without
+them.
 
 - **Builds.** A `didSave` asks for a build: the saves made while one runs ask for one build after
   it, however many they are (`compiling.Saved`, a queue of one). Each build configures from its
   cache, again where build.zig changed, and ends with its exit status; a failed one is logged
   with what it wrote, as is one cancelled. A build that fails and whose configuration has no
-  `preflight-compiled-roots` step ends the builds (`--print-configuration-path`): the package's
+  `compiled-roots` step ends the builds (`--print-configuration-path`): the package's
   types are the ones its source writes. A file changed outside the editor is built at the next
   save.
 - **Types.** After a build whose step succeeded, every installed root is read
@@ -315,8 +321,8 @@ comlink doesn't write (another server's) is passed over.
 | Package | Its part in comlink |
 |---|---|
 | aegis | Every table's layout (Region, Flat, SlotPool, DenseSlotMap, SecondaryMap, RunPool, Offset), input bounds (`input.Untrusted` at stdin and every file read), owned handles |
-| glint | Parse and lowering (`File`), scopes and declarations (`Model`), the binder (`binding`), findings (`run`), compiled types (`Compiled`) |
-| gantry | The build's modules (the configured-build reader) and the import graph |
+| glint | Parse and lowering (`File`), scopes and declarations (`Model`), the binder (`binding`), what a package's findings are held to (`Policy`), findings (`run`), compiled types (`Compiled`) |
+| gantry | The build's modules (`zig_build`, the configured build's reader) and the import graph (`imports`) |
 | strand | Every JSON body, both ways |
 | reactor | The evented `std.Io`: stdin, timers, cancellation |
 | conduit | The configuring build and each build of the compiled roots, as children whose descendants end with them |
@@ -324,7 +330,7 @@ comlink doesn't write (another server's) is passed over.
 | blackbox | Logs |
 | shakedown | Simulated `Io` for the protocol tests, properties on the index, fuzzing the request path, the benchmarks |
 | bay | Installs it (`bay install comlink`) and develops it |
-| preflight | Its gate |
+| preflight | Its gate, a development tool: nothing of it is in what comlink ships |
 | almanac | Not used: comlink keeps no civil time |
 
 ## Where it runs
@@ -376,11 +382,6 @@ Each change lands in its own package, on its own branch, through its owner:
    main 12-03. The branch goes to glint-c.
 2. **glint** (approved 12-03): `Project.Store` takes the caller's allocator per entry and lets the caller remove
    an entry. That way a generation's Region holds its parse, and an edit frees it whole.
-3. **gantry, inside preflight 0.20.0's fold** (approved 12-03): the configured-build reader (modules, roots, import tables, from
-   `std.Build.Configuration`) moves out of preflight's `facts.zig` into gantry. preflight then
-   reads it from gantry, so one reader serves both. Done 12-03: `gantry.zig`'s `build` (`notification`,
-   `load`, `modules`) on gantry wip/gantry-configured-build-reader, and preflight reading it on
-   wip/preflight-configured-reader-x.
 
 ## Next
 

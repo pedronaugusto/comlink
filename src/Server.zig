@@ -7,7 +7,6 @@ const aegis = @import("aegis");
 const strand = @import("strand");
 const reactor = @import("reactor");
 const glint = @import("glint");
-const lint_policy = @import("lint_policy");
 const protocol = @import("protocol.zig");
 const rpc = @import("rpc.zig");
 const outline = @import("outline.zig");
@@ -18,6 +17,7 @@ const Workspace = @import("Workspace.zig");
 const configured = @import("configured.zig");
 const compiling = @import("compiling.zig");
 const seam = @import("input.zig");
+const Policy = glint.Policy;
 const Server = @This();
 const log = std.log.scoped(.comlink);
 
@@ -292,21 +292,20 @@ fn configure(self: *Server, root: []const u8) void {
 }
 
 /// The compiled roots' task: the package's build, once and after each save, until the session
-/// ends. A package whose build has no `preflight-compiled-roots` reads the types its source
-/// writes.
+/// ends. A package whose build has no `compiled-roots` step reads the types its source writes.
 fn watchBuild(self: *Server, root: []const u8) void {
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
     const a = arena.allocator();
     self.compiledRoots(a, root) catch |err| switch (err) {
         error.Canceled => {},
-        error.NoCompiledRootsStep => log.info("the build has no {s} step: types are the ones the source writes", .{compiling.step_name}),
+        error.NoCompiledRootsStep => log.info("the build has no {s} step: types are the ones the source writes", .{glint.Compiled.step_name}),
         else => log.warn("the compiled roots' build ended ({s}): types stay as it last left them", .{@errorName(err)}),
     };
 }
 
 fn compiledRoots(self: *Server, a: std.mem.Allocator, root: []const u8) !void {
-    const manifest_path = try std.Io.Dir.path.join(a, &.{ root, lint_policy.manifest_path });
+    const manifest_path = try std.Io.Dir.path.join(a, &.{ root, Policy.manifest_path });
     const manifest = seam.file(self.io, manifest_path, a, .fromRaw(Workspace.max_file)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => |e| return e,
@@ -777,12 +776,12 @@ fn stop(self: *Server, a: std.mem.Allocator, why: protocol.Code) !void {
     try self.deliver(a, done.pending.id, done.task.cancel(self.io), why);
 }
 
-/// An open document's lint, as the package's gate runs it (preflight's `lint_policy`, on the
-/// package's `ci/preflight.json`, `glint.json` and `build.zig.zon`): after the pause, the
-/// document's AstGen errors with glint's findings for the version it read, a finding the gate
-/// fails on an error and one it reports a warning; and before them each configuration file's
-/// problems, an empty list clearing a file's earlier ones. Nothing for a document no longer
-/// open, outside the package, or one the gate does not read.
+/// An open document's lint, as the package's gate judges it: by the one policy its `glint.json`
+/// and its `build.zig.zon` give (`glint.Policy`). After the pause, the document's AstGen errors
+/// with glint's findings for the version it read, a finding the gate fails on an error and one it
+/// reports a warning; and before them each of the two files' problems, an empty list clearing a
+/// file's earlier ones. Nothing for a document no longer open, outside the package, or one the
+/// gate does not read.
 fn lint(self: *Server, a: std.mem.Allocator, file: Workspace.FileId) Answer {
     try self.io.sleep(self.options.pause.toIoDuration(), .awake);
     var framed: std.Io.Writer.Allocating = .init(self.gpa);
@@ -790,28 +789,38 @@ fn lint(self: *Server, a: std.mem.Allocator, file: Workspace.FileId) Answer {
     const root = self.root orelse return framed.toOwnedSlice();
     const version = self.workspace.record(file).version orelse return framed.toOwnedSlice();
     const relative = try packagePath(a, root, self.workspace.path(file)) orelse return framed.toOwnedSlice();
-    const manifest = try readPackageFile(self.io, a, root, lint_policy.manifest_path) orelse return framed.toOwnedSlice();
-    const config = try readPackageFile(self.io, a, root, lint_policy.config_path);
-    const glint_json = try readPackageFile(self.io, a, root, lint_policy.glint_path);
-    var problems: lint_policy.Problems = .{ .a = a };
+    const manifest = try readPackageFile(self.io, a, root, Policy.manifest_path) orelse return framed.toOwnedSlice();
+    const glint_json = try readPackageFile(self.io, a, root, Policy.document_path);
+    var said: Policy.Diagnostics = .init(self.gpa);
+    defer said.deinit();
+    var problems: std.ArrayList(Policy.Diagnostics.Problem) = .empty;
     var findings: std.ArrayList(protocol.Diagnostic) = .empty;
-    if (lint_policy.read(&problems, .{ .config = config, .glint = glint_json, .manifest = manifest })) |chosen| {
-        if (chosen) |policy| try self.lintFindings(a, &problems, policy, file, version, relative, root, &findings);
+    if (Policy.read(self.gpa, glint_json, manifest, .{ .diagnostics = &said })) |chosen| {
+        var policy = chosen;
+        defer policy.deinit();
+        const opened: Opened = .{ .file = file, .version = version, .relative = relative, .root = root };
+        if (try self.lintFindings(a, &policy, &said, opened, &findings)) |why| try problems.append(a, .{ .kind = .refusal, .file = .manifest, .message = why });
     } else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => try problems.list.append(a, .{ .kind = .refusal, .file = .config, .message = try a.print("glint: {s}: a setting is of the wrong type ({t})", .{ lint_policy.config_path, err }) }),
+        error.InvalidConfiguration => {}, // `said` holds each refusal.
     }
-    // Each configuration file there is, its problems or none.
-    for ([_]lint_policy.Problems.File{ .config, .glint, .manifest }, [_]?[]const u8{ config, glint_json, manifest }) |which, text| {
+    try problems.appendSlice(a, said.items());
+    // Each of the two files there is, its problems or none.
+    const configuration = [_]struct { Policy.Diagnostics.File, []const u8, ?[]const u8 }{
+        .{ .document, Policy.document_path, glint_json },
+        .{ .manifest, Policy.manifest_path, manifest },
+    };
+    for (configuration) |each| {
+        const which, const path_in_package, const text = each;
+        if (text == null) continue; // Not there, so read as every default, which has no problem.
         var flagged: std.ArrayList(protocol.Diagnostic) = .empty;
-        for (problems.list.items) |problem| if (problem.file == which) try flagged.append(a, .{
+        for (problems.items) |problem| if (problem.file == which) try flagged.append(a, .{
             .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 0 } },
             .severity = if (problem.kind == .refusal) 1 else 3,
-            .source = "preflight",
+            .source = "glint",
             .message = problem.message,
         });
-        if (text == null and flagged.items.len == 0) continue;
-        const path = try std.Io.Dir.path.join(a, &.{ root, which.path().? });
+        const path = try std.Io.Dir.path.join(a, &.{ root, path_in_package });
         try frame(a, &framed.writer, .{ .uri = try uri.fromPath(a, path), .diagnostics = flagged.items });
     }
     const generation = self.workspace.current(file).?;
@@ -823,49 +832,57 @@ fn lint(self: *Server, a: std.mem.Allocator, file: Workspace.FileId) Answer {
     return framed.toOwnedSlice();
 }
 
-/// glint's findings in `file`, `relative` its path in the package, with the gate's policy:
-/// none where the gate does not read the file, or its policy is refused once the packages'
-/// rules are read (`problems` says why).
-fn lintFindings(self: *Server, a: std.mem.Allocator, problems: *lint_policy.Problems, chosen: lint_policy.Policy, file: Workspace.FileId, version: i32, relative: []const u8, root: []const u8, out: *std.ArrayList(protocol.Diagnostic)) !void {
-    var policy = chosen;
-    if (try policy.selects(relative, Builds{ .io = self.io, .a = a, .root = root }) == null) return;
-    var describe: Describe = .{ .server = self, .a = a, .root = root, .policy = &policy, .target = file };
+/// The document a lint reads: its version as read, and its path in the package at `root`.
+const Opened = struct { file: Workspace.FileId, version: i32, relative: []const u8, root: []const u8 };
+
+/// Adds glint's findings in `opened` by `policy` to `out`: none where the policy does not read the
+/// file, where it is refused once the packages' rules are read (`said` holds why), or where the
+/// file is its upstream's unchanged copy, whose verification answers for all of it. Returned: why
+/// the rules the packages declare could not be read, null where they were.
+fn lintFindings(self: *Server, a: std.mem.Allocator, policy: *Policy, said: *Policy.Diagnostics, opened: Opened, out: *std.ArrayList(protocol.Diagnostic)) !?[]const u8 {
+    const file = opened.file;
+    if (try policy.selects(opened.relative, Builds{ .io = self.io, .a = a, .root = opened.root }) == null) return null;
+    var describe: Describe = .{ .server = self, .a = a, .root = opened.root, .policy = policy, .target = file };
     var projected = try self.workspace.viewWith(&.{file}, &describe);
     defer projected.deinit(self.gpa);
     const declared = glint.packageRules(a, &projected.project) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |halt| return halt,
-        else => return problems.list.append(a, .{ .kind = .refusal, .file = .manifest, .message = try a.print("glint: the packages' lint_rules could not be read ({t}): two packages declare one rule id, or more rules than ids", .{err}) }),
+        else => return try a.print("the packages' lint_rules could not be read ({t}): two packages declare one rule id, or more rules than ids", .{err}),
     };
-    // The project's compiled rules are the package's lint program's: none here.
-    try policy.resolve(problems, declared, try lint_policy.projectDefinitions(problems, &.{}, declared));
-    if (problems.refusals() != 0) return;
+    // The rules compiled into the package's own linter are that program's: none here.
+    policy.resolve(declared, &.{}, .{ .diagnostics = said }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidConfiguration => return null,
+    };
+    const text = self.workspace.current(file).?.parse.source;
+    for (policy.vendored()) |entry| {
+        if (std.mem.eql(u8, entry.path, opened.relative) and entry.unchanged(text)) return null;
+    }
     const target = projected.idOf(file).?;
     var report = glint.run(self.gpa, &projected.project, .{
-        .config = policy.base,
-        .files = &.{.{ .file = target, .config = try policy.forFile(a, relative) }},
+        .config = policy.config(),
+        .files = &.{.{ .file = target, .config = try policy.forFile(a, opened.relative) }},
         .io = self.io,
     }) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |halt| return halt,
-        else => return log.warn("{s}: glint did not finish ({s})", .{ relative, @errorName(err) }),
+        else => {
+            log.warn("{s}: glint did not finish ({s})", .{ opened.relative, @errorName(err) });
+            return null;
+        },
     };
     defer report.deinit();
-    const text = self.workspace.current(file).?.parse.source;
-    // A shipped ban's sites in an unchanged upstream copy are carried by its verification.
-    const carried = for (policy.vendored) |entry| {
-        if (std.mem.eql(u8, entry.path, relative)) break entry.unchanged(text);
-    } else false;
     for (report.diagnostics) |d| {
         if (d.span.file != target) continue;
-        if (carried and policy.shippedBan(d.rule)) continue;
         try out.append(a, .{
             .range = .{ .start = position.position(text, d.span.start, self.encoding), .end = position.position(text, d.span.end, self.encoding) },
-            .severity = if (policy.failing(d.rule, d.level, false)) 1 else 2,
+            .severity = if (policy.fails(d.rule, d.level, false)) 1 else 2,
             .code = try a.dupe(u8, d.name),
             .source = "glint",
             .message = try a.dupe(u8, d.message),
-            .data = if (d.fix.len == 0) null else .{ .version = version, .edits = try fixEdits(a, text, d.fix, self.encoding) },
+            .data = if (d.fix.len == 0) null else .{ .version = opened.version, .edits = try fixEdits(a, text, d.fix, self.encoding) },
         });
     }
+    return null;
 }
 
 /// A finding's edits in the editor's positions, copied out of the report. Of edits that
@@ -887,42 +904,47 @@ fn fixEdits(a: std.mem.Allocator, text: []const u8, fix: []const glint.Report.Ed
 
 /// Each file of a lint's project as the gate gives it to glint: named by its path in the
 /// package, checked only for the document linted, with what the policy says it is and the
-/// package whose manifest is nearest above it. A file outside the package keeps its path.
+/// package whose manifest is nearest above it. A file outside the package keeps its path, with `/`
+/// between its parts, as the policy's patterns are written.
 const Describe = struct {
     server: *Server,
     a: std.mem.Allocator,
     root: []const u8,
-    policy: *const lint_policy.Policy,
+    policy: *const Policy,
     target: Workspace.FileId,
-    /// Each directory's identity, null where it has no readable manifest.
-    manifests: std.StringHashMapUnmanaged(?lint_policy.Identity) = .empty,
+    /// Each directory's package, null where it has no readable manifest.
+    manifests: std.StringHashMapUnmanaged(?glint.Package) = .empty,
 
     pub fn input(describe: *Describe, file: Workspace.FileId, given: glint.Project.Input) !glint.Project.Input {
-        const relative = try packagePath(describe.a, describe.root, given.name);
-        const named = relative orelse given.name;
-        const selected = std.meta.eql(file, describe.target);
-        const kind: lint_policy.Policy.Kind = if (relative) |inside|
-            (if (try describe.policy.selects(inside, Builds{ .io = describe.server.io, .a = describe.a, .root = describe.root }) != null) describe.policy.kind(inside) else .production)
-        else
-            .production;
-        var made = lint_policy.input(named, given.bytes, kind, selected, try describe.packageOf(given.name));
-        made.kind = given.kind;
-        return made;
+        const named = try packagePath(describe.a, describe.root, given.name) orelse outside: {
+            const whole = try describe.a.dupe(u8, given.name);
+            if (std.Io.Dir.path.sep == '\\') std.mem.replaceScalar(u8, whole, '\\', '/');
+            break :outside whole;
+        };
+        return describe.policy.input(named, given.bytes, std.meta.eql(file, describe.target), try describe.packageOf(given.name));
     }
 
-    /// The identity of the nearest manifest above `path`; none inside Zig's library.
-    fn packageOf(describe: *Describe, path: []const u8) !lint_policy.Identity {
+    /// The package of the nearest manifest above `path`; none inside Zig's library.
+    fn packageOf(describe: *Describe, path: []const u8) !glint.Package {
         if (describe.server.options.zig_lib) |lib| if (try packagePath(describe.a, lib, path) != null) return .{};
         var directory = std.Io.Dir.path.dirname(path);
         while (directory) |at| : (directory = std.Io.Dir.path.dirname(at)) {
-            const entry = try describe.manifests.getOrPut(describe.a, at);
-            if (!entry.found_existing) {
-                const bytes = try readPackageFile(describe.server.io, describe.a, at, lint_policy.manifest_path);
-                entry.value_ptr.* = if (bytes) |text| try lint_policy.identity(describe.a, text) else null;
-            }
-            if (entry.value_ptr.*) |found| return found;
+            if (try describe.packageAt(at)) |found| return found;
         }
         return .{};
+    }
+
+    /// The package `directory`'s own manifest names, read once; null where it has none glint reads.
+    fn packageAt(describe: *Describe, directory: []const u8) !?glint.Package {
+        const entry = try describe.manifests.getOrPut(describe.a, directory);
+        if (entry.found_existing) return entry.value_ptr.*;
+        entry.value_ptr.* = null;
+        const bytes = try readPackageFile(describe.server.io, describe.a, directory, Policy.manifest_path) orelse return null;
+        entry.value_ptr.* = glint.Package.read(describe.a, bytes) catch |err| switch (err) {
+            error.InvalidManifest => null,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        return entry.value_ptr.*;
     }
 };
 
@@ -1134,7 +1156,7 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
     if (edit) try self.settle(a, .content_modified);
     if (std.mem.eql(u8, method, "initialized")) {
         const root = self.root orelse return;
-        const manifest = try std.Io.Dir.path.join(a, &.{ root, lint_policy.manifest_path });
+        const manifest = try std.Io.Dir.path.join(a, &.{ root, Policy.manifest_path });
         self.package = if (std.Io.Dir.cwd().access(self.io, manifest, .{})) true else |err| switch (err) {
             error.FileNotFound => false,
             else => no: {
@@ -1686,6 +1708,80 @@ test "a lint gives way to a request and runs again after it; an edit cancels it;
         try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":2,*", .{file_uri}),
     });
     try std.testing.expect(harness.server.running == null and harness.server.linting.items.len == 0);
+}
+
+test "a document's findings have the severity the gate gives them: glint.json and build.zig.zon say it, and no other file" {
+    // One finding under glint's defaults, at gate: Z034, on the `&` of the second line.
+    const source = "pub fn mask(a: u32, b: u32) u32 {\n    return a & b | 1;\n}\n";
+    const shipping = ".{ .name = .pkg, .version = \"0.1.0\", .fingerprint = 0x1c0ffee, .paths = .{\"src\"} }\n";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(source, &digest, .{});
+    const own = std.fmt.bytesToHex(digest, .lower);
+    const other: [64]u8 = @splat('0');
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const vendored = "{{\"vendored\":[{{\"path\":\"src/a.zig\",\"upstream\":\"theirs\",\"verification\":\"their tests\",\"sha256\":\"{s}\"}}]}}";
+    const none = "[]}}";
+    // A configuration file's problem is shown at its start.
+    const at_start = "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":";
+    const finding = "[{\"range\":{\"start\":{\"line\":1,\"character\":13},\"end\":{\"line\":1,\"character\":14}},\"severity\":";
+    const gated = finding ++ "1,\"code\":\"Z034\",\"source\":\"glint\",*";
+    const Case = struct {
+        /// `glint.json`; null, the package has none.
+        document: ?[]const u8,
+        manifest: []const u8 = shipping,
+        /// The diagnostics published on each file, as `Harness.expect` compares them.
+        on_document: []const u8 = none,
+        on_manifest: []const u8 = none,
+        on_source: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .document = null, .on_source = gated },
+        .{ .document = "{}", .on_source = gated },
+        .{
+            .document = "{\"rules\":[{\"id\":\"Z034\",\"level\":\"report\"}]}",
+            .on_document = at_start ++ "3,\"source\":\"glint\",\"message\":\"Z034 is set to report, *",
+            .on_source = finding ++ "2,\"code\":\"Z034\",\"source\":\"glint\",*",
+        },
+        .{ .document = "{\"profile\":\"none\"}", .on_source = none },
+        // An upstream's copy, and a file that no longer is one.
+        .{ .document = try a.print(vendored, .{&own}), .on_source = none },
+        .{ .document = try a.print(vendored, .{&other}), .on_source = gated },
+        // What glint refuses, in either file, is said there, and no rule is run.
+        .{ .document = "{\"function_limit\":20}", .on_document = at_start ++ "1,\"source\":\"glint\",\"message\":\"1:*", .on_source = none },
+        .{
+            .document = null,
+            .manifest = ".{ .name = .pkg, .version = \"0.1.0\", .fingerprint = 0x1c0ffee }\n",
+            .on_manifest = at_start ++ "1,\"source\":\"glint\",\"message\":\"build.zig.zon:*",
+            .on_source = none,
+        },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(Harness.io, "src");
+        try tmp.dir.createDirPath(Harness.io, "ci");
+        try tmp.dir.writeFile(Harness.io, .{ .sub_path = "build.zig.zon", .data = case.manifest });
+        // The gate's own configuration, which holds nothing of the lint's levels.
+        try tmp.dir.writeFile(Harness.io, .{ .sub_path = "ci/preflight.json", .data = "{\"glint\":{\"rules\":[{\"id\":\"Q999\",\"level\":\"gate\"}]}}" });
+        if (case.document) |text| try tmp.dir.writeFile(Harness.io, .{ .sub_path = "glint.json", .data = text });
+        const root_uri = try uri.fromPath(a, try tmp.dir.realPathFileAlloc(Harness.io, ".", a));
+        const file_uri = try a.print("{s}/src/a.zig", .{root_uri});
+        var harness: Harness = undefined;
+        try harness.initAt(false, root_uri);
+        defer harness.deinit();
+        try harness.send(try a.print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"languageId\":\"zig\",\"version\":1,\"text\":\"{s}\"}}}}}}", .{ file_uri, try std.mem.replaceOwned(u8, a, source, "\n", "\\n") }));
+        while (harness.server.running != null) try harness.take();
+        const published_on = "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",{s}\"diagnostics\":{s}";
+        var expected: std.ArrayList([]const u8) = .empty;
+        // As the document opens, its parse alone; then its lint.
+        try expected.append(a, try a.print(published_on, .{ file_uri, "\"version\":1,", none }));
+        if (case.document != null) try expected.append(a, try a.print(published_on, .{ try a.print("{s}/glint.json", .{root_uri}), "", case.on_document }));
+        try expected.append(a, try a.print(published_on, .{ try a.print("{s}/build.zig.zon", .{root_uri}), "", case.on_manifest }));
+        try expected.append(a, try a.print(published_on, .{ file_uri, "\"version\":1,", case.on_source }));
+        try harness.expect(expected.items);
+    }
 }
 
 test "the compiled roots reach the workspace with the files they do not hold as they are: unsaved, saved since a build began, or in a build that failed" {

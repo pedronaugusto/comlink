@@ -37,11 +37,15 @@ It answers today:
 - `textDocument/completion`: a value's or type's members after `.`, an enum literal's tags, the
   declarations in scope, and the files and modules an `@import` string may name, each with its
   declaration's first line and doc comment (`"writtenType": true` as above);
-- compiled types: where the package's build has preflight's `preflight-compiled-roots` step,
-  comlink builds it as the session starts and after each save (`bay dev`, or `zig build`) and
-  reads types from the objects the gate lints, so a member reached through a generic instance
-  is found; a file with unsaved edits reads the types its source writes until saved and built;
+- compiled types: where the package's build has the step `compiled-roots`, which glint's
+  `addCompiledRoots` and preflight's gate declare, comlink builds it as the session starts and
+  after each save (`bay dev`, or `zig build`) and reads types from the objects the gate lints, so
+  a member reached through a generic instance is found; a file with unsaved edits reads the types
+  its source writes until saved and built;
 - diagnostics as you type: parse and AstGen errors, as `zig ast-check` reports them;
+- glint's findings when typing pauses, held to the package's `glint.json` and what its
+  `build.zig.zon` ships: an error where the gate fails, a warning where it reports. What is wrong
+  in either file is shown on that file;
 - `$/cancelRequest`: a query is cancelled at its next cancellation point and answered
   RequestCancelled; an edit cancels the queries asked before it (ContentModified), whose
   positions it moved.

@@ -3,7 +3,7 @@
 //! turns that into modules, each a root file and the module each import name reaches.
 const std = @import("std");
 const conduit = @import("conduit");
-const build = @import("gantry.zig").build;
+const build = @import("gantry").zig_build;
 const seam = @import("input.zig");
 
 /// The modules of one configuration, on `arena`, each root an absolute path.

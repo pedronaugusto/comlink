@@ -1,13 +1,14 @@
 //! The package's compiled roots, kept current as its files are saved: the package's build
 //! (`bay dev` for a package bay develops, `zig build` for another) run for its
-//! `preflight-compiled-roots` step, configured for x86_64 Linux, once as the session starts and
-//! again after each save, each run to its end. The step is the gate's own: preflight declares
-//! it, and its lint reads the same objects, so a type the editor shows is the type the lint
-//! decides with. Each build that succeeds installs the roots under `prefix/compiled-roots`, each
-//! read into a `glint.Compiled`; a build.zig saved configures again in the next build, cached
-//! otherwise. A package whose build has no such step has no compiled roots: its types are the
-//! ones its source writes. Why one build a save and not the build protocol's watched session,
-//! and the condition for going back to one: `docs/design.md`, "The compiled roots' builds".
+//! `compiled-roots` step, configured for x86_64 Linux, once as the session starts and again
+//! after each save, each run to its end. The step is glint's (`glint.Compiled.step_name`): a
+//! build declares it by glint's `addCompiledRoots`, or by preflight's gate, whose lint reads the
+//! same objects, so a type the editor shows is the type the lint decides with. Each build that
+//! succeeds installs the roots under `prefix/compiled-roots`, each read into a `glint.Compiled`;
+//! a build.zig saved configures again in the next build, cached otherwise. A package whose build
+//! has no such step has no compiled roots: its types are the ones its source writes. Why one
+//! build a save and not the build protocol's watched session, and the condition for going back
+//! to one: `docs/design.md`, "The compiled roots' builds".
 //! The build is not incremental (`-fincremental`): Zig's incremental linker lays DWARF out apart
 //! (units with gaps between them, names by `strx` index), which glint does not read, and the
 //! gate's objects are not incremental either.
@@ -15,17 +16,12 @@ const std = @import("std");
 const aegis = @import("aegis");
 const conduit = @import("conduit");
 const glint = @import("glint");
-const build = @import("gantry.zig").build;
+const build = @import("gantry").zig_build;
 const seam = @import("input.zig");
 const C = std.Build.Configuration;
 const log = std.log.scoped(.comlink);
 /// A build's time and its roots' reading, as logged.
 const Elapsed = aegis.units.Duration(.nanosecond, i96);
-
-/// The step that compiles the roots, as preflight names it (`preflight/src/compiled.zig`).
-pub const step_name = "preflight-compiled-roots";
-/// Where under the install prefix the step puts the roots, each `<name>.o`.
-pub const directory = "compiled-roots";
 
 /// The longest path the build names its configuration by.
 const max_path = 32 * 1024;
@@ -110,7 +106,7 @@ pub fn developedWithBay(a: std.mem.Allocator, bytes: []const u8) !bool {
 /// Builds the roots now, and again after the saves `saves` tells of, telling
 /// `sink.update(Update)` each build, until cancelled or `saves` closes. The saves made while a
 /// build runs ask for one build after it, however many they are: `saves` holds one.
-/// `error.NoCompiledRootsStep`: the build declares no `preflight-compiled-roots`.
+/// `error.NoCompiledRootsStep`: the build declares no `compiled-roots` step.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options, saves: *std.Io.Queue(Saved), sink: anytype) !void {
     const session: Session = .{ .gpa = gpa, .io = io, .options = options };
     while (true) {
@@ -135,7 +131,7 @@ const Session = struct {
             else => log.warn("the compiled roots' prefix {s} was not cleared ({t}): a root since removed may load", .{ s.options.prefix, err }),
         };
         const began: std.Io.Timestamp = .now(s.io, .awake);
-        var ran = try s.runBuild(&.{step_name});
+        var ran = try s.runBuild(&.{glint.Compiled.step_name});
         defer ran.deinit();
         if (!ran.succeeded) {
             // A build without the step fails as any other does: its configuration says which.
@@ -171,7 +167,7 @@ const Session = struct {
         const path = try std.Io.Dir.path.resolveAlloc(a, &.{ s.options.root, named });
         const bytes = try seam.file(s.io, path, a, .fromRaw(256 * 1024 * 1024));
         const configuration = try build.load(a, bytes);
-        return stepNamed(&configuration, step_name) != null;
+        return stepNamed(&configuration, glint.Compiled.step_name) != null;
     }
 
     /// The build run to its end with `extra` after its command, and the session's options. A
@@ -210,7 +206,7 @@ const Session = struct {
         var arena: std.heap.ArenaAllocator = .init(s.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const installed = try std.Io.Dir.path.join(a, &.{ s.options.prefix, directory });
+        const installed = try std.Io.Dir.path.join(a, &.{ s.options.prefix, glint.Compiled.directory });
         const paths = try seam.directoryFiles(s.io, installed, a, ".o");
         const compilation = try s.gpa.create(Compilation);
         errdefer s.gpa.destroy(compilation);
