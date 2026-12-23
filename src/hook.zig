@@ -158,8 +158,9 @@ pub fn write(writer: *std.Io.Writer, event: Event, context: []const u8) !void {
 }
 
 /// What the session learns from the hook `event`, given `given` (its standard input) and the
-/// claude process it runs under, if known. `start` starts the session's watcher.
-pub fn run(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, event: Event, given_text: []const u8, claude: ?Watch.Pid, tmpdir: ?[]const u8, start: Start) ![]const u8 {
+/// claude process it runs under, if known. The session's watcher is asked at its socket in the
+/// directory `sockets` (`Watch.directory`), and `start` starts it.
+pub fn run(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, event: Event, given_text: []const u8, claude: ?Watch.Pid, sockets: ?[]const u8, start: Start) ![]const u8 {
     const given = strand.json.parseLeaky(Given, a, given_text, accept) catch Given{};
     const root = if (given.cwd.len != 0 and std.Io.Dir.path.isAbsolute(given.cwd)) given.cwd else return "";
     const zig = event != .edit and isZigTree(io, root);
@@ -172,7 +173,11 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, event: Even
         .edit => "",
     };
     var path_buffer: [Watch.max_path]u8 = undefined;
-    const path = Watch.socketPath(&path_buffer, tmpdir, pid);
+    const path = Watch.socketPath(&path_buffer, sockets, pid) orelse return switch (event) {
+        .@"session-start" => if (zig) try a.print("{s}\n- comlink found no directory of the user's own for its watcher's socket (in XDG_RUNTIME_DIR or HOME, short enough for a socket), so Bash edits are not checked.", .{guidance}) else "",
+        .bash => if (zig) "comlink: no directory of the user's own holds the watcher's socket (in XDG_RUNTIME_DIR or HOME, short enough for a socket), so this command's .zig edits were not checked." else "",
+        .edit => "",
+    };
     switch (event) {
         .@"session-start" => {
             if (!zig) return "";
@@ -345,8 +350,29 @@ test "a session in a Zig tree is told the guidance; one elsewhere, an Edit's dra
     try std.testing.expectEqualStrings("", try run(std.testing.allocator, io, a, .bash, "{}", nobody, root, none));
     // A Bash command with no watcher to ask says so, and starts one.
     try std.testing.expect(std.mem.startsWith(u8, try run(std.testing.allocator, io, a, .bash, given, nobody, root, none), "comlink: the session's watcher was not running"));
+    // So does one with no directory for the watcher's socket.
+    try std.testing.expect(std.mem.find(u8, try run(std.testing.allocator, io, a, .bash, given, nobody, null, none), "XDG_RUNTIME_DIR") != null);
     // A hook not told the session's process says so.
     try std.testing.expect(std.mem.find(u8, try run(std.testing.allocator, io, a, .bash, given, null, root, none), "CLAUDE_PID") != null);
+}
+
+test "a session has one watcher: one started while the first is only starting leaves" {
+    if (!Watch.supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp: Outside = try .init(io);
+    defer tmp.deinit(io);
+    var dir = try tmp.open(io);
+    defer dir.close(io);
+    var claude = try Watch.standIn(io);
+    defer claude.kill(io);
+    var path_buffer: [Watch.max_path]u8 = undefined;
+    const path = Watch.socketPath(&path_buffer, tmp.where(), claude.id.?).?;
+    // The first has the lock, and no socket yet.
+    var name_buffer: [64]u8 = undefined;
+    const lock = try dir.createFile(io, try std.mem.print(&name_buffer, "{d}.sock.lock", .{claude.id.?}), .{ .lock = .exclusive });
+    defer lock.close(io);
+    try Watch.serve(std.testing.allocator, io, path, tmp.where(), claude.id.?);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
 }
 
 test "a Bash command's changed files come back with their errors, through the session's watcher" {
@@ -361,14 +387,16 @@ test "a Bash command's changed files come back with their errors, through the se
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "" });
-    // The test's temporary directory makes too long a socket path: the watcher's is in /tmp.
-    const sockets: ?[]const u8 = null;
+    // The test's temporary directory makes too long a socket path.
+    var own: Outside = try .init(io);
+    defer own.deinit(io);
+    const sockets = own.where();
     // A `sleep` stands for the session's claude: the watcher serves while it runs.
     var claude = try Watch.standIn(io);
     defer claude.kill(io);
     const self = claude.id.?;
     var path_buffer: [Watch.max_path]u8 = undefined;
-    const path = Watch.socketPath(&path_buffer, sockets, self);
+    const path = Watch.socketPath(&path_buffer, sockets, self).?;
     // Held when the watcher starts, so a change to it is named at the next question.
     try tmp.dir.writeFile(io, .{ .sub_path = "bad.zig", .data = "fn f() void {}\n" });
     var serving = try io.concurrent(Watch.serve, .{ gpa, io, path, root, self });

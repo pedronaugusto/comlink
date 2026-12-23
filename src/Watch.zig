@@ -11,8 +11,9 @@
 //! at most, and says so when a tree has more.
 //!
 //! The session's hooks find it by a socket named for the claude process they share
-//! (`socketPath`), and it ends when that process does. A second watcher for the same session
-//! finds the socket answering and leaves.
+//! (`socketPath`), in a directory only the user writes (`directory`), and it ends when that
+//! process does. The lock file beside the socket is its for its whole life, so a second watcher
+//! for the same session finds it held and leaves.
 const std = @import("std");
 const builtin = @import("builtin");
 const lookout = @import("lookout");
@@ -84,16 +85,19 @@ const Stamp = struct {
     }
 };
 
-/// The socket of the watcher for the claude process `claude`: in `tmpdir` (the session's
-/// `TMPDIR`), else `/tmp`, wherever the path fits a unix address.
-pub fn socketPath(buffer: *[max_path]u8, tmpdir: ?[]const u8, claude: Pid) []const u8 {
-    if (tmpdir) |dir| if (dir.len != 0) {
-        const trimmed = std.mem.trimEnd(u8, dir, "/");
-        // glint-ignore: Z026 -- a TMPDIR too long for a socket path falls back to /tmp
-        if (std.mem.print(buffer, "{s}/comlink-{d}.sock", .{ trimmed, claude })) |path| return path else |_| {}
-    };
-    // glint-ignore: Z026 -- 18 bytes and an i32's 11 digits fit any system's socket path
-    return std.mem.print(buffer, "/tmp/comlink-{d}.sock", .{claude}) catch unreachable;
+/// The directory of a user's watchers' sockets, on `a`: `comlink` in `runtime` (the user's
+/// `XDG_RUNTIME_DIR`), else in `home`'s `.cache`. Only the user writes there, so what answers at a
+/// socket in it is the user's own. Null where neither is an absolute path.
+pub fn directory(a: std.mem.Allocator, runtime: ?[]const u8, home: ?[]const u8) std.mem.Allocator.Error!?[]const u8 {
+    if (runtime) |dir| if (std.Io.Dir.path.isAbsolute(dir)) return try std.Io.Dir.path.join(a, &.{ dir, "comlink" });
+    if (home) |dir| if (std.Io.Dir.path.isAbsolute(dir)) return try std.Io.Dir.path.join(a, &.{ dir, ".cache", "comlink" });
+    return null;
+}
+
+/// The socket of the watcher for the claude process `claude`, in the directory `sockets`; null for
+/// none, or one too long for a unix address.
+pub fn socketPath(buffer: *[max_path]u8, sockets: ?[]const u8, claude: Pid) ?[]const u8 {
+    return std.mem.print(buffer, "{s}/{d}.sock", .{ sockets orelse return null, claude }) catch null;
 }
 
 /// A process, by the number the system gives it (`CLAUDE_PID`).
@@ -358,17 +362,25 @@ pub fn ask(io: std.Io, a: std.mem.Allocator, path: []const u8, request: Request)
     return read(a, text) catch null;
 }
 
-/// The watcher's life: binds the socket at `path` (or leaves, where another answers there),
-/// watches `root`, answers each question, and ends when the process `claude` does.
+/// The watcher's life: takes the lock beside the socket at `path` (or leaves, where another
+/// watcher has it), watches `root`, answers each question, and ends when the process `claude`
+/// does. The socket's directory is made where it is missing, and only its user enters it.
 pub fn serve(gpa: std.mem.Allocator, io: std.Io, path: []const u8, root: []const u8, claude: Pid) !void {
+    if (comptime !supported) return error.Unsupported;
     const address = try std.Io.net.UnixAddress.init(path);
-    if (answers(io, address)) return;
+    try own(io, std.Io.Dir.path.dirname(path) orelse return error.FileNotFound);
+    var lock_buffer: [max_path + lock_suffix.len]u8 = undefined;
+    const lock_path = try std.mem.print(&lock_buffer, "{s}" ++ lock_suffix, .{path});
+    const lock = std.Io.Dir.cwd().createFile(io, lock_path, .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.WouldBlock => return, // The session has its watcher.
+        else => |e| return e,
+    };
+    defer lock.close(io);
+    defer leave(io, path, lock_path);
     // glint-ignore: Z026 -- a socket left by a watcher that ended, or none
     std.Io.Dir.cwd().deleteFile(io, path) catch {};
     var server = try address.listen(io, .{});
     defer server.deinit(io);
-    // glint-ignore: Z026 -- the watcher is ending; a socket left behind is replaced by the next
-    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
     var w: Watch = try .init(gpa, io, root, .auto);
     defer w.deinit(io);
     var state: aegis.Atomic(Polling) = .init(.running);
@@ -378,7 +390,7 @@ pub fn serve(gpa: std.mem.Allocator, io: std.Io, path: []const u8, root: []const
         // glint-ignore: Z026 -- the watcher is ending: a poll's last error changes nothing left
         polling.await(io) catch {};
     }
-    var watching = try io.concurrent(untilGone, .{ io, claude, path });
+    var watching = try io.concurrent(untilGone, .{ io, claude, path, lock_path });
     defer watching.cancel(io);
     while (true) {
         var stream = server.accept(io) catch |err| switch (err) {
@@ -396,11 +408,22 @@ pub fn serve(gpa: std.mem.Allocator, io: std.Io, path: []const u8, root: []const
     }
 }
 
-/// Whether a watcher answers at `address` already.
-fn answers(io: std.Io, address: std.Io.net.UnixAddress) bool {
-    const stream = address.connect(io) catch return false;
-    stream.close(io);
-    return true;
+const lock_suffix = ".lock";
+
+/// Makes the directory at `path` where it is missing, and its user's alone: another user's fails.
+fn own(io: std.Io, path: []const u8) !void {
+    try std.Io.Dir.cwd().createDirPath(io, path);
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+    defer dir.close(io);
+    try dir.setPermissions(io, .fromMode(0o700));
+}
+
+/// Takes the watcher's files away, the lock's last.
+fn leave(io: std.Io, path: []const u8, lock_path: []const u8) void {
+    // glint-ignore: Z026 -- the watcher is ending: a file left behind is replaced by the next
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    // glint-ignore: Z026 -- as above
+    std.Io.Dir.cwd().deleteFile(io, lock_path) catch {};
 }
 
 fn respond(w: *Watch, io: std.Io, a: std.mem.Allocator, stream: std.Io.net.Stream) !void {
@@ -414,21 +437,28 @@ fn respond(w: *Watch, io: std.Io, a: std.mem.Allocator, stream: std.Io.net.Strea
     try out.interface.flush();
 }
 
-/// Ends the watcher's process once the claude process has ended, its socket taken away first:
+/// Ends the watcher's process once the claude process has ended, its files taken away first:
 /// nothing is left to answer.
-fn untilGone(io: std.Io, claude: Pid, path: []const u8) void {
+fn untilGone(io: std.Io, claude: Pid, path: []const u8, lock_path: []const u8) void {
     // glint-ignore: Z026 -- canceled as the watcher ends
     while (alive(claude)) io.sleep(look.toIoDuration(), .awake) catch return;
-    // glint-ignore: Z026 -- the process ends next; a socket left behind is replaced by the next watcher
-    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    leave(io, path, lock_path);
     std.process.exit(0);
 }
 
-test "a socket path names the claude process, in the session's temporary directory where it fits" {
+test "a socket path names the claude process, in a directory of the user's own" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
     var buffer: [max_path]u8 = undefined;
-    try std.testing.expectEqualStrings("/var/t/comlink-42.sock", socketPath(&buffer, "/var/t/", 42));
-    try std.testing.expectEqualStrings("/tmp/comlink-42.sock", socketPath(&buffer, null, 42));
-    try std.testing.expectEqualStrings("/tmp/comlink-42.sock", socketPath(&buffer, "/" ++ @as([max_path]u8, @splat('d')), 42));
+    if (supported) {
+        try std.testing.expectEqualStrings("/run/user/7/comlink/42.sock", socketPath(&buffer, try directory(a, "/run/user/7", "/home/u"), 42).?);
+        try std.testing.expectEqualStrings("/home/u/.cache/comlink/42.sock", socketPath(&buffer, try directory(a, null, "/home/u"), 42).?);
+        try std.testing.expectEqualStrings("/home/u/.cache/comlink/42.sock", socketPath(&buffer, try directory(a, "run", "/home/u"), 42).?);
+    }
+    // None shared with others stands in for it.
+    try std.testing.expectEqual(@as(?[]const u8, null), socketPath(&buffer, try directory(a, null, ""), 42));
+    try std.testing.expectEqual(@as(?[]const u8, null), socketPath(&buffer, "/" ++ @as([max_path]u8, @splat('d')), 42));
 }
 
 test "an answer reads back as written, and text no watcher writes reads as none" {

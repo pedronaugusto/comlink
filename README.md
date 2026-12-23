@@ -84,7 +84,8 @@ the configuration for each, and which were checked against comlink:
     server checks, and nothing else that changed.
 
   The watcher runs on macOS and Linux (lookout: FSEvents, inotify); on Windows only Edit and
-  Write are checked.
+  Write are checked. It and the hooks meet at a socket in `$XDG_RUNTIME_DIR/comlink`, else in
+  `~/.cache/comlink`, which only the user enters.
 
 ## Testing
 

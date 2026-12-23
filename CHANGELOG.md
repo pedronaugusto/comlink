@@ -18,6 +18,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   where it was `preflight`.
 - `compiling.step_name` and `compiling.directory` are gone from the `comlink` module: read
   `glint.Compiled.step_name` and `glint.Compiled.directory`.
+- The session's watcher and its hooks meet at a socket in `$XDG_RUNTIME_DIR/comlink`, else in
+  `~/.cache/comlink`, which only the user enters; `TMPDIR` and `/tmp` hold none. `Watch.socketPath`
+  takes that directory (`Watch.directory`) and gives null for none, and `hook.run` takes it where
+  it took `tmpdir`.
 - `Watch.Request` is a union: `present` asks only whether the watcher is there, `drain` names the
   one file to forget. The two ends are one version's: end a session's watcher with the session, or
   its hooks say it did not run.
@@ -51,6 +55,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A document opened with a text its file does not hold (an editor's kept buffer) reads the types
   its source writes, not those compiled for the file's text; and one an editor loaded again from
   disk reads the compiled types, without a save.
+- A session has one watcher, held by a lock for its life: two started at once could take the
+  socket from each other, and the one left without it ran on unseen.
 - The session's watcher leaves out a directory or a file it cannot read, and watches the rest. One
   such directory ended it as it started, and one such file every question after.
 - After an Edit or a Write the session's watcher forgets the file they wrote alone. A `.zig` file
