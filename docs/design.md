@@ -149,10 +149,13 @@ import graph above is kept.
 - **When typing pauses:** glint's rules run on the file's project (`glint.run`), held to the
   package's policy, and their findings join the diagnostics. Any change cancels that pass.
   The policy is glint's own reading of `glint.json` and `build.zig.zon` (`glint.Policy`), the
-  one the gate runs by, so the editor and the gate cannot differ over a level or over which
-  files are read. A finding that fails the gate is an error, another a warning, and a file that
-  is its upstream's unchanged copy has none. What the policy refuses or notes is published on
-  the file it is about.
+  one the gate runs by, so the editor and the gate cannot differ over the level of a rule of
+  glint's or of a package's `lint_rules`, or over which files are read. A finding that fails the
+  gate is an error, another a warning, and a file that is its upstream's unchanged copy has none.
+  What the policy refuses or notes is published on the file it is about. Two things of the gate's
+  are not here: the rules a package compiles into its own linter (`Config.lint_rules`), so a
+  `glint.json` that names one is refused in the editor alone, and the floor preflight's
+  `"policy": "family"` puts under the levels.
 
 ## Types (hover)
 
