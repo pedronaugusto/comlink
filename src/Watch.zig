@@ -21,21 +21,26 @@ const input = @import("input.zig");
 const Watch = @This();
 const log = std.log.scoped(.watch);
 
-/// What a hook asks.
-pub const Request = enum {
+/// What a hook asks: one line on the socket.
+pub const Request = union(enum) {
+    /// Whether the watcher is there. Every change stays to be named.
+    present,
     /// The `.zig` files changed since the last ask.
     changes,
-    /// Forget what changed since the last ask: an Edit or a Write, whose files the language
-    /// server already checks.
-    drain,
+    /// Forget what the file at this path, absolute, changed since the last ask: an Edit's or a
+    /// Write's, which the language server already checks. Every other change stays to be named.
+    drain: []const u8,
 };
+
+/// The longest request read: a word and a path.
+const max_request = std.Io.Dir.max_path_bytes + 16;
 
 /// What the watcher answers.
 pub const Answer = union(enum) {
     /// The `.zig` files that changed, each absolute, none twice, in name order.
     changed: []const []const u8,
     /// As `changed`, from a tree with more than `max_files` `.zig` files, of which the watcher
-    /// holds the first `max_files` it found. Said at the first question only.
+    /// holds the first `max_files` it found. Said once, to the first question for changes.
     capped: []const []const u8,
 };
 
@@ -133,6 +138,17 @@ const Held = struct {
         try h.files.put(gpa, try h.names.allocator().dupe(u8, path), stamp);
     }
 
+    /// Holds the `.zig` file at `path`, under `root`, as it is now, so the next question does
+    /// not name it. A file gone, or of no tree watched, is none to hold.
+    fn drain(h: *Held, gpa: std.mem.Allocator, io: std.Io, root: []const u8, path: []const u8) !void {
+        if (!std.mem.endsWith(u8, path, ".zig") or !within(root, path) or skipped(root, path)) return;
+        const now: Stamp = if (std.Io.Dir.cwd().statFile(io, path, .{})) |stat| .of(stat) else |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return,
+        };
+        if (h.files.getPtr(path)) |stamp| stamp.* = now else try h.hold(gpa, path, now);
+    }
+
     /// Holds each `.zig` file under `root` not held yet: stamped as it is now when `seeding`,
     /// else unstamped, a file the next question names.
     fn walk(h: *Held, gpa: std.mem.Allocator, io: std.Io, root: []const u8, seeding: bool) !void {
@@ -201,12 +217,20 @@ pub fn poll(w: *Watch, io: std.Io, polling: *const aegis.Atomic(Polling)) !void 
     }
 }
 
-/// The `.zig` files whose stamps moved since the last question, and those new since, in `a`
-/// (none for a `drain`); each is held as it is now. A file gone is let go.
+/// The `.zig` files whose stamps moved since the last question for changes, and those new since,
+/// in `a`; each is held as it is now. A file gone is let go. None for any other request.
 pub fn answer(w: *Watch, io: std.Io, a: std.mem.Allocator, request: Request) !Answer {
     var guard = try w.held.acquire(io);
     defer guard.deinit(io);
     const held = guard.value();
+    switch (request) {
+        .changes => {},
+        .present => return .{ .changed = &.{} },
+        .drain => |path| {
+            try held.drain(w.gpa, io, w.root, path);
+            return .{ .changed = &.{} };
+        },
+    }
     if (held.rescan) {
         held.rescan = false;
         try held.walk(w.gpa, io, w.root, false);
@@ -226,7 +250,7 @@ pub fn answer(w: *Watch, io: std.Io, a: std.mem.Allocator, request: Request) !An
         i += 1;
         if (stamp.*) |was| if (std.meta.eql(was, now)) continue;
         stamp.* = now;
-        if (request == .changes) try paths.append(a, try a.dupe(u8, path));
+        try paths.append(a, try a.dupe(u8, path));
     }
     std.mem.sort([]const u8, paths.items, {}, struct {
         fn lessThan(_: void, left: []const u8, right: []const u8) bool {
@@ -240,12 +264,37 @@ pub fn answer(w: *Watch, io: std.Io, a: std.mem.Allocator, request: Request) !An
     return .{ .changed = paths.items };
 }
 
+/// Whether `path` is below the directory `root`.
+fn within(root: []const u8, path: []const u8) bool {
+    const top = std.mem.trimEnd(u8, root, "/");
+    return std.mem.startsWith(u8, path, top) and path.len > top.len and path[top.len] == '/';
+}
+
 /// Whether `path`, under `root`, is in a directory the watcher leaves out (`ignored`).
 fn skipped(root: []const u8, path: []const u8) bool {
     const below = if (std.mem.startsWith(u8, path, root)) path[root.len..] else path;
     var parts = std.mem.tokenizeScalar(u8, below, '/');
     while (parts.next()) |part| if (isIgnored(part)) return true;
     return false;
+}
+
+/// The request as the socket carries it: its name, and a path where it has one, on one line.
+fn writeRequest(writer: *std.Io.Writer, request: Request) !void {
+    switch (request) {
+        .present, .changes => try writer.print("{t}\n", .{request}),
+        .drain => |path| try writer.print("{t} {s}\n", .{ request, path }),
+    }
+}
+
+/// The request `writeRequest` wrote; null for text no hook writes.
+fn readRequest(line: []const u8) ?Request {
+    const text = std.mem.trimEnd(u8, line, "\n");
+    if (std.mem.eql(u8, text, "present")) return .present;
+    if (std.mem.eql(u8, text, "changes")) return .changes;
+    const drained = "drain ";
+    if (!std.mem.startsWith(u8, text, drained)) return null;
+    const path = text[drained.len..];
+    return if (std.Io.Dir.path.isAbsolute(path) and std.mem.findScalar(u8, path, '\n') == null) .{ .drain = path } else null;
 }
 
 /// The answer as the socket carries it: `changed` or `capped` on the first line, then one path
@@ -280,9 +329,9 @@ pub fn ask(io: std.Io, a: std.mem.Allocator, path: []const u8, request: Request)
     const address = try std.Io.net.UnixAddress.init(path);
     var stream = address.connect(io) catch return null;
     defer stream.close(io);
-    var out_buffer: [64]u8 = undefined;
+    var out_buffer: [512]u8 = undefined;
     var out = stream.writer(io, &out_buffer);
-    try out.interface.print("{t}\n", .{request});
+    try writeRequest(&out.interface, request);
     try out.interface.flush();
     try stream.shutdown(io, .send);
     var in_buffer: [4096]u8 = undefined;
@@ -337,10 +386,9 @@ fn answers(io: std.Io, address: std.Io.net.UnixAddress) bool {
 }
 
 fn respond(w: *Watch, io: std.Io, a: std.mem.Allocator, stream: std.Io.net.Stream) !void {
-    var in_buffer: [64]u8 = undefined;
+    var in_buffer: [512]u8 = undefined;
     var in = input.socket(io, stream, &in_buffer);
-    const line = try input.watcher(&in.interface, a, 64);
-    const request = std.meta.stringToEnum(Request, std.mem.trimEnd(u8, line, "\n")) orelse return;
+    const request = readRequest(try input.watcher(&in.interface, a, max_request)) orelse return;
     const reply = try w.answer(io, a, request);
     var out_buffer: [4096]u8 = undefined;
     var out = stream.writer(io, &out_buffer);
@@ -380,6 +428,19 @@ test "an answer reads back as written, and text no watcher writes reads as none"
     try std.testing.expectEqual(@as(?Answer, null), try read(a, "HTTP/1.1 200 OK\n"));
 }
 
+test "a request reads back as written, and text no hook writes reads as none" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]Request{ .present, .changes, .{ .drain = "/w/a file.zig" } }) |request| {
+        var out: std.Io.Writer.Allocating = .init(arena.allocator());
+        try writeRequest(&out.writer, request);
+        try std.testing.expectEqualDeep(@as(?Request, request), readRequest(out.written()));
+    }
+    for ([_][]const u8{ "", "drain", "drain \n", "drain a.zig\n", "drain /w/a.zig\n/w/b.zig\n", "GET / HTTP/1.1\n" }) |text| {
+        try std.testing.expectEqual(@as(?Request, null), readRequest(text));
+    }
+}
+
 test "a process that runs is alive, and one that ended is not" {
     if (!supported) return error.SkipZigTest;
     const io = std.testing.io;
@@ -390,7 +451,7 @@ test "a process that runs is alive, and one that ended is not" {
     try std.testing.expect(!alive(pid));
 }
 
-test "a question names the .zig files a command changed, at once, and a drain takes them" {
+test "a question names the .zig files a command changed, at once, and a drain takes the one it names" {
     if (!supported) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -417,10 +478,20 @@ test "a question names the .zig files a command changed, at once, and a drain ta
     try std.testing.expectEqual(@as(usize, 1), first.len);
     try std.testing.expect(std.mem.endsWith(u8, first[0], "/src/a.zig"));
     try std.testing.expectEqual(@as(usize, 0), (try w.answer(io, a, .changes)).changed.len);
-    // A drain takes what an Edit changed.
+    // A drain takes what an Edit changed, a file held or a new one, and no more: a command's
+    // change made meanwhile is named, and so is a tree past the cap.
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/a.zig", .data = "const x = 333;\n" });
     try tmp.dir.writeFile(io, .{ .sub_path = "src/b.zig", .data = "const y = 22;\n" });
-    try std.testing.expectEqual(@as(usize, 0), (try w.answer(io, a, .drain)).changed.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/new.zig", .data = "const z = 1;\n" });
+    w.held.aegis_data.capped = true;
+    try std.testing.expectEqual(@as(usize, 0), (try w.answer(io, a, .{ .drain = try a.print("{s}/src/b.zig", .{root}) })).changed.len);
+    try std.testing.expectEqual(@as(usize, 0), (try w.answer(io, a, .{ .drain = try a.print("{s}/src/new.zig", .{root}) })).changed.len);
+    try std.testing.expectEqual(@as(usize, 0), (try w.answer(io, a, .present)).changed.len);
+    const left = (try w.answer(io, a, .changes)).capped;
+    try std.testing.expectEqual(@as(usize, 1), left.len);
+    try std.testing.expect(std.mem.endsWith(u8, left[0], "/src/a.zig"));
     try std.testing.expectEqual(@as(usize, 0), (try w.answer(io, a, .changes)).changed.len);
+    try tmp.dir.deleteFile(io, "src/new.zig");
     // A file removed is let go.
     try tmp.dir.deleteFile(io, "src/b.zig");
     try std.testing.expectEqual(@as(usize, 0), (try w.answer(io, a, .changes)).changed.len);

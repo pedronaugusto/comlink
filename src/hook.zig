@@ -22,8 +22,8 @@ pub const Event = enum {
     @"session-start",
     /// PostToolUse after Bash: the errors of the `.zig` files the command changed.
     bash,
-    /// PostToolUse after Edit and Write: the watcher forgets what they changed, which the
-    /// language server checks.
+    /// PostToolUse after Edit and Write: the watcher forgets what they changed of their file,
+    /// which the language server checks.
     edit,
 
     fn name(event: Event) []const u8 {
@@ -34,9 +34,13 @@ pub const Event = enum {
     }
 };
 
-/// What Claude Code tells a hook on standard input: the member comlink reads.
+/// What Claude Code tells a hook on standard input: the members comlink reads.
 pub const Given = struct {
     cwd: []const u8 = "",
+    tool_input: struct {
+        /// The file an Edit or a Write changed, absolute.
+        file_path: []const u8 = "",
+    } = .{},
 };
 
 /// Claude Code's input carries members comlink never reads.
@@ -172,11 +176,13 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, event: Even
     switch (event) {
         .@"session-start" => {
             if (!zig) return "";
-            if (try Watch.ask(io, a, path, .drain) == null) try start.run(io, pid, root);
+            if (try Watch.ask(io, a, path, .present) == null) try start.run(io, pid, root);
             return guidance;
         },
         .edit => {
-            _ = try Watch.ask(io, a, path, .drain);
+            const edited = given.tool_input.file_path;
+            // A request is one line.
+            if (std.Io.Dir.path.isAbsolute(edited) and std.mem.findScalar(u8, edited, '\n') == null) _ = try Watch.ask(io, a, path, .{ .drain = edited });
             return "";
         },
         .bash => {
@@ -369,7 +375,7 @@ test "a Bash command's changed files come back with their errors, through the se
     defer serving.cancel(io) catch {};
     // Wait for the socket to answer.
     var waited: usize = 0;
-    while (try Watch.ask(io, a, path, .drain) == null) : (waited += 1) {
+    while (try Watch.ask(io, a, path, .present) == null) : (waited += 1) {
         if (waited == 200) return error.WatcherDidNotStart;
         try io.sleep(.fromMilliseconds(25), .awake);
     }
@@ -378,5 +384,9 @@ test "a Bash command's changed files come back with their errors, through the se
     const told = try run(gpa, io, a, .bash, given, self, sockets, .{ .program = null });
     try std.testing.expect(std.mem.find(u8, told, "bad.zig:\n  ✘ [Line 2:11] unused local constant (zig)") != null);
     // Nothing changed since: no error to tell.
+    try std.testing.expect(std.mem.find(u8, try run(gpa, io, a, .bash, given, self, sockets, .{ .program = null }), "✘") == null);
+    // An Edit's own file is the server's to check.
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.zig", .data = "fn f() void {\n    const y = 22;\n}\n" });
+    try std.testing.expectEqualStrings("", try run(gpa, io, a, .edit, try a.print("{{\"cwd\":\"{s}\",\"tool_input\":{{\"file_path\":\"{s}/bad.zig\"}}}}", .{ root, root }), self, sockets, .{ .program = null }));
     try std.testing.expect(std.mem.find(u8, try run(gpa, io, a, .bash, given, self, sockets, .{ .program = null }), "✘") == null);
 }

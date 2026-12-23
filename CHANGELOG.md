@@ -18,6 +18,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   where it was `preflight`.
 - `compiling.step_name` and `compiling.directory` are gone from the `comlink` module: read
   `glint.Compiled.step_name` and `glint.Compiled.directory`.
+- `Watch.Request` is a union: `present` asks only whether the watcher is there, `drain` names the
+  one file to forget. The two ends are one version's: end a session's watcher with the session, or
+  its hooks say it did not run.
 - `Workspace.opened` takes no allocator, `Workspace.savedAs` fails as a read does, and
   `Workspace.textGiven` gives a text comlink could not take, where it gave null.
 
@@ -48,6 +51,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A document opened with a text its file does not hold (an editor's kept buffer) reads the types
   its source writes, not those compiled for the file's text; and one an editor loaded again from
   disk reads the compiled types, without a save.
+- After an Edit or a Write the session's watcher forgets the file they wrote alone. A `.zig` file
+  that a command still running, or the user, had changed was forgotten with it, and its errors
+  never said; and so was that a tree holds more files than the watcher does.
 - A text that does not parse has the one error `zig ast-check` prints, its notes in
   `relatedInformation`, and a string cut short is said to be. The notes were errors of their own,
   and so was what the parser said while it recovered. The Bash hook says the same.

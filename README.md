@@ -80,8 +80,8 @@ the configuration for each, and which were checked against comlink:
     when asked, so an edit is found at once whatever the system's file events are doing; those
     events tell it only of new files. Nothing changed, nothing is said; a watcher that is
     missing, or a tree past its 32768 files, is said in one line. At most 64 files a command.
-  - `comlink hook edit`, after Edit and Write: the watcher forgets what they changed, which the
-    server checks.
+  - `comlink hook edit`, after Edit and Write: the watcher forgets the file they wrote, which the
+    server checks, and nothing else that changed.
 
   The watcher runs on macOS and Linux (lookout: FSEvents, inotify); on Windows only Edit and
   Write are checked.
