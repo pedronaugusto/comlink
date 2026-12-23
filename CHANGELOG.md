@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Compiled types for a package whose `build.zig.zon` has `.tools` and no `.dev_dependencies`:
+  comlink builds it with `bay dev`, as it does one with `.dev_dependencies`.
+
 ## [0.2.0] - 2026-12-22
 
 ### Breaking

@@ -29,8 +29,8 @@ pub const Options = struct {
     zig_lib: ?[]const u8 = null,
     /// The program that configures a project's build (`zig build --listen=-`).
     zig: []const u8 = "zig",
-    /// bay, which builds a package that declares development dependencies (`bay dev`): the
-    /// compiled roots' step is its development build's.
+    /// bay, which builds a package that declares development dependencies or tools (`bay dev`):
+    /// the compiled roots' step is its development build's.
     bay: []const u8 = "bay",
     /// How long the editor stays quiet before an open document is linted: an edit or a request
     /// before then cancels the lint, which waits its turn again.

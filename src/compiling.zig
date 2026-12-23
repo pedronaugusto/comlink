@@ -80,14 +80,19 @@ pub const Saved = enum(u8) { saved };
 /// fails, and its configuration's path is read from its output.
 const max_output: aegis.units.Bytes(usize) = .fromRaw(64 * 1024);
 
-/// The command that builds a package: `bay dev` when its manifest declares development
-/// dependencies (bay's, where preflight is one), else `zig build`.
+/// The lists of a manifest that name what the package is developed with, which bay reads and Zig
+/// does not: `.dev_dependencies`, the libraries its tests compile against, and `.tools`, the
+/// programs and build helpers its development build runs. preflight may be in either.
+const development_lists = [_][]const u8{ "dev_dependencies", "tools" };
+
+/// The command that builds a package: `bay dev` when its manifest declares one of
+/// `development_lists`, else `zig build`.
 pub fn command(a: std.mem.Allocator, manifest: ?[]const u8, zig: []const u8, bay: []const u8) ![]const []const u8 {
     const developed = if (manifest) |bytes| try developedWithBay(a, bytes) else false;
     return if (developed) a.dupe([]const u8, &.{ bay, "dev" }) else a.dupe([]const u8, &.{ zig, "build" });
 }
 
-/// Whether the manifest `bytes` declares `.dev_dependencies`.
+/// Whether the manifest `bytes` declares one of `development_lists`.
 pub fn developedWithBay(a: std.mem.Allocator, bytes: []const u8) !bool {
     const source = try a.dupeSentinel(u8, bytes, 0);
     defer a.free(source);
@@ -96,7 +101,8 @@ pub fn developedWithBay(a: std.mem.Allocator, bytes: []const u8) !bool {
     var buffer: [2]std.zig.Ast.Node.Index = undefined;
     const fields = (tree.fullStructInit(&buffer, tree.nodeData(.root).node) orelse return false).ast.fields;
     for (fields) |field| {
-        if (std.mem.eql(u8, tree.tokenSlice(tree.firstToken(field) - 2), "dev_dependencies")) return true;
+        const name = tree.tokenSlice(tree.firstToken(field) - 2);
+        for (development_lists) |list| if (std.mem.eql(u8, name, list)) return true;
     }
     return false;
 }
@@ -270,6 +276,24 @@ fn stepNamed(c: *const C, wanted: []const u8) ?C.Step.Index {
         if (std.mem.eql(u8, step.name.slice(c), wanted)) return @fromBackingInt(@intCast(index));
     }
     return null;
+}
+
+test "a package with preflight in either development list is built by bay, and one with it in neither by zig" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { list: []const u8, program: []const u8, step: []const u8 }{
+        .{ .list = "dev_dependencies", .program = "bay", .step = "dev" },
+        .{ .list = "tools", .program = "bay", .step = "dev" },
+        .{ .list = "dependencies", .program = "zig", .step = "build" },
+    };
+    for (cases) |case| {
+        const manifest = try a.print(".{{ .name = .x, .version = \"0.1.0\", .{s} = .{{ .preflight = .{{ .path = \"../preflight\" }} }} }}", .{case.list});
+        defer a.free(manifest);
+        const argv = try command(a, manifest, "zig", "bay");
+        defer a.free(argv);
+        try std.testing.expectEqual(2, argv.len);
+        try std.testing.expectEqualStrings(case.program, argv[0]);
+        try std.testing.expectEqualStrings(case.step, argv[1]);
+    }
 }
 
 test "a manifest with development dependencies is bay's" {

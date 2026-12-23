@@ -153,8 +153,8 @@ which the reverse import graph above is kept.
 ## Types (hover)
 
 comlink builds the package's compiled roots as the session starts and again after each save: `bay
-dev` for a package that declares development dependencies, `zig build` for another, run for
-preflight's `preflight-compiled-roots` step to its end, configured for x86_64 Linux
+dev` for a package whose manifest declares `.dev_dependencies` or `.tools`, `zig build` for another,
+run for preflight's `preflight-compiled-roots` step to its end, configured for x86_64 Linux
 (`-Dtarget=x86_64-linux`, the target glint reads) with an install prefix and a local cache of its
 own (`.zig-cache/comlink/compiled-roots`, `.zig-cache/comlink/cache`). The step is the
 gate's own: each test, each exported module's API root, each program and the build scripts as
