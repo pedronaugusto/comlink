@@ -30,6 +30,7 @@ const Package = struct {
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
         try self.tmp.dir.createDirPath(t.io, "src/deep");
+        try self.tmp.dir.createDirPath(t.io, "zig-pkg/dep");
         try self.write("build.zig", "");
         try self.write("src/counter.zig", counter);
         for (files) |each| try self.write(each[0], each[1]);
@@ -422,6 +423,49 @@ test "an open document another program wrote is read from disk, unless it holds 
     try package.workspace.give(package.opened, "// Two.\n// Lines more.\n" ++ counter, 2);
     try package.write("src/counter.zig", counter);
     try t.expectEqualStrings("counter.zig:6", try package.uses("count"));
+}
+
+test "a build read again gives every file its module anew, a dependency's among them" {
+    var package: Package = undefined;
+    try package.init(&.{
+        .{ "src/user.zig", "pub const part = @import(\"part.zig\");\n" },
+        .{ "src/part.zig", "const first = @import(\"first\");\nconst second = @import(\"second\");\npub const a = first.one;\npub const b = second.two;\n" },
+        .{ "src/first.zig", "pub const one = 1;\n" },
+        .{ "src/second.zig", "pub const two = 2;\n" },
+        .{ "zig-pkg/dep/root.zig", "pub const inner = @import(\"inner.zig\");\n" },
+        .{ "zig-pkg/dep/inner.zig", "const first = @import(\"first\");\npub const c = first.one;\n" },
+    });
+    defer package.deinit();
+    const a = package.arena.allocator();
+    const workspace = &package.workspace;
+    const root = struct {
+        fn of(in: *Package, path: []const u8) !@FieldType(Workspace.Module, "root") {
+            return try in.workspace.names.intern(in.workspace.path(try in.id(path)));
+        }
+    }.of;
+    // The dependency's files are read before any build names it.
+    const inner, const one_in_inner = try package.place("zig-pkg/dep/inner.zig", "one");
+    _ = try package.place("zig-pkg/dep/root.zig", "inner");
+    try workspace.configure(&.{
+        .{ .root = try root(&package, "src/user.zig"), .imports = &.{.{ .name = "first", .module = 1 }} },
+        .{ .root = try root(&package, "src/first.zig"), .imports = &.{} },
+    });
+    try workspace.indexProject(package.root);
+    const part, const one = try package.place("src/part.zig", "one");
+    const two = (try package.place("src/part.zig", "two"))[1];
+    try t.expectEqual(try package.id("src/first.zig"), (try workspace.definition(a, part, one)).?.file);
+    try t.expect(try workspace.definition(a, part, two) == null);
+    // `build.zig` names another module and a dependency, and the table's places move.
+    try workspace.configure(&.{
+        .{ .root = try root(&package, "src/first.zig"), .imports = &.{} },
+        .{ .root = try root(&package, "src/second.zig"), .imports = &.{} },
+        .{ .root = try root(&package, "zig-pkg/dep/root.zig"), .imports = &.{.{ .name = "first", .module = 0 }} },
+        .{ .root = try root(&package, "src/user.zig"), .imports = &.{ .{ .name = "first", .module = 0 }, .{ .name = "second", .module = 1 } } },
+    });
+    try workspace.indexProject(package.root);
+    try t.expectEqual(try package.id("src/first.zig"), (try workspace.definition(a, part, one)).?.file);
+    try t.expectEqual(try package.id("src/second.zig"), (try workspace.definition(a, part, two)).?.file);
+    try t.expectEqual(try package.id("src/first.zig"), (try workspace.definition(a, inner, one_in_inner)).?.file);
 }
 
 test "a save over what another program wrote is the document's text again" {

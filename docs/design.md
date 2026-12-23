@@ -133,8 +133,8 @@ An `@import` spelling resolves in one of three ways:
 - **a module name** resolves through the build's module table.
 
 The module table comes from the build itself, through the build protocol: `zig build
---listen=-` and its `std.Build.Configuration`, read once at startup and again when
-`build.zig` or `build.zig.zon` changes. Under bay, `bay dev --listen=-` does the same.
+--listen=-` and its `std.Build.Configuration`, read at startup and again after each save of the
+root's `build.zig` or `build.zig.zon`. Under bay, `bay dev --listen=-` does the same.
 
 gantry owns build and import graphs, so the configuration's reader is gantry's
 (`gantry.zig_build`: `notification`, `load`, `modules`), one for preflight and comlink both.
@@ -260,8 +260,7 @@ answered over whole packages, read before the answer (`Workspace.readPackage`):
   whose declaration nothing says: an empty answer would say that it has no uses.
 
 What this does not see: a name built while compiling (`"co" ++ "unt"`), or given to a function as
-a string and to a builtin there; a user of the package outside the session's root; and a
-`build.zig` changed since the session started, whose modules are read once.
+a string and to a builtin there; and a user of the package outside the session's root.
 
 ## Rename
 

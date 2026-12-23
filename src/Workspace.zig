@@ -846,10 +846,13 @@ pub fn configure(self: *Workspace, modules: []const Module) (std.mem.Allocator.E
         for (imports, from.imports) |*binding, given| binding.* = .{ .name = try a.dupe(u8, given.name), .module = given.module };
         to.* = .{ .root = from.root, .imports = imports };
     }
-    for (copied, 0..) |module, index| {
-        const root = module.root orelse continue;
-        self.record(try self.file(self.names.get(root))).module = @intCast(index);
-    }
+    const roots = try a.alloc(?FileId, copied.len);
+    for (roots, copied) |*id, module| id.* = if (module.root) |root| try self.file(self.names.get(root)) else null;
+    // Nothing fails from here on: the files and the table change together. A file's module is its
+    // place in the table before: none until `indexProject` reaches it again.
+    var known = self.paths.valueIterator();
+    while (known.next()) |id| self.record(id.*).module = null;
+    for (roots, 0..) |root, index| self.record(root orelse continue).module = @intCast(index); // safe: a build's modules are counted in u32
     self.modules_arena.deinit();
     self.modules_arena = arena;
     self.modules = copied;
@@ -857,7 +860,8 @@ pub fn configure(self: *Workspace, modules: []const Module) (std.mem.Allocator.E
 
 /// Reads the project's own files, from each module root under `project_root` through their
 /// imports, so each knows its module; then every file read before resolves its imports again
-/// with the modules known. A dependency's files are read only as a query reaches them.
+/// with the modules known, a dependency's from its module's root on, so each knows its own too.
+/// A dependency's files are read only as a query reaches them.
 pub fn indexProject(self: *Workspace, given_root: []const u8) ReadError!void {
     const project_root = try projectRoot(self.gpa, given_root);
     defer if (project_root.ptr != given_root.ptr) self.gpa.free(project_root);
@@ -878,6 +882,18 @@ pub fn indexProject(self: *Workspace, given_root: []const u8) ReadError!void {
             const target = import.target orelse continue;
             if (!within(project_root, self.path(target)) or (try seen.getOrPut(self.gpa, target)).found_existing) continue;
             try pending.append(self.gpa, target);
+        }
+    }
+    for (self.modules) |module| {
+        const id = try self.file(self.names.get(module.root orelse continue));
+        if (!(try seen.getOrPut(self.gpa, id)).found_existing) try pending.append(self.gpa, id);
+    }
+    while (pending.pop()) |id| {
+        try self.resolveAgain(id);
+        const generation = self.current(id) orelse continue;
+        for (generation.imports) |import| {
+            const target = import.target orelse continue;
+            if (!(try seen.getOrPut(self.gpa, target)).found_existing) try pending.append(self.gpa, target);
         }
     }
     // Listed first: resolving an import may add a path.

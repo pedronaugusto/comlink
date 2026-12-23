@@ -57,6 +57,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A document opened with a text its file does not hold (an editor's kept buffer) reads the types
   its source writes, not those compiled for the file's text; and one an editor loaded again from
   disk reads the compiled types, without a save.
+- The build's modules are read again after a save of `build.zig` or `build.zig.zon`, so an import
+  of a module just added resolves without a restart. A second `initialized` starts no second build;
+  it ended the session with a crash.
 - A call hierarchy item for a test named after a declaration (`test add`), for a file, or for a
   declaration whose value calls, is expanded: its calls are given, and none call a test or a file.
   The first two answered that the file had changed, the last with no calls.

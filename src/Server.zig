@@ -99,8 +99,12 @@ symbol_tree: bool = false,
 /// The project's root directory, from `initialize`, on `gpa`.
 root: ?[]const u8 = null,
 events: std.Io.Queue(Event) = undefined,
+/// Whether the root has a build, whose modules are read and whose compiled roots are built.
+scripted: bool = false,
 /// The build's configuration being read, while it is.
 configuring: ?std.Io.Future(void) = null,
+/// Whether a build file was saved while the configuration was being read: it is read once more.
+configure_again: bool = false,
 /// The query running, if one is. One runs at a time, and never beside an edit: a query reads
 /// files from disk and grows the index as it goes, so it holds the workspace alone.
 running: ?Running = null,
@@ -195,7 +199,14 @@ pub fn step(self: *Server, a: std.mem.Allocator, event: Event) !?u8 {
         .configured => |result| {
             self.configuring.?.await(self.io);
             self.configuring = null;
-            if (self.running != null) self.held = result else try self.takeConfiguration(a, result);
+            if (self.running != null) {
+                if (self.held) |older| release(older);
+                self.held = result;
+            } else try self.takeConfiguration(a, result);
+            if (self.configure_again) {
+                self.configure_again = false;
+                try self.readModules(self.root.?);
+            }
         },
         .compile => |update| {
             try self.compiled(update);
@@ -277,6 +288,25 @@ pub fn drain(self: *Server) void {
 fn release(result: anyerror!configured.Configured) void {
     var taken = result catch |err| return log.debug("the build's configuration, never taken, failed: {s}", .{@errorName(err)});
     taken.deinit();
+}
+
+/// Has the build at `root` configured and its modules read, or, where that is under way, once more
+/// after it: it may have read a build file before its last save.
+fn readModules(self: *Server, root: []const u8) std.Io.ConcurrentError!void {
+    if (self.configuring != null) {
+        self.configure_again = true;
+        return;
+    }
+    self.configuring = try self.io.concurrent(configure, .{ self, root });
+}
+
+/// Whether `id` is one of the files the project's build is made of: `build.zig`, `build.zig.zon`.
+fn isBuildFile(self: *Server, a: std.mem.Allocator, id: Workspace.FileId) !bool {
+    if (!self.scripted) return false;
+    for ([_][]const u8{ "build.zig", Policy.manifest_path }) |each| {
+        if (std.mem.eql(u8, self.workspace.path(id), try std.Io.Dir.path.join(a, &.{ self.root.?, each }))) return true;
+    }
+    return false;
 }
 
 /// The configuring task: the build at the project's root configured and its modules read.
@@ -385,7 +415,7 @@ fn refresh(self: *Server) !void {
 /// project's own files are read so each knows its module.
 fn takeConfiguration(self: *Server, a: std.mem.Allocator, result: anyerror!configured.Configured) !void {
     var taken = result catch |err|
-        return log.warn("the build did not configure ({s}): imports of its modules stay unresolved", .{@errorName(err)});
+        return log.warn("the build did not configure ({s}): imports of its modules stay as they last resolved", .{@errorName(err)});
     defer taken.deinit();
     const modules = try a.alloc(Workspace.Module, taken.modules.len);
     for (modules, taken.modules) |*module, given| {
@@ -1177,6 +1207,7 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
     } else false;
     if (writes) try self.settle(a, .content_modified);
     if (std.mem.eql(u8, method, "initialized")) {
+        if (self.scripted) return; // Its build is read and built already: said once.
         const root = self.root orelse return;
         const manifest = try std.Io.Dir.path.join(a, &.{ root, Policy.manifest_path });
         self.package = if (std.Io.Dir.cwd().access(self.io, manifest, .{})) true else |err| switch (err) {
@@ -1191,7 +1222,8 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
             error.FileNotFound => return, // No build: no modules.
             else => return log.warn("{s} cannot be read ({s}): no modules", .{ script, @errorName(err) }),
         };
-        self.configuring = try self.io.concurrent(configure, .{ self, root });
+        self.scripted = true;
+        try self.readModules(root);
         self.watching = try self.io.concurrent(watchBuild, .{ self, root });
         return;
     }
@@ -1218,6 +1250,7 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         try self.uncompiled.put(self.gpa, id, {});
         // The builds take it after the one running, if one is: one more however many come.
         _ = self.saves.putUncancelable(self.io, &.{.saved}, 0) catch 0;
+        if (try self.isBuildFile(a, id)) try self.readModules(self.root.?);
         return;
     }
     if (std.mem.eql(u8, method, "textDocument/didClose")) {
@@ -1588,7 +1621,8 @@ const Harness = struct {
         self.out = .init(gpa);
         self.arena = .init(gpa);
         self.gate = .init();
-        try self.server.init(gpa, io, &self.out.writer, .{ .pause = .fromRaw(0) });
+        // Programs that are none: a test's build is not run.
+        try self.server.init(gpa, io, &self.out.writer, .{ .pause = .fromRaw(0), .zig = "/comlink-test/no-zig", .bay = "/comlink-test/no-bay" });
         self.server.events = .init(&self.storage);
         if (gated) self.server.gate = &self.gate;
         if (root) |given| {
@@ -1784,6 +1818,27 @@ test "a document's symbols, however many are left, stop at a cancel" {
     };
     var task = try Harness.io.concurrent(asked.symbols, .{ &harness.server, harness.arena.allocator(), &harness.gate });
     try std.testing.expectError(error.Canceled, task.cancel(Harness.io));
+}
+
+test "the build's modules are read again once a build file is saved, and once for all by initialized" {
+    var package: Packaged = undefined;
+    try package.init(false, &.{.{ "build.zig", "" }});
+    defer package.deinit();
+    const server = &package.harness.server;
+    while (server.configuring != null) try package.harness.take();
+    try package.harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
+    try std.testing.expect(server.configuring == null);
+    try package.tell("", "textDocument/didSave", "src/a.zig");
+    try std.testing.expect(server.configuring == null);
+    for ([_][]const u8{ "build.zig", "build.zig.zon" }) |path| {
+        try package.tell("", "textDocument/didSave", path);
+        try std.testing.expect(server.configuring != null);
+        // Saved while it is read: it is read again after.
+        try package.tell("", "textDocument/didSave", path);
+        while (server.configure_again) try package.harness.take();
+        try std.testing.expect(server.configuring != null);
+        while (server.configuring != null) try package.harness.take();
+    }
 }
 
 test "every caller the call hierarchy names can be asked for its own calls" {
