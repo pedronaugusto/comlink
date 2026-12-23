@@ -11,6 +11,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Compiled types for a package whose `build.zig.zon` has `.tools` and no `.dev_dependencies`:
   comlink builds it with `bay dev`, as it does one with `.dev_dependencies`.
 
+### Fixed
+
+- A request whose `id`, or a code action whose diagnostic, is an object of hundreds of names is
+  answered. The server ran out of the memory it kept for writing one.
+
 ## [0.2.0] - 2026-12-22
 
 ### Breaking

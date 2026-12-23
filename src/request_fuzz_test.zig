@@ -98,7 +98,7 @@ fn dispatcher(_: void, c: *shakedown.Case) !void {
     // Every message written is a JSON-RPC 2.0 message: a reply, an error, or a notification.
     var written: std.Io.Reader = .fixed(s.out.written());
     while (rpc.read(&written, c.gpa)) |body| {
-        const value = strand.json.parseLeaky(strand.json.Value, c.gpa, body, .{}, .{}) catch {
+        const value = strand.json.parseLeaky(strand.json.Value, c.gpa, body, .{}) catch {
             c.note("not JSON: {s}", .{body});
             return error.ReplyNotJson;
         };

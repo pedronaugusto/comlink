@@ -11,6 +11,6 @@ const Plugin = struct { version: []const u8 = "" };
 test "the plugin's manifest names the package's version" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const plugin = try strand.json.parseLeaky(Plugin, arena.allocator(), @embedFile("plugin.json"), .{ .ignore_unknown_fields = true }, .{});
+    const plugin = try strand.json.parseLeaky(Plugin, arena.allocator(), @embedFile("plugin.json"), .{ .ignore_unknown_fields = true });
     try std.testing.expectEqualStrings(test_paths.version, plugin.version);
 }

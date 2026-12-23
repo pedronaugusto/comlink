@@ -304,20 +304,20 @@ pub const PublishDiagnosticsParams = struct {
 const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
 
 /// What strand accepts in every body: an editor sends members comlink never reads.
-pub const accept: strand.json.Accept = .{ .ignore_unknown_fields = true };
+pub const accept: strand.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
 test "an envelope reads a request, a notification and a reply, each member it lacks at its default" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const request = try strand.json.parseLeaky(Envelope, a, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\"}", accept, .{});
+    const request = try strand.json.parseLeaky(Envelope, a, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\"}", accept);
     try std.testing.expectEqualStrings("7", request.id.?.bytes);
     try std.testing.expectEqualStrings("shutdown", request.method.?);
     try std.testing.expectEqualStrings("null", request.params.bytes);
-    const notification = try strand.json.parseLeaky(Envelope, a, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{\"x\":[1]}}", accept, .{});
+    const notification = try strand.json.parseLeaky(Envelope, a, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{\"x\":[1]}}", accept);
     try std.testing.expect(notification.id == null);
     try std.testing.expectEqualStrings("{\"x\":[1]}", notification.params.bytes);
-    const reply = try strand.json.parseLeaky(Envelope, a, "{\"id\":\"a\",\"result\":null}", accept, .{});
+    const reply = try strand.json.parseLeaky(Envelope, a, "{\"id\":\"a\",\"result\":null}", accept);
     try std.testing.expect(reply.method == null);
 }
 

@@ -411,7 +411,7 @@ fn exitStatus(self: *const Server) u8 {
 
 /// Answers one message; the process's status once it is `exit`.
 pub fn handle(self: *Server, a: std.mem.Allocator, body: []const u8) !?u8 {
-    const envelope = strand.json.parseLeaky(protocol.Envelope, a, body, protocol.accept, .{}) catch {
+    const envelope = strand.json.parseLeaky(protocol.Envelope, a, body, protocol.accept) catch {
         try self.fail(a, .null, .parse_error, "the message is not a JSON-RPC message");
         return null;
     };
@@ -433,7 +433,7 @@ pub fn handle(self: *Server, a: std.mem.Allocator, body: []const u8) !?u8 {
 fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []const u8, params: strand.json.Raw) !void {
     if (std.mem.eql(u8, method, "initialize")) {
         if (self.state != .waiting) return self.fail(a, id, .invalid_request, "initialize was already received");
-        const given = strand.json.parseLeaky(protocol.InitializeParams, a, params.bytes, protocol.accept, .{}) catch
+        const given = strand.json.parseLeaky(protocol.InitializeParams, a, params.bytes, protocol.accept) catch
             return self.fail(a, id, .invalid_params, "initialize's params are malformed");
         const offered: []const []const u8 = if (given.capabilities.general) |general| general.positionEncodings orelse &.{} else &.{};
         self.encoding = .chosen(offered);
@@ -589,7 +589,7 @@ fn compose(self: *Server, pending: Pending) Answer {
     switch (pending.query) {
         .lint => return self.lint(a, pending.file.?),
         .definition => {
-            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.accept, .{}) catch
+            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
             const found = self.definition(a, given) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
@@ -598,7 +598,7 @@ fn compose(self: *Server, pending: Pending) Answer {
             return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
         },
         .hover => {
-            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.accept, .{}) catch
+            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
             const found = self.hover(a, given) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
@@ -607,7 +607,7 @@ fn compose(self: *Server, pending: Pending) Answer {
             return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
         },
         .completion => {
-            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.accept, .{}) catch
+            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
             const found = self.completion(a, given) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
@@ -616,13 +616,13 @@ fn compose(self: *Server, pending: Pending) Answer {
             return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
         },
         .code_action => {
-            const given = strand.json.parseLeaky(protocol.CodeActionParams, a, pending.params, protocol.accept, .{}) catch
+            const given = strand.json.parseLeaky(protocol.CodeActionParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params are no code action params"));
             const found = try self.codeActions(a, given);
             return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
         },
         .formatting => {
-            const given = strand.json.parseLeaky(protocol.DocumentFormattingParams, a, pending.params, protocol.accept, .{}) catch
+            const given = strand.json.parseLeaky(protocol.DocumentFormattingParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params are no formatting params"));
             const found = self.formatting(a, given) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
@@ -631,7 +631,7 @@ fn compose(self: *Server, pending: Pending) Answer {
             return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
         },
         .prepare_rename => {
-            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.accept, .{}) catch
+            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
             const found = self.prepareRename(a, given) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
@@ -643,7 +643,7 @@ fn compose(self: *Server, pending: Pending) Answer {
             };
         },
         .rename => {
-            const given = strand.json.parseLeaky(protocol.RenameParams, a, pending.params, protocol.accept, .{}) catch
+            const given = strand.json.parseLeaky(protocol.RenameParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params are no rename params"));
             const found = self.rename(a, given) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
@@ -655,7 +655,7 @@ fn compose(self: *Server, pending: Pending) Answer {
             };
         },
         .references => {
-            const given = strand.json.parseLeaky(protocol.ReferenceParams, a, pending.params, protocol.accept, .{}) catch
+            const given = strand.json.parseLeaky(protocol.ReferenceParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params are no reference params"));
             const found = self.references(a, given) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
@@ -664,28 +664,28 @@ fn compose(self: *Server, pending: Pending) Answer {
             return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
         },
         .document_symbol => {
-            const given = strand.json.parseLeaky(protocol.DocumentSymbolParams, a, pending.params, protocol.accept, .{}) catch
+            const given = strand.json.parseLeaky(protocol.DocumentSymbolParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params are no document symbol params"));
             if (self.symbol_tree) return self.answered(a, id, self.symbolTree(a, given));
             return self.answered(a, id, self.symbolList(a, given));
         },
         .workspace_symbol => {
-            const given = strand.json.parseLeaky(protocol.WorkspaceSymbolParams, a, pending.params, protocol.accept, .{}) catch
+            const given = strand.json.parseLeaky(protocol.WorkspaceSymbolParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params are no workspace symbol params"));
             return self.answered(a, id, self.workspaceSymbols(a, given));
         },
         .prepare_calls => {
-            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.accept, .{}) catch
+            const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
             return self.answered(a, id, self.prepareCalls(a, given));
         },
         .incoming_calls => {
-            const given = strand.json.parseLeaky(protocol.CallsParams, a, pending.params, protocol.accept, .{}) catch
+            const given = strand.json.parseLeaky(protocol.CallsParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params hold no call hierarchy item"));
             return self.answered(a, id, self.incomingCalls(a, given));
         },
         .outgoing_calls => {
-            const given = strand.json.parseLeaky(protocol.CallsParams, a, pending.params, protocol.accept, .{}) catch
+            const given = strand.json.parseLeaky(protocol.CallsParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params hold no call hierarchy item"));
             return self.answered(a, id, self.outgoingCalls(a, given));
         },
@@ -966,8 +966,7 @@ fn readPackageFile(io: std.Io, a: std.mem.Allocator, root: []const u8, name_in_p
 /// A publishDiagnostics notification, framed, for a task to hand over whole.
 fn frame(a: std.mem.Allocator, out: *std.Io.Writer, params: protocol.PublishDiagnosticsParams) !void {
     var body: std.Io.Writer.Allocating = .init(a);
-    var scratch: [4096]u8 = undefined;
-    try strand.json.write(&body.writer, protocol.Notification(protocol.PublishDiagnosticsParams){ .method = "textDocument/publishDiagnostics", .params = params }, .{ .scratch = &scratch });
+    try strand.json.write(&body.writer, protocol.Notification(protocol.PublishDiagnosticsParams){ .method = "textDocument/publishDiagnostics", .params = params }, .{ .gpa = a });
     try rpc.write(out, body.written());
 }
 
@@ -1127,7 +1126,7 @@ fn symbolKind(kind: outline.Kind) protocol.SymbolKind {
 
 fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params: strand.json.Raw) !void {
     if (std.mem.eql(u8, method, "$/cancelRequest")) {
-        const given = try strand.json.parseLeaky(protocol.CancelParams, a, params.bytes, protocol.accept, .{});
+        const given = try strand.json.parseLeaky(protocol.CancelParams, a, params.bytes, protocol.accept);
         return self.cancel(a, given.id.bytes);
     }
     const edit = std.mem.eql(u8, method, "textDocument/didOpen") or std.mem.eql(u8, method, "textDocument/didChange") or
@@ -1153,13 +1152,13 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         return;
     }
     if (std.mem.eql(u8, method, "textDocument/didOpen")) {
-        const given = try strand.json.parseLeaky(protocol.DidOpenParams, a, params.bytes, protocol.accept, .{});
+        const given = try strand.json.parseLeaky(protocol.DidOpenParams, a, params.bytes, protocol.accept);
         const id = try self.document(a, given.textDocument.uri) orelse return;
         self.workspace.opened(a, id, given.textDocument.text, given.textDocument.version) catch |err| return self.untaken(a, id, given.textDocument.uri, err);
         return self.publish(a, id, given.textDocument.uri);
     }
     if (std.mem.eql(u8, method, "textDocument/didChange")) {
-        const given = try strand.json.parseLeaky(protocol.DidChangeParams, a, params.bytes, protocol.accept, .{});
+        const given = try strand.json.parseLeaky(protocol.DidChangeParams, a, params.bytes, protocol.accept);
         const id = try self.document(a, given.textDocument.uri) orelse return;
         if (self.workspace.record(id).version == null) return; // Not opened: nothing to change.
         try self.unsaved.put(self.gpa, id, {});
@@ -1174,7 +1173,7 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
     }
     if (std.mem.eql(u8, method, "textDocument/didSave")) {
         // The file on disk is the document's text now: the next build compiles it.
-        const given = try strand.json.parseLeaky(protocol.DidSaveParams, a, params.bytes, protocol.accept, .{});
+        const given = try strand.json.parseLeaky(protocol.DidSaveParams, a, params.bytes, protocol.accept);
         const id = try self.document(a, given.textDocument.uri) orelse return;
         _ = self.unsaved.remove(id);
         if (self.workspace.record(id).version != null) try self.workspace.savedAs(id);
@@ -1184,7 +1183,7 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         return;
     }
     if (std.mem.eql(u8, method, "textDocument/didClose")) {
-        const given = try strand.json.parseLeaky(protocol.DidCloseParams, a, params.bytes, protocol.accept, .{});
+        const given = try strand.json.parseLeaky(protocol.DidCloseParams, a, params.bytes, protocol.accept);
         const id = try self.document(a, given.textDocument.uri) orelse return;
         self.workspace.close(id);
         // What is read of it from now on is the file on disk.
@@ -1295,7 +1294,7 @@ fn codeActions(self: *Server, a: std.mem.Allocator, given: protocol.CodeActionPa
     const id = try self.document(a, given.textDocument.uri) orelse return out.items;
     const version = self.workspace.record(id).version orelse return out.items;
     for (given.context.diagnostics) |raw| {
-        const seen = strand.json.parseLeaky(protocol.CodeActionParams.Seen, a, raw.bytes, protocol.accept, .{}) catch |err| switch (err) {
+        const seen = strand.json.parseLeaky(protocol.CodeActionParams.Seen, a, raw.bytes, protocol.accept) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // A shape comlink does not read is another server's diagnostic: it has no fix here.
             else => continue,
@@ -1458,8 +1457,7 @@ fn failure(id: strand.json.Raw, code: protocol.Code, message: []const u8) protoc
 fn encode(self: *Server, message: anytype) ![]u8 {
     var body: std.Io.Writer.Allocating = .init(self.gpa);
     errdefer body.deinit();
-    var scratch: [4096]u8 = undefined;
-    try strand.json.write(&body.writer, message, .{ .scratch = &scratch });
+    try strand.json.write(&body.writer, message, .{ .gpa = self.gpa });
     return body.toOwnedSlice();
 }
 
@@ -1469,8 +1467,7 @@ fn notify(self: *Server, a: std.mem.Allocator, method: []const u8, params: anyty
 
 fn send(self: *Server, a: std.mem.Allocator, message: anytype) !void {
     var body: std.Io.Writer.Allocating = .init(a);
-    var scratch: [4096]u8 = undefined;
-    try strand.json.write(&body.writer, message, .{ .scratch = &scratch });
+    try strand.json.write(&body.writer, message, .{ .gpa = a });
     try rpc.write(self.out, body.written());
 }
 
@@ -1575,6 +1572,22 @@ test "queries are answered in the order asked, each once its task ends; a cancel
     try harness.take();
     try harness.cancel("1");
     try harness.expect(&.{ answer_1, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":*" });
+}
+
+test "a request is answered with its id as it was sent, however many names it holds" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const a = harness.arena.allocator();
+    // A thousand names in one object, more than strand writes without an allocator.
+    var id: std.Io.Writer.Allocating = .init(a);
+    for (0..1000) |i| try id.writer.print("{c}\"k{d}\":0", .{ @as(u8, if (i == 0) '{' else ','), i });
+    try id.writer.writeByte('}');
+    try harness.send(try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"method\":\"none\"}}", .{id.written()}));
+    try harness.expect(&.{try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"error\":{{\"code\":-32601,\"message\":\"none\"}}}}", .{id.written()})});
+    try harness.send(try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"method\":\"textDocument/definition\",\"params\":{{\"textDocument\":{{\"uri\":\"file:///w/a.zig\"}},\"position\":{{\"line\":1,\"character\":10}}}}}}", .{id.written()}));
+    try harness.take();
+    try harness.expect(&.{try a.print("{{\"jsonrpc\":\"2.0\",\"id\":{s},\"result\":*", .{id.written()})});
 }
 
 test "a cancelled query is answered RequestCancelled: a waiting one at once, the running one at its next cancellation point" {

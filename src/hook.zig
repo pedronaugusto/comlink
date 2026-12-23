@@ -40,7 +40,7 @@ pub const Given = struct {
 };
 
 /// Claude Code's input carries members comlink never reads.
-pub const accept: strand.json.Accept = .{ .ignore_unknown_fields = true };
+pub const accept: strand.json.ParseOptions = .{ .ignore_unknown_fields = true };
 
 /// The most a hook reads of its input.
 pub const max_given: usize = 1 << 20;
@@ -156,7 +156,7 @@ pub fn write(writer: *std.Io.Writer, event: Event, context: []const u8) !void {
 /// What the session learns from the hook `event`, given `given` (its standard input) and the
 /// claude process it runs under, if known. `start` starts the session's watcher.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, event: Event, given_text: []const u8, claude: ?Watch.Pid, tmpdir: ?[]const u8, start: Start) ![]const u8 {
-    const given = strand.json.parseLeaky(Given, a, given_text, accept, .{}) catch Given{};
+    const given = strand.json.parseLeaky(Given, a, given_text, accept) catch Given{};
     const root = if (given.cwd.len != 0 and std.Io.Dir.path.isAbsolute(given.cwd)) given.cwd else return "";
     const zig = event != .edit and isZigTree(io, root);
     if (!Watch.supported) {
