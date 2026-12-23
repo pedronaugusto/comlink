@@ -256,9 +256,18 @@ test "a member only a type function's instance types is found from the compiled 
 test "a build without the compiled roots' step ends its session, and the wait for its build with it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
+    // A build that takes a target, and one that refuses the option.
+    for ([_][]const u8{
+        "pub fn build(b: *@import(\"std\").Build) void {\n    _ = b.standardTargetOptions(.{});\n}\n",
+        "pub fn build(_: *@import(\"std\").Build) void {}\n",
+    }) |script| try endsWithoutStep(gpa, io, script);
+}
+
+/// Runs the session of a package whose build is `script`, which declares no `compiled-roots` step.
+fn endsWithoutStep(gpa: std.mem.Allocator, io: std.Io, script: []const u8) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "pub fn build(b: *@import(\"std\").Build) void {\n    _ = b.standardTargetOptions(.{});\n}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = script });
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
     const prefix = try std.Io.Dir.path.join(gpa, &.{ root, "prefix" });

@@ -57,6 +57,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A document opened with a text its file does not hold (an editor's kept buffer) reads the types
   its source writes, not those compiled for the file's text; and one an editor loaded again from
   disk reads the compiled types, without a save.
+- A package whose build takes no `-Dtarget` and declares no `compiled-roots` step is built once,
+  and its types are the ones its source writes. It was built twice after every save, each a failure
+  in the log.
 - A `build.zig.zon` anywhere in the session's root is parsed within glint's limits: one nested past
   them names no dependencies. It ended the session with a crash.
 - A request that fails once it is in line is let go once. The session ended with a crash where its

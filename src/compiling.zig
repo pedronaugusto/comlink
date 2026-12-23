@@ -136,7 +136,7 @@ const Session = struct {
             else => log.warn("the compiled roots' prefix {s} was not cleared ({t}): a root since removed may load", .{ s.options.prefix, err }),
         };
         const began: std.Io.Timestamp = .now(s.io, .awake);
-        var ran = try s.runBuild(&.{glint.Compiled.step_name});
+        var ran = try s.runBuild(&.{ glint.Compiled.step_name, "-Dtarget=x86_64-linux" });
         defer ran.deinit();
         if (!ran.succeeded) {
             // A build without the step fails as any other does: its configuration says which.
@@ -159,7 +159,8 @@ const Session = struct {
     }
 
     /// Whether the build's configuration declares the step; null where it did not configure,
-    /// which the build's own failure says.
+    /// which the build's own failure says. Asked without a target: a build that takes none
+    /// refuses the option before it configures.
     fn declaresStep(s: Session) !?bool {
         var ran = try s.runBuild(&.{"--print-configuration-path"});
         defer ran.deinit();
@@ -182,7 +183,7 @@ const Session = struct {
         defer argv.deinit(s.gpa);
         try argv.appendSlice(s.gpa, s.options.argv);
         try argv.appendSlice(s.gpa, extra);
-        try argv.appendSlice(s.gpa, &.{ "-Dtarget=x86_64-linux", "--prefix", s.options.prefix, "--cache-dir", s.options.cache });
+        try argv.appendSlice(s.gpa, &.{ "--prefix", s.options.prefix, "--cache-dir", s.options.cache });
         var child = try conduit.Child.spawn(s.gpa, s.io, .{
             .argv = argv.items,
             .cwd = s.options.root,
