@@ -10,6 +10,8 @@ const aegis = @import("aegis");
 const glint = @import("glint");
 const gantry = @import("gantry");
 const outline = @import("outline.zig");
+const Encoding = @import("position.zig").Encoding;
+const Lines = @import("position.zig").Lines;
 const Names = @import("Names.zig");
 const seam = @import("input.zig");
 const Workspace = @This();
@@ -88,6 +90,8 @@ pub const Generation = struct {
     /// Each name the text spells (its identifiers), once: the runs of the reference index that
     /// hold this generation's spots.
     spelled: []const Name = &.{},
+    /// The text's positions, once an answer was written with them (`linesOf`).
+    lines: ?Lines = null,
 };
 
 /// An `@import` and where it leads: null for a spelling no file answers (`builtin`, a module the
@@ -273,6 +277,16 @@ pub fn path(self: *Workspace, id: FileId) []const u8 {
 pub fn current(self: *Workspace, id: FileId) ?*Generation {
     const at = self.record(id).current orelse return null;
     return self.generations.get(at) catch aegis.assert.never("a file's current generation is live until `retire` clears it");
+}
+
+/// The positions of the file's current text, counted in the session's `encoding`: made once for
+/// each text. The file was read (`ensureRead`).
+pub fn linesOf(self: *Workspace, id: FileId, encoding: Encoding) std.mem.Allocator.Error!Lines {
+    const generation = self.current(id) orelse aegis.assert.never("an answer's file is read before its places are written");
+    if (generation.lines) |made| if (made.encoding == encoding) return made;
+    const lines: Lines = try .init(generation.region.allocator(), generation.parse.source, encoding);
+    generation.lines = lines;
+    return lines;
 }
 
 pub const UpdateError = std.mem.Allocator.Error || aegis.Region.Error || Names.InternError || Generations.InsertError || Files.InsertError || Parse.InitError || glint.binding.Error || gantry.ImportsError || error{ InvalidInstance, OutOfMemory };

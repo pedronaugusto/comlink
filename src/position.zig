@@ -58,8 +58,13 @@ pub fn position(text: []const u8, at: usize, encoding: Encoding) Position {
         line += 1;
         start = newline + 1;
     }
-    var units: u32 = 0;
-    var index = start;
+    return walked(text, .{ .byte = start, .at = .{ .line = line, .character = 0 } }, end, encoding);
+}
+
+/// The position of byte `end`, reached from `mark`, a character's start in the same line.
+fn walked(text: []const u8, mark: Lines.Mark, end: usize, encoding: Encoding) Position {
+    var units = mark.at.character;
+    var index = mark.byte;
     while (index < end) {
         const length = std.unicode.utf8ByteSequenceLength(text[index]) catch 1;
         units += switch (encoding) {
@@ -68,7 +73,90 @@ pub fn position(text: []const u8, at: usize, encoding: Encoding) Position {
         };
         index += length;
     }
-    return .{ .line = line, .character = units };
+    return .{ .line = mark.at.line, .character = units };
+}
+
+/// A text's positions by lookup, for an answer that holds many: where each line starts, and each
+/// `stride` bytes of a long line, so a position is found by a search and a walk of no more than
+/// `stride` bytes and a character, wherever in the text it is.
+pub const Lines = struct {
+    text: []const u8,
+    encoding: Encoding,
+    /// In order; the first is the text's start.
+    marks: []const Mark,
+
+    const stride = 4096;
+
+    /// A character's start, and its position.
+    const Mark = struct { byte: usize, at: Position };
+
+    /// The table of `text`, which it reads as long as it is used; its marks are on `a`.
+    pub fn init(a: std.mem.Allocator, text: []const u8, encoding: Encoding) std.mem.Allocator.Error!Lines {
+        // One for each line, and in a line one for each whole `stride` of it.
+        var marks: std.ArrayList(Mark) = try .initCapacity(a, std.mem.countScalar(u8, text, '\n') + 1 + text.len / stride);
+        var mark: Mark = .{ .byte = 0, .at = .{ .line = 0, .character = 0 } };
+        while (true) {
+            marks.appendAssumeCapacity(mark);
+            const end = std.mem.findScalarPos(u8, text, mark.byte, '\n') orelse text.len;
+            while (end - mark.byte > stride) {
+                // A character's start: `stride` bytes on, or past the character it is in.
+                var next = mark.byte;
+                while (next < mark.byte + stride) next += std.unicode.utf8ByteSequenceLength(text[next]) catch 1;
+                if (next >= end) break;
+                mark = .{ .byte = next, .at = walked(text, mark, next, encoding) };
+                marks.appendAssumeCapacity(mark);
+            }
+            if (end == text.len) break;
+            mark = .{ .byte = end + 1, .at = .{ .line = mark.at.line + 1, .character = 0 } };
+        }
+        return .{ .text = text, .encoding = encoding, .marks = marks.items };
+    }
+
+    /// The mark `byte` is reached from: the last at or before it.
+    fn before(lines: Lines, byte: usize) Mark {
+        var low: usize = 0;
+        var high = lines.marks.len;
+        while (high - low > 1) {
+            const middle = low + (high - low) / 2;
+            if (lines.marks[middle].byte <= byte) low = middle else high = middle;
+        }
+        return lines.marks[low];
+    }
+
+    /// `position` of `byte`.
+    pub fn of(lines: Lines, byte: usize) Position {
+        const end = @min(byte, lines.text.len);
+        return walked(lines.text, lines.before(end), end, lines.encoding);
+    }
+
+    /// The range from byte `start` to byte `end`.
+    pub fn range(lines: Lines, start: usize, end: usize) Range {
+        return .{ .start = lines.of(start), .end = lines.of(end) };
+    }
+};
+
+test "a table of lines gives every offset the position a scan of the text does, from a mark near it" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Lines past the stride once and twice, a character of two units across it, and bytes that are
+    // no UTF-8.
+    var long: std.ArrayList(u8) = .empty;
+    for (1..3) |times| {
+        for (0..times * Lines.stride - 2) |_| try long.append(a, 'x');
+        for (0..20) |_| try long.appendSlice(a, "\xf0\x9f\x98\x80\xc3\xa9b");
+        try long.appendSlice(a, "\xf0\r\n\n\xff\n");
+    }
+    for ([_][]const u8{ "", "\n", "ab\r\ncd", "x\na\xf0\x9f\x98\x80b\n", "\xf0\n\nx", long.items }) |text| {
+        for ([_]Encoding{ .@"utf-8", .@"utf-16" }) |encoding| {
+            const lines: Lines = try .init(a, text, encoding);
+            for (0..text.len + 2) |byte| {
+                try std.testing.expectEqual(position(text, byte, encoding), lines.of(byte));
+                const end = @min(byte, text.len);
+                try std.testing.expect(end - lines.before(end).byte <= Lines.stride + 4);
+            }
+        }
+    }
 }
 
 test "UTF-16 counts a character past the basic plane as two units, UTF-8 counts bytes" {

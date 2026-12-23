@@ -857,6 +857,7 @@ fn lintFindings(self: *Server, a: std.mem.Allocator, policy: *Policy, said: *Pol
         error.InvalidConfiguration => return null,
     };
     const text = self.workspace.current(file).?.parse.source;
+    const lines = try self.workspace.linesOf(file, self.encoding);
     for (policy.vendored()) |entry| {
         if (std.mem.eql(u8, entry.path, opened.relative) and entry.unchanged(text)) return null;
     }
@@ -876,12 +877,12 @@ fn lintFindings(self: *Server, a: std.mem.Allocator, policy: *Policy, said: *Pol
     for (report.diagnostics) |d| {
         if (d.span.file != target) continue;
         try out.append(a, .{
-            .range = .{ .start = position.position(text, d.span.start, self.encoding), .end = position.position(text, d.span.end, self.encoding) },
+            .range = lines.range(d.span.start, d.span.end),
             .severity = if (policy.fails(d.rule, d.level, false)) 1 else 2,
             .code = try a.dupe(u8, d.name),
             .source = "glint",
             .message = try a.dupe(u8, d.message),
-            .data = if (d.fix.len == 0 or self.workspace.apart(file)) null else .{ .version = opened.version, .edits = try fixEdits(a, text, d.fix, self.encoding) },
+            .data = if (d.fix.len == 0 or self.workspace.apart(file)) null else .{ .version = opened.version, .edits = try fixEdits(a, lines, d.fix) },
         });
     }
     return null;
@@ -889,7 +890,7 @@ fn lintFindings(self: *Server, a: std.mem.Allocator, policy: *Policy, said: *Pol
 
 /// A finding's edits in the editor's positions, copied out of the report. Of edits that
 /// overlap, the first is kept, as `glint.Fix.apply` keeps it.
-fn fixEdits(a: std.mem.Allocator, text: []const u8, fix: []const glint.Report.Edit, encoding: position.Encoding) ![]const protocol.TextEdit {
+fn fixEdits(a: std.mem.Allocator, lines: position.Lines, fix: []const glint.Report.Edit) ![]const protocol.TextEdit {
     var kept: std.ArrayList(glint.Report.Edit) = .empty;
     for (fix) |each| {
         for (kept.items) |held| {
@@ -897,10 +898,8 @@ fn fixEdits(a: std.mem.Allocator, text: []const u8, fix: []const glint.Report.Ed
         } else try kept.append(a, each);
     }
     const out = try a.alloc(protocol.TextEdit, kept.items.len);
-    for (out, kept.items) |*edit, each| edit.* = .{ .range = .{
-        .start = position.position(text, each.start, encoding),
-        .end = position.position(text, each.end, encoding),
-    }, .newText = try a.dupe(u8, each.text) }; // The report's memory goes with it.
+    // The report's memory goes with it.
+    for (out, kept.items) |*edit, each| edit.* = .{ .range = lines.range(each.start, each.end), .newText = try a.dupe(u8, each.text) };
     return out;
 }
 
@@ -1019,7 +1018,8 @@ fn textOf(self: *Server, a: std.mem.Allocator, document_uri: []const u8) !?struc
 }
 
 fn symbolTree(self: *Server, a: std.mem.Allocator, given: protocol.DocumentSymbolParams) ![]const protocol.DocumentSymbol {
-    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return &.{};
+    const id, _ = try self.textOf(a, given.textDocument.uri) orelse return &.{};
+    const lines = try self.workspace.linesOf(id, self.encoding);
     const declared = try self.workspace.outlineOf(a, id);
     // A declaration's children come after it: built from the last, each has its own whole.
     const children = try a.alloc(std.ArrayList(protocol.DocumentSymbol), declared.len);
@@ -1027,14 +1027,15 @@ fn symbolTree(self: *Server, a: std.mem.Allocator, given: protocol.DocumentSymbo
     var roots: std.ArrayList(protocol.DocumentSymbol) = .empty;
     var index = declared.len;
     while (index > 0) {
+        try self.io.checkCancel();
         index -= 1;
         const symbol = declared[index];
         std.mem.reverse(protocol.DocumentSymbol, children[index].items);
         try (if (symbol.parent) |parent| &children[parent] else &roots).append(a, .{
             .name = symbol.name,
             .kind = symbolKind(symbol.kind),
-            .range = self.rangeIn(text, symbol.start, symbol.end),
-            .selectionRange = self.rangeIn(text, symbol.name_start, symbol.name_end),
+            .range = lines.range(symbol.start, symbol.end),
+            .selectionRange = lines.range(symbol.name_start, symbol.name_end),
             .children = children[index].items,
         });
     }
@@ -1043,15 +1044,19 @@ fn symbolTree(self: *Server, a: std.mem.Allocator, given: protocol.DocumentSymbo
 }
 
 fn symbolList(self: *Server, a: std.mem.Allocator, given: protocol.DocumentSymbolParams) ![]const protocol.SymbolInformation {
-    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return &.{};
+    const id, _ = try self.textOf(a, given.textDocument.uri) orelse return &.{};
+    const lines = try self.workspace.linesOf(id, self.encoding);
     const declared = try self.workspace.outlineOf(a, id);
     const out = try a.alloc(protocol.SymbolInformation, declared.len);
-    for (out, declared) |*each, symbol| each.* = .{
-        .name = symbol.name,
-        .kind = symbolKind(symbol.kind),
-        .location = .{ .uri = given.textDocument.uri, .range = self.rangeIn(text, symbol.start, symbol.end) },
-        .containerName = if (symbol.parent) |parent| declared[parent].name else null,
-    };
+    for (out, declared) |*each, symbol| {
+        try self.io.checkCancel();
+        each.* = .{
+            .name = symbol.name,
+            .kind = symbolKind(symbol.kind),
+            .location = .{ .uri = given.textDocument.uri, .range = lines.range(symbol.start, symbol.end) },
+            .containerName = if (symbol.parent) |parent| declared[parent].name else null,
+        };
+    }
     return out;
 }
 
@@ -1074,61 +1079,60 @@ fn prepareCalls(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumen
 }
 
 fn incomingCalls(self: *Server, a: std.mem.Allocator, given: protocol.CallsParams) ![]const protocol.IncomingCall {
-    const id, const text, const at = try self.itemPlace(a, given) orelse return &.{};
-    _ = text;
+    const id, const at = try self.itemPlace(a, given) orelse return &.{};
     const found = try self.workspace.callers(a, id, at) orelse return error.DeclarationNotFound;
     var out: std.ArrayList(protocol.IncomingCall) = .empty;
     for ([_][]const Workspace.Calls{ found.found, found.unsure }, [_]bool{ false, true }) |list, unsure| for (list) |calls| try out.append(a, .{
         .from = try self.callItem(a, calls.item, if (unsure) "may call it: no type says what the call names" else null),
-        .fromRanges = try self.rangesOf(a, self.workspace.current(calls.item.file).?.parse.source, calls.at),
+        .fromRanges = try self.rangesOf(a, calls.item.file, calls.at),
         .unsure = unsure,
     });
     return out.items;
 }
 
 fn outgoingCalls(self: *Server, a: std.mem.Allocator, given: protocol.CallsParams) ![]const protocol.OutgoingCall {
-    const id, const text, const at = try self.itemPlace(a, given) orelse return &.{};
+    const id, const at = try self.itemPlace(a, given) orelse return &.{};
     const found = try self.workspace.callees(a, id, at);
     var out: std.ArrayList(protocol.OutgoingCall) = .empty;
     for ([_][]const Workspace.Calls{ found.found, found.unsure }, [_]bool{ false, true }) |list, unsure| for (list) |calls| try out.append(a, .{
         .to = try self.callItem(a, calls.item, if (unsure) "called here: no type says where it is declared" else null),
-        .fromRanges = try self.rangesOf(a, text, calls.at),
+        .fromRanges = try self.rangesOf(a, id, calls.at),
         .unsure = unsure,
     });
     return out.items;
 }
 
-/// Where the call hierarchy item an editor gives back is: its file, that file's text and the byte
-/// its name starts at. `error.ItemMoved` where the text no longer holds the name there: the file
+/// Where the call hierarchy item an editor gives back is: its file, and the byte its name starts
+/// at. `error.ItemMoved` where the text no longer holds the name there: the file
 /// changed since the item was made, and the place is another declaration's.
-fn itemPlace(self: *Server, a: std.mem.Allocator, given: protocol.CallsParams) !?struct { Workspace.FileId, []const u8, usize } {
+fn itemPlace(self: *Server, a: std.mem.Allocator, given: protocol.CallsParams) !?struct { Workspace.FileId, usize } {
     const id, const text = try self.textOf(a, given.item.uri) orelse return null;
     const start = position.offset(text, given.item.selectionRange.start, self.encoding);
     const end = position.offset(text, given.item.selectionRange.end, self.encoding);
     if (end < start or !std.mem.eql(u8, text[start..end], if (std.mem.startsWith(u8, given.item.name, "test \"")) given.item.name["test ".len..] else given.item.name)) return error.ItemMoved;
-    return .{ id, text, start };
+    return .{ id, start };
 }
 
 /// `item` as an editor shows it, `doubt` beside it where there is one, else what holds it.
 fn callItem(self: *Server, a: std.mem.Allocator, item: Workspace.Item, doubt: ?[]const u8) !protocol.CallHierarchyItem {
-    const text = self.workspace.current(item.file).?.parse.source;
+    const lines = try self.workspace.linesOf(item.file, self.encoding);
     return .{
         .name = item.name,
         .kind = symbolKind(item.kind),
         .detail = doubt orelse item.container,
         .uri = try uri.fromPath(a, self.workspace.path(item.file)),
-        .range = self.rangeIn(text, item.start, item.end),
-        .selectionRange = self.rangeIn(text, item.name_start, item.name_end),
+        .range = lines.range(item.start, item.end),
+        .selectionRange = lines.range(item.name_start, item.name_end),
     };
 }
 
-fn rangeIn(self: *Server, text: []const u8, start: u32, end: u32) position.Range {
-    return .{ .start = position.position(text, start, self.encoding), .end = position.position(text, end, self.encoding) };
-}
-
-fn rangesOf(self: *Server, a: std.mem.Allocator, text: []const u8, spans: []const Workspace.Span) ![]const position.Range {
+fn rangesOf(self: *Server, a: std.mem.Allocator, file: Workspace.FileId, spans: []const Workspace.Span) ![]const position.Range {
+    const lines = try self.workspace.linesOf(file, self.encoding);
     const out = try a.alloc(position.Range, spans.len);
-    for (out, spans) |*each, span| each.* = self.rangeIn(text, span.start, span.end);
+    for (out, spans) |*each, span| {
+        try self.io.checkCancel();
+        each.* = lines.range(span.start, span.end);
+    }
     return out;
 }
 
@@ -1347,13 +1351,10 @@ fn formatting(self: *Server, a: std.mem.Allocator, given: protocol.DocumentForma
     const id = try self.document(a, given.textDocument.uri) orelse return null;
     if (!try self.workspace.ensureRead(id)) return null;
     if (self.workspace.apart(id)) return error.DocumentApart;
-    const text = self.workspace.current(id).?.parse.source;
     const made = try self.workspace.format(a, id) orelse return null;
+    const lines = try self.workspace.linesOf(id, self.encoding);
     const edits = try a.alloc(protocol.TextEdit, made.len);
-    for (edits, made) |*edit, each| edit.* = .{ .range = .{
-        .start = position.position(text, each.start, self.encoding),
-        .end = position.position(text, each.end, self.encoding),
-    }, .newText = each.text };
+    for (edits, made) |*edit, each| edit.* = .{ .range = lines.range(each.start, each.end), .newText = each.text };
     return edits;
 }
 
@@ -1397,23 +1398,24 @@ fn rename(self: *Server, a: std.mem.Allocator, given: protocol.RenameParams) !Re
     }
     for (files.items) |file_id| {
         if (self.workspace.apart(file_id)) return error.DocumentApart;
-        const source = self.workspace.current(file_id).?.parse.source;
+        const lines = try self.workspace.linesOf(file_id, self.encoding);
         var changes: std.ArrayList(protocol.TextEdit) = .empty;
-        for (edits) |edit| if (std.meta.eql(edit.file, file_id)) try changes.append(a, .{ .range = .{
-            .start = position.position(source, edit.start, self.encoding),
-            .end = position.position(source, edit.end, self.encoding),
-        }, .newText = given.newName });
+        for (edits) |edit| if (std.meta.eql(edit.file, file_id)) try changes.append(a, .{ .range = lines.range(edit.start, edit.end), .newText = given.newName });
         try entries.append(a, .{ .key = try uri.fromPath(a, self.workspace.path(file_id)), .value = changes.items });
     }
     return .{ .answer = .{ .changes = .{ .entries = entries.items } } };
 }
 
 fn location(self: *Server, a: std.mem.Allocator, found: Workspace.Location) !protocol.Location {
-    const text = if (self.workspace.current(found.file)) |generation| generation.parse.source else "";
-    return .{ .uri = try uri.fromPath(a, self.workspace.path(found.file)), .range = .{
-        .start = position.position(text, found.start, self.encoding),
-        .end = position.position(text, found.end, self.encoding),
-    }, .writtenType = found.written };
+    // One of many, in an answer of a whole package's: each is where a cancel is taken.
+    try self.io.checkCancel();
+    const start: position.Position = .{ .line = 0, .character = 0 };
+    return .{
+        .uri = try uri.fromPath(a, self.workspace.path(found.file)),
+        // A file not read is named by its start.
+        .range = if (self.workspace.current(found.file) == null) .{ .start = start, .end = start } else (try self.workspace.linesOf(found.file, self.encoding)).range(found.start, found.end),
+        .writtenType = found.written,
+    };
 }
 
 /// Publishes the parse and AstGen errors of the file's current generation, for the version the
@@ -1435,12 +1437,13 @@ pub fn diagnose(a: std.mem.Allocator, parse: anytype, path: []const u8, document
     const text = parse.source;
     var out: std.ArrayList(protocol.Diagnostic) = .empty;
     if (tree.errors.len != 0) {
+        const lines: position.Lines = try .init(a, text, encoding);
         for (tree.errors) |parse_error| {
             var message: std.Io.Writer.Allocating = .init(a);
             try tree.renderError(parse_error, &message.writer);
             const start = tree.tokens.items(.start)[parse_error.token] + @as(u32, if (parse_error.token_is_prev) @intCast(tree.tokenSlice(parse_error.token).len) else 0);
             const end = if (parse_error.token_is_prev) start else start + @as(u32, @intCast(tree.tokenSlice(parse_error.token).len));
-            try out.append(a, .{ .range = .{ .start = position.position(text, start, encoding), .end = position.position(text, end, encoding) }, .message = message.written() });
+            try out.append(a, .{ .range = lines.range(start, end), .message = message.written() });
         }
         return out.items;
     }
@@ -1449,6 +1452,7 @@ pub fn diagnose(a: std.mem.Allocator, parse: anytype, path: []const u8, document
     var wip: std.zig.ErrorBundle.Wip = try .init(a);
     try wip.addZirErrorMessages(zir, tree.*, text, path);
     const bundle = try wip.toOwnedBundle("");
+    const lines: position.Lines = try .init(a, text, encoding);
     for (bundle.getMessages()) |index| {
         const message = bundle.getErrorMessage(index);
         // Each note, where it points, in the same file: AstGen reads one.
@@ -1456,18 +1460,18 @@ pub fn diagnose(a: std.mem.Allocator, parse: anytype, path: []const u8, document
         const related: ?[]protocol.Diagnostic.Related = if (notes.len == 0) null else try a.alloc(protocol.Diagnostic.Related, notes.len);
         if (related) |each| for (each, notes) |*one, note_index| {
             const note = bundle.getErrorMessage(note_index);
-            one.* = .{ .location = .{ .uri = document_uri, .range = rangeOf(bundle, note.src_loc, text, encoding) }, .message = bundle.nullTerminatedString(note.msg) };
+            one.* = .{ .location = .{ .uri = document_uri, .range = rangeOf(bundle, note.src_loc, lines) }, .message = bundle.nullTerminatedString(note.msg) };
         };
-        try out.append(a, .{ .range = rangeOf(bundle, message.src_loc, text, encoding), .message = bundle.nullTerminatedString(message.msg), .relatedInformation = related });
+        try out.append(a, .{ .range = rangeOf(bundle, message.src_loc, lines), .message = bundle.nullTerminatedString(message.msg), .relatedInformation = related });
     }
     return out.items;
 }
 
 /// Where an AstGen message points; the file's start for one that points nowhere.
-fn rangeOf(bundle: std.zig.ErrorBundle, at: std.zig.ErrorBundle.SourceLocationIndex, text: []const u8, encoding: position.Encoding) protocol.Range {
+fn rangeOf(bundle: std.zig.ErrorBundle, at: std.zig.ErrorBundle.SourceLocationIndex, lines: position.Lines) protocol.Range {
     if (at == .none) return .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 0 } };
     const span = bundle.getSourceLocation(at);
-    return .{ .start = position.position(text, span.span_start, encoding), .end = position.position(text, span.span_end, encoding) };
+    return lines.range(span.span_start, span.span_end);
 }
 
 fn reply(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, result: anytype) !void {
@@ -1715,6 +1719,23 @@ test "an edit cancels the running query and refuses the waiting ones as ContentM
     try harness.define("3");
     try harness.take();
     try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}"});
+}
+
+test "a document's symbols, however many are left, stop at a cancel" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const asked = struct {
+        /// Cancelled first, then asked: what is left of it stops at its next cancellation point.
+        fn symbols(server: *Server, a: std.mem.Allocator, gate: *aegis.Signal(void)) anyerror!usize {
+            if (gate.wait(server.io)) |_| {} else |err| switch (err) {
+                error.Canceled => server.io.recancel(),
+            }
+            return (try server.symbolTree(a, .{ .textDocument = .{ .uri = "file:///w/a.zig" } })).len;
+        }
+    };
+    var task = try Harness.io.concurrent(asked.symbols, .{ &harness.server, harness.arena.allocator(), &harness.gate });
+    try std.testing.expectError(error.Canceled, task.cancel(Harness.io));
 }
 
 test "a save stops the running query before it writes the workspace" {
