@@ -38,6 +38,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   answered. The server ran out of the memory it kept for writing one.
 - What was shown as wrong in a `glint.json` goes when the file is deleted. It stayed on it until
   the session ended.
+- A save stops the query that is running before it is taken, as an edit does: the two never read
+  and write the files' records at once.
 
 ## [0.2.0] - 2026-12-22
 

@@ -103,7 +103,8 @@ is the same kind of wait, and so is a cancel.
   request's id, so `$/cancelRequest` cancels it.
 - **A query holds the workspace alone.** A query reads files from disk as it reaches them and
   grows the reference index, so it runs beside neither an edit nor another query: one query
-  task runs at a time, the rest wait in the order they came. An edit first cancels the running
+  task runs at a time, the rest wait in the order they came. An edit, and a document opened, saved
+  or closed, first cancels the running
   query and refuses the waiting ones with ContentModified (-32801), since their positions were
   counted in text the edit replaces. `$/cancelRequest` answers RequestCancelled (-32800); a
   query that finished first is answered as usual. A query stops at its next cancellation point:

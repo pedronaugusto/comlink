@@ -747,9 +747,10 @@ fn cancel(self: *Server, a: std.mem.Allocator, id: []const u8) !void {
     return self.next(a);
 }
 
-/// Cancels the running query and refuses every waiting one, each answered with `why`, before an
-/// edit or a shutdown: a query never reads the workspace while an edit writes it, and a waiting
-/// one's position was counted in text the edit replaces (`content_modified`).
+/// Cancels the running query and refuses every waiting one, each answered with `why`, before a
+/// document's notification or a shutdown: a query never reads the workspace while the dispatcher
+/// writes it, and a waiting one's position was counted in text an edit replaces
+/// (`content_modified`).
 fn settle(self: *Server, a: std.mem.Allocator, why: protocol.Code) !void {
     try self.stop(a, why);
     while (self.waiting.items.len > 0) {
@@ -1151,9 +1152,11 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         const given = try strand.json.parseLeaky(protocol.CancelParams, a, params.bytes, protocol.accept);
         return self.cancel(a, given.id.bytes);
     }
-    const edit = std.mem.eql(u8, method, "textDocument/didOpen") or std.mem.eql(u8, method, "textDocument/didChange") or
-        std.mem.eql(u8, method, "textDocument/didClose");
-    if (edit) try self.settle(a, .content_modified);
+    // Each of these writes the workspace: a document's text, or what is known of its file.
+    const writes = for ([_][]const u8{ "textDocument/didOpen", "textDocument/didChange", "textDocument/didSave", "textDocument/didClose" }) |each| {
+        if (std.mem.eql(u8, method, each)) break true;
+    } else false;
+    if (writes) try self.settle(a, .content_modified);
     if (std.mem.eql(u8, method, "initialized")) {
         const root = self.root orelse return;
         const manifest = try std.Io.Dir.path.join(a, &.{ root, Policy.manifest_path });
@@ -1647,6 +1650,16 @@ test "an edit cancels the running query and refuses the waiting ones as ContentM
     try harness.define("3");
     try harness.take();
     try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}"});
+}
+
+test "a save stops the running query before it writes the workspace" {
+    var harness: Harness = undefined;
+    try harness.init(true);
+    defer harness.deinit();
+    try harness.define("1");
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"}}}");
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32801,\"message\":\"the document changed before the answer\"}}"});
+    try std.testing.expect(harness.server.running == null);
 }
 
 test "a shutdown cancels what is still asked, then answers" {
