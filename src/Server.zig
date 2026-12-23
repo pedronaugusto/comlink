@@ -780,8 +780,8 @@ fn stop(self: *Server, a: std.mem.Allocator, why: protocol.Code) !void {
 /// and its `build.zig.zon` give (`glint.Policy`). After the pause, the document's AstGen errors
 /// with glint's findings for the version it read, a finding the gate fails on an error and one it
 /// reports a warning; and before them each of the two files' problems, an empty list clearing a
-/// file's earlier ones. Nothing for a document no longer open, outside the package, or one the
-/// gate does not read.
+/// file's earlier ones, a deleted `glint.json`'s among them. Nothing for a document no longer
+/// open, outside the package, or one the gate does not read.
 fn lint(self: *Server, a: std.mem.Allocator, file: Workspace.FileId) Answer {
     try self.io.sleep(self.options.pause.toIoDuration(), .awake);
     var framed: std.Io.Writer.Allocating = .init(self.gpa);
@@ -805,14 +805,14 @@ fn lint(self: *Server, a: std.mem.Allocator, file: Workspace.FileId) Answer {
         error.InvalidConfiguration => {}, // `said` holds each refusal.
     }
     try problems.appendSlice(a, said.items());
-    // Each of the two files there is, its problems or none.
-    const configuration = [_]struct { Policy.Diagnostics.File, []const u8, ?[]const u8 }{
-        .{ .document, Policy.document_path, glint_json },
-        .{ .manifest, Policy.manifest_path, manifest },
+    // Each of the two files, its problems or none: a `glint.json` that is not there may have been
+    // deleted with problems still shown on it.
+    const configuration = [_]struct { Policy.Diagnostics.File, []const u8 }{
+        .{ .document, Policy.document_path },
+        .{ .manifest, Policy.manifest_path },
     };
     for (configuration) |each| {
-        const which, const path_in_package, const text = each;
-        if (text == null) continue; // Not there, so read as every default, which has no problem.
+        const which, const path_in_package = each;
         var flagged: std.ArrayList(protocol.Diagnostic) = .empty;
         for (problems.items) |problem| if (problem.file == which) try flagged.append(a, .{
             .range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 0, .character = 0 } },
@@ -1676,6 +1676,7 @@ test "a lint gives way to a request and runs again after it; an edit cancels it;
     try harness.initAt(true, root_uri);
     defer harness.deinit();
     const file_uri = try arena.allocator().print("{s}/src/a.zig", .{root_uri});
+    const glint_json_uri = try arena.allocator().print("{s}/glint.json", .{root_uri});
     const manifest_uri = try arena.allocator().print("{s}/build.zig.zon", .{root_uri});
     // Opened: AstGen's diagnostics at once, and a lint, waiting on the gate, runs.
     try harness.send(try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"languageId\":\"zig\",\"version\":1,\"text\":\"const x = 1;\\n\"}}}}}}", .{file_uri}));
@@ -1695,15 +1696,16 @@ test "a lint gives way to a request and runs again after it; an edit cancels it;
     try std.testing.expect(harness.server.running.?.pending.query == .lint);
     // Ungated, a request makes it give way once more; answered, the lints finish: the
     // harness's a.zig, outside the package, with nothing to write, then this one: the
-    // manifest's problems (none), then the document's diagnostics for the version it read.
-    // How many events that takes is the scheduler's (a lint that ran past the gate before it
-    // was taken away ends with an event the dispatcher drops as stale): each is taken until
-    // nothing runs, as a running task always ends with one.
+    // problems of glint.json and of the manifest (none), then the document's diagnostics for the
+    // version it read. How many events that takes is the scheduler's (a lint that ran past the
+    // gate before it was taken away ends with an event the dispatcher drops as stale): each is
+    // taken until nothing runs, as a running task always ends with one.
     harness.server.gate = null;
     try harness.define("2");
     while (harness.server.running != null) try harness.take();
     try harness.expect(&.{
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":*",
+        try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"diagnostics\":[]}}}}", .{glint_json_uri}),
         try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"diagnostics\":[]}}}}", .{manifest_uri}),
         try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":2,*", .{file_uri}),
     });
@@ -1777,7 +1779,8 @@ test "a document's findings have the severity the gate gives them: glint.json an
         var expected: std.ArrayList([]const u8) = .empty;
         // As the document opens, its parse alone; then its lint.
         try expected.append(a, try a.print(published_on, .{ file_uri, "\"version\":1,", none }));
-        if (case.document != null) try expected.append(a, try a.print(published_on, .{ try a.print("{s}/glint.json", .{root_uri}), "", case.on_document }));
+        // A package with no `glint.json` has none of its problems, and the editor is told so.
+        try expected.append(a, try a.print(published_on, .{ try a.print("{s}/glint.json", .{root_uri}), "", case.on_document }));
         try expected.append(a, try a.print(published_on, .{ try a.print("{s}/build.zig.zon", .{root_uri}), "", case.on_manifest }));
         try expected.append(a, try a.print(published_on, .{ file_uri, "\"version\":1,", case.on_source }));
         try harness.expect(expected.items);

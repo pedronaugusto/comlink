@@ -202,6 +202,7 @@ const GiveWay = struct {
     const root = "file:///p";
     const file = root ++ "/src/a.zig";
     const manifest = root ++ "/build.zig.zon";
+    const glint_json = root ++ "/glint.json";
 
     fn send(g: *GiveWay, body: []const u8) !void {
         _ = try g.server.step(g.arena.allocator(), .{ .message = try t.allocator.dupe(u8, body) });
@@ -252,7 +253,8 @@ const GiveWay = struct {
         try g.send(notification("textDocument/didChange", "{\"textDocument\":{\"uri\":\"" ++ file ++ "\",\"version\":2},\"contentChanges\":[{\"text\":\"pub const x = 1;\\n\"}]}"));
         try g.expect(&.{"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" ++ file ++ "\",\"version\":2,\"diagnostics\":[]}}"});
         // Ungated, a request makes it give way once more; answered, the lint finishes: the
-        // manifest's problems (none), then the document's diagnostics for the version it read.
+        // problems of glint.json and of the manifest (none), then the document's diagnostics for
+        // the version it read.
         g.server.gate = null;
         try g.send(request("2", "textDocument/definition", "{\"textDocument\":{\"uri\":\"" ++ file ++ "\"},\"position\":{\"line\":0,\"character\":10}}"));
         switch (g.protocol) {
@@ -261,6 +263,7 @@ const GiveWay = struct {
         }
         try g.expect(&.{
             "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":*",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" ++ glint_json ++ "\",\"diagnostics\":[]}}",
             "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" ++ manifest ++ "\",\"diagnostics\":[]}}",
             "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"" ++ file ++ "\",\"version\":2,*",
         });
