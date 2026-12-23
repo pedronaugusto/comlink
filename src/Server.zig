@@ -622,11 +622,7 @@ fn compose(self: *Server, pending: Pending) Answer {
         .formatting => {
             const given = strand.json.parseLeaky(protocol.DocumentFormattingParams, a, pending.params, protocol.accept) catch
                 return self.encode(failure(id, .invalid_params, "the params are no formatting params"));
-            const found = self.formatting(a, given) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |halt| return halt,
-                else => return self.encode(failure(id, .internal_error, @errorName(err))),
-            };
-            return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
+            return self.answered(a, id, self.formatting(a, given));
         },
         .prepare_rename => {
             const given = strand.json.parseLeaky(protocol.TextDocumentPositionParams, a, pending.params, protocol.accept) catch
@@ -710,6 +706,7 @@ fn unanswered(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, err: any
         error.DocumentNotRead => failure(id, .request_failed, "the document cannot be read, so nothing in it can be answered about"),
         error.DeclarationNotFound => failure(id, .request_failed, unfound),
         error.NoPackage => failure(id, .request_failed, "no document is open and the session's root is in no package, so there is nothing to search: open a file of the package first"),
+        error.DocumentApart => failure(id, .content_modified, "the file changed on disk since the editor read it, so an edit made from it would not fit the editor's text: load the file again, then ask again"),
         error.ItemMoved => failure(id, .content_modified, "the file changed since the item was prepared: ask textDocument/prepareCallHierarchy again"),
         error.PackageFileNotRead => failure(id, .request_failed, try a.print("{s} cannot be read, and an answer could be missing what it holds", .{self.workspace.names.get(self.workspace.missed.?)})),
         else => failure(id, .internal_error, @errorName(err)),
@@ -778,8 +775,10 @@ fn stop(self: *Server, a: std.mem.Allocator, why: protocol.Code) !void {
 /// and its `build.zig.zon` give (`glint.Policy`). After the pause, the document's AstGen errors
 /// with glint's findings for the version it read, a finding the gate fails on an error and one it
 /// reports a warning; and before them each of the two files' problems, an empty list clearing a
-/// file's earlier ones, a deleted `glint.json`'s among them. Nothing for a document no longer
-/// open, outside the package, or one the gate does not read.
+/// file's earlier ones, a deleted `glint.json`'s among them. The document's name no version and
+/// offer no fix where another program wrote its file since (`Workspace.apart`): they are of the
+/// file, not of the editor's text. Nothing for a document no longer open, outside the package, or
+/// one the gate does not read.
 fn lint(self: *Server, a: std.mem.Allocator, file: Workspace.FileId) Answer {
     try self.io.sleep(self.options.pause.toIoDuration(), .awake);
     var framed: std.Io.Writer.Allocating = .init(self.gpa);
@@ -826,7 +825,7 @@ fn lint(self: *Server, a: std.mem.Allocator, file: Workspace.FileId) Answer {
     var all: std.ArrayList(protocol.Diagnostic) = .empty;
     try all.appendSlice(a, try diagnose(a, generation.parse, self.workspace.path(file), document_uri, self.encoding));
     try all.appendSlice(a, findings.items);
-    try frame(a, &framed.writer, .{ .uri = document_uri, .version = version, .diagnostics = all.items });
+    try frame(a, &framed.writer, .{ .uri = document_uri, .version = if (self.workspace.apart(file)) null else version, .diagnostics = all.items });
     return framed.toOwnedSlice();
 }
 
@@ -877,7 +876,7 @@ fn lintFindings(self: *Server, a: std.mem.Allocator, policy: *Policy, said: *Pol
             .code = try a.dupe(u8, d.name),
             .source = "glint",
             .message = try a.dupe(u8, d.message),
-            .data = if (d.fix.len == 0) null else .{ .version = opened.version, .edits = try fixEdits(a, text, d.fix, self.encoding) },
+            .data = if (d.fix.len == 0 or self.workspace.apart(file)) null else .{ .version = opened.version, .edits = try fixEdits(a, text, d.fix, self.encoding) },
         });
     }
     return null;
@@ -1335,6 +1334,7 @@ fn precedes(left: protocol.Position, right: protocol.Position) bool {
 fn formatting(self: *Server, a: std.mem.Allocator, given: protocol.DocumentFormattingParams) !?[]const protocol.TextEdit {
     const id = try self.document(a, given.textDocument.uri) orelse return null;
     if (!try self.workspace.ensureRead(id)) return null;
+    if (self.workspace.apart(id)) return error.DocumentApart;
     const text = self.workspace.current(id).?.parse.source;
     const made = try self.workspace.format(a, id) orelse return null;
     const edits = try a.alloc(protocol.TextEdit, made.len);
@@ -1352,6 +1352,7 @@ fn Refusable(comptime T: type) type {
 
 fn prepareRename(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !Refusable(?protocol.PrepareRename) {
     const id, const text = try self.textOf(a, given.textDocument.uri) orelse return .{ .answer = null };
+    if (self.workspace.apart(id)) return error.DocumentApart;
     const at = position.offset(text, given.position, self.encoding);
     const found = try self.workspace.renaming(a, id, at, self.root orelse "") orelse
         return if (self.workspace.nameAt(id, at) == null) .{ .answer = null } else .{ .refused = unfound };
@@ -1366,6 +1367,7 @@ fn prepareRename(self: *Server, a: std.mem.Allocator, given: protocol.TextDocume
 
 fn rename(self: *Server, a: std.mem.Allocator, given: protocol.RenameParams) !Refusable(?protocol.WorkspaceEdit) {
     const id, const text = try self.textOf(a, given.textDocument.uri) orelse return .{ .answer = null };
+    if (self.workspace.apart(id)) return error.DocumentApart;
     const at = position.offset(text, given.position, self.encoding);
     const found = try self.workspace.rename(a, id, at, given.newName, self.root orelse "") orelse
         return if (self.workspace.nameAt(id, at) == null) .{ .answer = null } else .{ .refused = unfound };
@@ -1382,6 +1384,7 @@ fn rename(self: *Server, a: std.mem.Allocator, given: protocol.RenameParams) !Re
         } else try files.append(a, edit.file);
     }
     for (files.items) |file_id| {
+        if (self.workspace.apart(file_id)) return error.DocumentApart;
         const source = self.workspace.current(file_id).?.parse.source;
         var changes: std.ArrayList(protocol.TextEdit) = .empty;
         for (edits) |edit| if (std.meta.eql(edit.file, file_id)) try changes.append(a, .{ .range = .{
@@ -1624,6 +1627,11 @@ const Packaged = struct {
         try self.harness.send(try self.arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"version\":{d}}},\"contentChanges\":{s}}}}}", .{ try self.uriOf(path), version, changes }));
     }
 
+    /// Takes events until nothing runs or waits.
+    fn settled(self: *Packaged) !void {
+        while (self.harness.server.running != null) try self.harness.take();
+    }
+
     /// The document's notification or request `method`, whose `params` hold no more than its URI.
     fn tell(self: *Packaged, head: []const u8, method: []const u8, path: []const u8) !void {
         try self.harness.send(try self.arena.allocator().print("{{\"jsonrpc\":\"2.0\",{s}\"method\":\"{s}\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}", .{ head, method, try self.uriOf(path) }));
@@ -1781,6 +1789,36 @@ test "a document closed while another's lint runs leaves that lint running" {
     try std.testing.expectEqual(try package.id("src/a.zig"), package.harness.server.running.?.pending.file.?);
     try package.tell("", "textDocument/didClose", "src/b.zig");
     try std.testing.expectEqual(try package.id("src/a.zig"), package.harness.server.running.?.pending.file.?);
+}
+
+test "no edit is made for an open document whose file another program wrote: its editor holds another text" {
+    var package: Packaged = undefined;
+    try package.init(false, &.{});
+    defer package.deinit();
+    const a = package.arena.allocator();
+    const source = "const mask  = 6 & 2 | 1;\n";
+    try package.write("src/a.zig", source);
+    try package.open("src/a.zig", source);
+    try package.settled();
+    package.harness.out.clearRetainingCapacity();
+    try package.write("src/a.zig", "// Another program's line.\n" ++ source);
+    const document_uri = try package.uriOf("src/a.zig");
+    try package.harness.send(try a.print("{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/formatting\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}},\"options\":{{\"tabSize\":4,\"insertSpaces\":true}}}}}}", .{document_uri}));
+    try package.settled();
+    try package.harness.send(try a.print("{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/prepareRename\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":0,\"character\":6}}}}}}", .{document_uri}));
+    try package.settled();
+    try package.harness.send(try a.print("{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/rename\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}},\"position\":{{\"line\":0,\"character\":6}},\"newName\":\"bits\"}}}}", .{document_uri}));
+    try package.settled();
+    const refused = "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"error\":{{\"code\":-32801,\"message\":\"the file changed on disk since the editor read it*";
+    try package.harness.expect(&.{ try a.print(refused, .{1}), try a.print(refused, .{2}), try a.print(refused, .{3}) });
+    // What the lint says is of the file: for no version of the editor's text, and with no fix.
+    try package.harness.server.queueLint(try package.id("src/a.zig"), .last);
+    try package.harness.server.next(a);
+    try package.settled();
+    try std.testing.expect(std.mem.find(u8, package.harness.out.written(), "\"code\":\"Z034\"") != null);
+    try std.testing.expect(std.mem.find(u8, package.harness.out.written(), "\"version\"") == null);
+    try std.testing.expect(std.mem.find(u8, package.harness.out.written(), "\"data\"") == null);
+    package.harness.out.clearRetainingCapacity();
 }
 
 test "an edit is counted in the text the editor holds, though comlink could not take that one" {

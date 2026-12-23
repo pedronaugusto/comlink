@@ -245,7 +245,9 @@ answered over whole packages, read before the answer (`Workspace.readPackage`):
   its old text. An open document's text is the editor's while it holds edits not saved, else the
   disk's too. It holds edits while its text is not what its file holds: an editor that loaded the
   file again holds none. The editor's own text is kept beside the disk's, as its edits are counted
-  in it, and a save of it is what the document says again. Within one question no text changes.
+  in it, and a save of it is what the document says again. While the two differ, no edit is made:
+  formatting and renames answer ContentModified, and the lint offers no fix. Within one question no
+  text changes.
 - **Every place accounted for.** The index gives each place that spells the name, `@"..."` as
   what it quotes, and a string given to a builtin (`@field(x, "count")`). A place is left out
   only where something says it names another declaration. Where nothing does, it is given and

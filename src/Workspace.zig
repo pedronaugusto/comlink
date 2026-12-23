@@ -388,6 +388,12 @@ pub fn textGiven(self: *Workspace, id: FileId) ?[]const u8 {
     return self.record(id).given orelse (self.current(id) orelse return null).parse.source;
 }
 
+/// Whether what is read of the open document `id` is not the text its editor holds, since another
+/// program wrote the file: a place in the one is no place in the other, so no edit is made from it.
+pub fn apart(self: *Workspace, id: FileId) bool {
+    return self.record(id).given != null;
+}
+
 /// Lets go of the text of an open document whose newest one comlink cannot take: an answer from the
 /// text before would be about another.
 fn lose(self: *Workspace, id: FileId) void {
