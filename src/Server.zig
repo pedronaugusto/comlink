@@ -2086,10 +2086,10 @@ test "an edit is counted in the text the editor holds, though comlink could not 
     // `@"\x"`, as an editor that closes quotes by itself passes through on the way to `@"\x41"`.
     try package.change("src/a.zig", 2, "[{\"range\":{\"start\":{\"line\":0,\"character\":8},\"end\":{\"line\":0,\"character\":8}},\"text\":\"\\\\\"}]");
     try package.change("src/a.zig", 3, "[{\"range\":{\"start\":{\"line\":0,\"character\":10},\"end\":{\"line\":0,\"character\":10}},\"text\":\"41\"}]");
-    const published = "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":{d},\"diagnostics\":{s}";
+    const diagnostics_message = "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":{d},\"diagnostics\":{s}";
     try package.harness.expect(&.{
-        try a.print(published, .{ try package.uriOf("src/a.zig"), 2, "[{*" }),
-        try a.print(published, .{ try package.uriOf("src/a.zig"), 3, "[]}}" }),
+        try a.print(diagnostics_message, .{ try package.uriOf("src/a.zig"), 2, "[{*" }),
+        try a.print(diagnostics_message, .{ try package.uriOf("src/a.zig"), 3, "[]}}" }),
     });
     try std.testing.expectEqualStrings("const @\"\\x41\" = 1;\n", package.harness.server.workspace.current(try package.id("src/a.zig")).?.parse.source);
 }
