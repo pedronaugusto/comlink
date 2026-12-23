@@ -22,8 +22,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `~/.cache/comlink`, which only the user enters; `TMPDIR` and `/tmp` hold none. `Watch.socketPath`
   takes that directory (`Watch.directory`) and gives null for none, and `hook.run` takes it where
   it took `tmpdir`.
-- `Watch.Request` is a union: `present` asks only whether the watcher is there, `drain` names the
-  one file to forget. The two ends are one version's: end a session's watcher with the session, or
+- `Watch.Request` is a union: `present` asks only whether the watcher is there, `changes` names the
+  directory the session is in, `drain` the one file to forget. `Watch.Answer` has `joined`, for the
+  first question from a directory not watched before, and `Watch` no `root`. The two ends are one version's: end a session's watcher with the session, or
   its hooks say it did not run.
 - `Workspace.opened` takes no allocator, `Workspace.savedAs` fails as a read does, and
   `Workspace.textGiven` gives a text comlink could not take, where it gave null.
@@ -55,6 +56,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A document opened with a text its file does not hold (an editor's kept buffer) reads the types
   its source writes, not those compiled for the file's text; and one an editor loaded again from
   disk reads the compiled types, without a save.
+- A session that moves to another Zig tree has it watched: its first command there is said not to
+  have been checked, and those after are. Nothing changed there was ever said.
 - A session has one watcher, held by a lock for its life: two started at once could take the
   socket from each other, and the one left without it ran on unseen.
 - The session's watcher leaves out a directory or a file it cannot read, and watches the rest. One

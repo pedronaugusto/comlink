@@ -191,20 +191,26 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, event: Even
             return "";
         },
         .bash => {
-            const answer = try Watch.ask(io, a, path, .changes) orelse {
+            // The session may have moved to a tree the watcher does not know yet. A request is one line.
+            const from = if (zig and std.mem.findScalar(u8, root, '\n') == null) root else "";
+            const answer = try Watch.ask(io, a, path, .{ .changes = from }) orelse {
                 if (!zig) return "";
                 try start.run(io, pid, root);
                 return "comlink: the session's watcher was not running, so this command's .zig edits were not checked; it is started, and checks the commands after this one.";
             };
             const paths = switch (answer) {
-                .changed, .capped => |paths| paths,
+                .changed, .capped, .joined => |paths| paths,
             };
             const taken = paths[0..@min(paths.len, max_checked)];
             const checked = try a.alloc(Checked, taken.len);
             for (checked, taken) |*each, file| each.* = .{ .path = file, .diagnostics = try check(gpa, io, a, file) };
             const found = try report(a, root, checked, paths.len - taken.len);
-            if (answer == .changed) return found;
-            return a.print("{s}{s}comlink: this tree has more than {d} .zig files; the watcher holds the first {d} it found, and edits to the rest are not checked.", .{ found, if (found.len == 0) "" else "\n", Watch.max_files, Watch.max_files });
+            const gap = if (found.len == 0) "" else "\n";
+            return switch (answer) {
+                .changed => found,
+                .capped => try a.print("{s}{s}comlink: this tree has more than {d} .zig files; the watcher holds the first {d} it found, and edits to the rest are not checked.", .{ found, gap, Watch.max_files, Watch.max_files }),
+                .joined => try a.print("{s}{s}comlink: {s} was not watched yet, so this command's .zig edits there were not checked; it is now, and the commands after this one are checked.", .{ found, gap, root }),
+            };
         },
     }
 }
@@ -413,6 +419,18 @@ test "a Bash command's changed files come back with their errors, through the se
     try std.testing.expect(std.mem.find(u8, told, "bad.zig:\n  ✘ [Line 2:11] unused local constant (zig)") != null);
     // Nothing changed since: no error to tell.
     try std.testing.expect(std.mem.find(u8, try run(gpa, io, a, .bash, given, self, sockets, .{ .program = null }), "✘") == null);
+    // A session that moved to another tree is told its first command there was not checked, and
+    // the ones after are.
+    var moved: Outside = try .init(io);
+    defer moved.deinit(io);
+    var there = try moved.open(io);
+    defer there.close(io);
+    try there.writeFile(io, .{ .sub_path = "build.zig", .data = "" });
+    try there.writeFile(io, .{ .sub_path = "far.zig", .data = "fn f() void {}\n" });
+    const from_there = try a.print("{{\"cwd\":\"{s}\"}}", .{moved.where()});
+    try std.testing.expect(std.mem.find(u8, try run(gpa, io, a, .bash, from_there, self, sockets, .{ .program = null }), "was not watched yet") != null);
+    try there.writeFile(io, .{ .sub_path = "far.zig", .data = "fn f() void {\n    const x = 1;\n}\n" });
+    try std.testing.expect(std.mem.find(u8, try run(gpa, io, a, .bash, from_there, self, sockets, .{ .program = null }), "\nfar.zig:\n  ✘ [Line 2:11] unused local constant (zig)") != null);
     // An Edit's own file is the server's to check.
     try tmp.dir.writeFile(io, .{ .sub_path = "bad.zig", .data = "fn f() void {\n    const y = 22;\n}\n" });
     try std.testing.expectEqualStrings("", try run(gpa, io, a, .edit, try a.print("{{\"cwd\":\"{s}\",\"tool_input\":{{\"file_path\":\"{s}/bad.zig\"}}}}", .{ root, root }), self, sockets, .{ .program = null }));

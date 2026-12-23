@@ -78,8 +78,10 @@ the configuration for each, and which were checked against comlink:
     ending with it), are checked as the server checks an open file, and their parse and AstGen
     errors come back as the Edit diagnostics do. The watcher looks at each `.zig` file it holds
     when asked, so an edit is found at once whatever the system's file events are doing; those
-    events tell it only of new files. Nothing changed, nothing is said; a watcher that is
-    missing, or a tree past its 32768 files, is said in one line. At most 64 files a command.
+    events tell it only of new files. A session that moves to another Zig tree has that one
+    watched from its first command there. Nothing changed, nothing is said; a watcher that is
+    missing, a tree not watched yet, or one past its 32768 files, is said in one line. At most 64
+    files a command.
   - `comlink hook edit`, after Edit and Write: the watcher forgets the file they wrote, which the
     server checks, and nothing else that changed.
 
