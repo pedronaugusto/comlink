@@ -57,6 +57,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A document opened with a text its file does not hold (an editor's kept buffer) reads the types
   its source writes, not those compiled for the file's text; and one an editor loaded again from
   disk reads the compiled types, without a save.
+- Two sessions on one project build their compiled roots each into a prefix of its own, and a build
+  that left none to read is a failed one: types stay as the last build left them. One session's
+  build cleared the roots the other was reading, and its types were gone until the next.
 - A package whose build takes no `-Dtarget` and declares no `compiled-roots` step is built once,
   and its types are the ones its source writes. It was built twice after every save, each a failure
   in the log.

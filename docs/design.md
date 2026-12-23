@@ -164,7 +164,9 @@ comlink builds the package's compiled roots as the session starts and again afte
 dev` for a package whose manifest declares `.dev_dependencies` or `.tools`, `zig build` for another,
 run for its `compiled-roots` step to its end, configured for x86_64 Linux
 (`-Dtarget=x86_64-linux`, the target glint reads) with an install prefix and a local cache of its
-own (`.zig-cache/comlink/compiled-roots`, `.zig-cache/comlink/cache`). The step is
+own (`.zig-cache/comlink/compiled-roots`, `.zig-cache/comlink/cache`; a second session on the
+project at the same time installs into `compiled-roots-1`, each held by a lock beside it,
+`compiling.Prefix`). The step is
 glint's (`glint.Compiled.step_name`), declared by glint's `addCompiledRoots` or by preflight's
 gate, which lints by the same objects: each test, each exported module's API root, each program
 and the build scripts, compiled by Zig's self-hosted backend. So the types the editor shows are

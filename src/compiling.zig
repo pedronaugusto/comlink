@@ -59,7 +59,7 @@ pub const Options = struct {
     argv: []const []const u8,
     /// The package's directory, absolute: where the build runs, and what the roots name files under.
     root: []const u8,
-    /// The install prefix, absolute: the session's own, cleared as each build starts.
+    /// The install prefix, absolute: the session's own (`Prefix`), cleared as each build starts.
     prefix: []const u8,
     /// The build's local cache, absolute (`--cache-dir`): the session's, kept from one build
     /// to the next. Not the one `ZIG_LOCAL_CACHE_DIR` names, which other builds write and
@@ -68,6 +68,37 @@ pub const Options = struct {
     cache: []const u8,
     /// The build's environment; null inherits the server's, as an editor's session does.
     environ: ?*const std.process.Environ.Map = null,
+};
+
+/// An install prefix no other session on the project has: the first free of `compiled-roots`,
+/// `compiled-roots-1` and on in one directory, each held by a lock on the file beside it, which
+/// the system lets go of when the process ends. What a session that ended left there is cleared by
+/// the first build into it.
+pub const Prefix = struct {
+    path: []const u8,
+    lock: std.Io.File,
+
+    /// The most sessions on one project at once.
+    const most = 64;
+
+    /// Takes one in `directory`, made where it is missing; its path is on `a`.
+    pub fn take(io: std.Io, a: std.mem.Allocator, directory: []const u8) !Prefix {
+        try std.Io.Dir.cwd().createDirPath(io, directory);
+        for (0..most) |index| {
+            const own = if (index == 0) try a.dupe(u8, "compiled-roots") else try a.print("compiled-roots-{d}", .{index});
+            const path = try std.Io.Dir.path.join(a, &.{ directory, own });
+            const lock = std.Io.Dir.cwd().createFile(io, try a.print("{s}.lock", .{path}), .{ .truncate = false, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
+                error.WouldBlock => continue, // Another session's.
+                else => |e| return e,
+            };
+            return .{ .path = path, .lock = lock };
+        }
+        return error.TooManySessions;
+    }
+
+    pub fn release(prefix: Prefix, io: std.Io) void {
+        prefix.lock.close(io);
+    }
 };
 
 /// A save told to the session: a queue of one holds as many as came while a build ran.
@@ -207,13 +238,15 @@ const Session = struct {
         return ran;
     }
 
-    /// The roots the build installed, each read.
+    /// The roots the build installed, each read; `error.NoCompiledRoots` where there are none, as
+    /// where something cleared them since.
     fn load(s: Session) !*Compilation {
         var arena: std.heap.ArenaAllocator = .init(s.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         const installed = try std.Io.Dir.path.join(a, &.{ s.options.prefix, glint.Compiled.directory });
         const paths = try seam.directoryFiles(s.io, installed, a, ".o");
+        if (paths.len == 0) return error.NoCompiledRoots;
         const compilation = try s.gpa.create(Compilation);
         errdefer s.gpa.destroy(compilation);
         const loaded = try s.gpa.alloc(glint.Compiled, paths.len);
@@ -296,6 +329,34 @@ test "a package with preflight in either development list is built by bay, and o
         try std.testing.expectEqualStrings(case.program, argv[0]);
         try std.testing.expectEqualStrings(case.step, argv[1]);
     }
+}
+
+test "two sessions on one project have a prefix each, and one that ended leaves its own to the next" {
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const directory = try std.Io.Dir.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "comlink" });
+    const first: Prefix = try .take(io, a, directory);
+    const second: Prefix = try .take(io, a, directory);
+    defer second.release(io);
+    try std.testing.expect(!std.mem.eql(u8, first.path, second.path));
+    first.release(io);
+    const third: Prefix = try .take(io, a, directory);
+    defer third.release(io);
+    try std.testing.expectEqualStrings(first.path, third.path);
+}
+
+test "a build that left no roots to read is no compilation" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const session: Session = .{ .gpa = std.testing.allocator, .io = io, .options = .{ .argv = &.{}, .root = root, .prefix = root, .cache = root } };
+    try std.testing.expectError(error.NoCompiledRoots, session.load());
 }
 
 test "a manifest with development dependencies is bay's" {
