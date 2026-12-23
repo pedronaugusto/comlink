@@ -426,6 +426,8 @@ pub fn handle(self: *Server, a: std.mem.Allocator, body: []const u8) !?u8 {
         // A notification has no reply: a malformed one changes nothing.
         else => {},
     };
+    // What the notification stopped or queued runs now, however it ended.
+    try self.next(a);
     return null;
 }
 
@@ -742,9 +744,7 @@ fn cancel(self: *Server, a: std.mem.Allocator, id: []const u8) !void {
         return self.deliver(a, gone.id, error.Canceled, .request_cancelled);
     };
     const running = self.running orelse return;
-    if (!std.mem.eql(u8, running.pending.id, id)) return;
-    try self.stop(a, .request_cancelled);
-    return self.next(a);
+    if (std.mem.eql(u8, running.pending.id, id)) try self.stop(a, .request_cancelled);
 }
 
 /// Cancels the running query and refuses every waiting one, each answered with `why`, before a
@@ -1421,8 +1421,7 @@ fn publish(self: *Server, a: std.mem.Allocator, id: Workspace.FileId, document_u
         .version = self.workspace.record(id).version,
         .diagnostics = diagnostics,
     });
-    try self.queueLint(id, .last);
-    return self.next(a);
+    return self.queueLint(id, .last);
 }
 
 /// A parse's syntax errors, else its lowering's compile errors.
@@ -1585,6 +1584,57 @@ const Harness = struct {
     }
 };
 
+/// A package on disk, and a harness whose project it is: its open documents are linted, the
+/// harness's own a.zig, outside it, among them.
+const Packaged = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    harness: Harness,
+    root_uri: []const u8,
+
+    const manifest = ".{ .name = .pkg, .version = \"0.1.0\", .fingerprint = 0x1c0ffee, .paths = .{\"src\"} }\n";
+
+    fn init(self: *Packaged, gated: bool, files: []const [2][]const u8) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.arena = .init(Harness.gpa);
+        errdefer self.arena.deinit();
+        try self.tmp.dir.createDirPath(Harness.io, "src");
+        try self.write("build.zig.zon", manifest);
+        for (files) |each| try self.write(each[0], each[1]);
+        self.root_uri = try uri.fromPath(self.arena.allocator(), try self.tmp.dir.realPathFileAlloc(Harness.io, ".", self.arena.allocator()));
+        try self.harness.initAt(gated, self.root_uri);
+    }
+
+    fn deinit(self: *Packaged) void {
+        self.harness.deinit();
+        self.arena.deinit();
+        self.tmp.cleanup();
+    }
+
+    fn write(self: *Packaged, path: []const u8, text: []const u8) !void {
+        try self.tmp.dir.writeFile(Harness.io, .{ .sub_path = path, .data = text });
+    }
+
+    fn uriOf(self: *Packaged, path: []const u8) ![]const u8 {
+        return self.arena.allocator().print("{s}/{s}", .{ self.root_uri, path });
+    }
+
+    fn id(self: *Packaged, path: []const u8) !Workspace.FileId {
+        return (try self.harness.server.document(self.arena.allocator(), try self.uriOf(path))).?;
+    }
+
+    /// The document at `path` opened with `text`, at version 1.
+    fn open(self: *Packaged, path: []const u8, text: []const u8) !void {
+        try self.harness.send(try self.arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"languageId\":\"zig\",\"version\":1,\"text\":{f}}}}}}}", .{ try self.uriOf(path), std.json.fmt(text, .{}) }));
+    }
+
+    /// The document's notification or request `method`, whose `params` hold no more than its URI.
+    fn tell(self: *Packaged, head: []const u8, method: []const u8, path: []const u8) !void {
+        try self.harness.send(try self.arena.allocator().print("{{\"jsonrpc\":\"2.0\",{s}\"method\":\"{s}\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\"}}}}}}", .{ head, method, try self.uriOf(path) }));
+    }
+};
+
 const answer_1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"uri\":\"file:///w/a.zig\",\"range\":{\"start\":{\"line\":0,\"character\":6},\"end\":{\"line\":0,\"character\":7}}}}";
 
 test "queries are answered in the order asked, each once its task ends; a cancel after the answer changes nothing" {
@@ -1723,6 +1773,19 @@ test "a lint gives way to a request and runs again after it; an edit cancels it;
         try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":2,*", .{file_uri}),
     });
     try std.testing.expect(harness.server.running == null and harness.server.linting.items.len == 0);
+}
+
+test "a document closed while another's lint runs leaves that lint running" {
+    var package: Packaged = undefined;
+    try package.init(true, &.{});
+    defer package.deinit();
+    try package.open("src/a.zig", "const x = 1;\n");
+    try package.open("src/b.zig", "const y = 1;\n");
+    // The first in line, which its close takes out of it.
+    try package.harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"}}}");
+    try std.testing.expectEqual(try package.id("src/a.zig"), package.harness.server.running.?.pending.file.?);
+    try package.tell("", "textDocument/didClose", "src/b.zig");
+    try std.testing.expectEqual(try package.id("src/a.zig"), package.harness.server.running.?.pending.file.?);
 }
 
 test "a document's findings have the severity the gate gives them: glint.json and build.zig.zon say it, and no other file" {

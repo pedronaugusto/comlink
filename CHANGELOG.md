@@ -40,6 +40,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the session ended.
 - A save stops the query that is running before it is taken, as an edit does: the two never read
   and write the files' records at once.
+- Closing a document no longer drops the lint of another that was running or waiting: it goes on
+  at once.
 
 ## [0.2.0] - 2026-12-22
 
