@@ -4,7 +4,6 @@
 //! Queries (definition, references) build a `glint.Project` over the parses they reach: a view
 //! made of lookups in the store, never a re-parse.
 const std = @import("std");
-const builtin = @import("builtin");
 const diff = @import("diff.zig");
 const aegis = @import("aegis");
 const glint = @import("glint");
@@ -14,6 +13,8 @@ const Encoding = @import("position.zig").Encoding;
 const Lines = @import("position.zig").Lines;
 const Names = @import("Names.zig");
 const seam = @import("input.zig");
+const Style = @import("uri.zig").Style;
+const host = @import("uri.zig").host;
 const Workspace = @This();
 
 pub const Name = Names.Name;
@@ -249,10 +250,6 @@ pub fn find(self: *Workspace, file_path: []const u8) std.mem.Allocator.Error!?Fi
 pub fn canonical(a: std.mem.Allocator, file_path: []const u8) std.mem.Allocator.Error![]u8 {
     return canonicalIn(host, a, file_path);
 }
-
-/// How a system spells paths: Windows takes `\` and `/` and a drive letter in either case.
-const Style = enum { posix, windows };
-const host: Style = if (builtin.target.os.tag == .windows) .windows else .posix;
 
 fn canonicalIn(style: Style, a: std.mem.Allocator, file_path: []const u8) std.mem.Allocator.Error![]u8 {
     return switch (style) {

@@ -68,6 +68,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A hook reads up to 128 MiB of what Claude Code gives it, and says so where it cannot read it. An
   Edit of a file past some hundred KiB failed its hook, and its errors were told again after the
   next Bash command.
+- A file whose name holds `\` on Linux or macOS is answered under its own URI: a rename's edits and
+  a finding for `a\b.zig` went to `a/b.zig`.
 - A request whose `id`, or a code action whose diagnostic, is an object of hundreds of names is
   answered. The server ran out of the memory it kept for writing one.
 - What was shown as wrong in a `glint.json` goes when the file is deleted. It stayed on it until

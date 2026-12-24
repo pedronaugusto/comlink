@@ -987,7 +987,7 @@ const Describe = struct {
     pub fn input(describe: *Describe, file: Workspace.FileId, given: glint.Project.Input) !glint.Project.Input {
         const named = try packagePath(describe.a, describe.root, given.name) orelse outside: {
             const whole = try describe.a.dupe(u8, given.name);
-            if (std.Io.Dir.path.sep == '\\') std.mem.replaceScalar(u8, whole, '\\', '/');
+            if (uri.host == .windows) std.mem.replaceScalar(u8, whole, '\\', '/');
             break :outside whole;
         };
         return describe.policy.input(named, given.bytes, std.meta.eql(file, describe.target), try describe.packageOf(given.name));
@@ -1037,10 +1037,9 @@ const Builds = struct {
 
 /// `path`'s place in the package at `root`, `/` between its parts; null outside it.
 fn packagePath(a: std.mem.Allocator, root: []const u8, path: []const u8) !?[]const u8 {
-    const base = try a.dupe(u8, std.mem.trimEnd(u8, root, "/\\"));
+    const base = try a.dupe(u8, std.mem.trimEnd(u8, root, if (uri.host == .windows) "/\\" else "/"));
     const whole = try a.dupe(u8, path);
-    std.mem.replaceScalar(u8, base, '\\', '/');
-    std.mem.replaceScalar(u8, whole, '\\', '/');
+    if (uri.host == .windows) for ([_][]u8{ base, whole }) |each| std.mem.replaceScalar(u8, each, '\\', '/');
     if (!std.mem.startsWith(u8, whole, base) or whole.len <= base.len + 1 or whole[base.len] != '/') return null;
     return whole[base.len + 1 ..];
 }
@@ -1958,6 +1957,15 @@ test "the modules of a package bay develops are its development build's, and the
     try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = Packaged.manifest });
     try std.testing.expectError(error.EndOfStream, server.readConfiguration(root));
     try std.testing.expectEqualStrings("zig build --listen=-\n", try tmp.dir.readFileAlloc(io, "ran", a, .limited(1024)));
+}
+
+test "a file's place in its package has the bytes of its name" {
+    if (uri.host == .windows) return error.SkipZigTest; // `\` is no byte of a name there.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("src/a\\b.zig", (try packagePath(a, "/w/pkg/", "/w/pkg/src/a\\b.zig")).?);
+    try std.testing.expect(try packagePath(a, "/w/pkg", "/w/pkg\\src/a.zig") == null);
 }
 
 test "a cancelled query is answered RequestCancelled: a waiting one at once, the running one at its next cancellation point" {
