@@ -71,7 +71,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A file whose name holds `\` on Linux or macOS is answered under its own URI: a rename's edits and
   a finding for `a\b.zig` went to `a/b.zig`.
 - The symbols of a file that does not parse have no constant for a pointer type with an alignment
-  or an address space (`*align(1) const T`).
+  or an address space (`*align(1) const T`), and have the one written after an index whose `;` is
+  missing (`const a = b[0]`, then `const c = 1;`).
 - A file a program wrote over as the editor saved it (`zig fmt` on save) is read as it is. The
   text the editor had saved was answered from until the file was written again.
 - A `.zig` file that is a symbolic link is checked after a Bash command as any other is, and a

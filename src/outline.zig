@@ -66,9 +66,27 @@ fn shown(a: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]Symbo
     const tags = tree.tokens.items(.tag);
     const starts = tree.tokens.items(.start);
     var open: ?usize = null;
+    // Of each bracket still open, whether it is part of a pointer type, and of the one last
+    // closed: the `const` after a call or an index is a declaration's.
+    var brackets: std.ArrayList(bool) = .empty;
+    var closed_pointer = false;
     for (tags, 0..) |tag, index| {
         const token: Ast.TokenIndex = @intCast(index); // safe: a tree's tokens are counted in u32
         const kind: Kind = switch (tag) {
+            // `align(1)`, `addrspace(.gs)`.
+            .l_paren => {
+                try brackets.append(a, index > 0 and (tags[index - 1] == .keyword_align or tags[index - 1] == .keyword_addrspace));
+                continue;
+            },
+            // `[]`, `[*]`, `[*c]`, `[*:0]`, `[:0]`.
+            .l_bracket => {
+                try brackets.append(a, index + 1 < tags.len and (tags[index + 1] == .r_bracket or tags[index + 1] == .asterisk or tags[index + 1] == .colon));
+                continue;
+            },
+            .r_paren, .r_bracket => {
+                closed_pointer = brackets.pop() orelse false;
+                continue;
+            },
             .keyword_fn => .function,
             .keyword_const => .constant,
             .keyword_var => .variable,
@@ -79,7 +97,8 @@ fn shown(a: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]Symbo
         if (!named and kind != .@"test") continue; // `*const u8`, `fn (u32) void`: a type.
         // `*const T`, `[]const u8`, `*align(1) const T`: a pointer's, not a declaration's.
         if (kind == .constant and index > 0) switch (tags[index - 1]) {
-            .asterisk, .r_bracket, .r_paren, .keyword_volatile, .keyword_allowzero => continue,
+            .asterisk, .keyword_volatile, .keyword_allowzero => continue,
+            .r_paren, .r_bracket => if (closed_pointer) continue,
             else => {},
         };
         const name_token = if (named) token + 1 else token;
@@ -324,6 +343,16 @@ test "a pointer's const is no declaration of a text that does not parse" {
     try t.expectEqual(2, outline.len);
     try t.expectEqualStrings("a", outline[0].name);
     try t.expectEqualStrings("f", outline[1].name);
+}
+
+test "a constant after a call or an index with no semicolon is shown" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tree = try Ast.parse(a, "const a = f(@as([]const u8, g))\nconst b = c[0]\nconst d = 1;\n", .{});
+    const outline = try of(a, &tree);
+    try t.expectEqual(3, outline.len);
+    for ([_][]const u8{ "a", "b", "d" }, outline) |name, symbol| try t.expectEqualStrings(name, symbol.name);
 }
 
 test "a text that does not parse shows the declarations and the calls its tokens do" {
