@@ -2411,16 +2411,7 @@ fn placeOf(a: std.mem.Allocator, tree: *const std.zig.Ast, model: *const Model, 
 /// name apart. `spelling` is the name unquoted (`identifierText`).
 fn namedAt(types: *glint.Typed, here: glint.Project.FileId, tree: *const std.zig.Ast, place: Place, spelling: []const u8) glint.Typed.Error!glint.binding.Named {
     var value = switch (place) {
-        .bound => |node| {
-            if (tree.nodeTag(node) == .identifier and std.zig.primitives.isPrimitive(tree.tokenSlice(tree.nodeMainToken(node)))) return .none; // `void` is the language's, whatever `@"void"` is.
-            // A slice's own `len` and `ptr`, and an array's `len`, are no member of what it holds.
-            if (tree.nodeTag(node) == .field_access and (std.mem.eql(u8, spelling, "len") or std.mem.eql(u8, spelling, "ptr"))) {
-                var holder = try types.resolve(here, tree.nodeData(node).node_and_token[0]);
-                while (holder == .pointer and holder.pointer.size == .one) holder = holder.pointer.child.*;
-                if (holder == .array or (holder == .pointer and holder.pointer.size == .slice)) return .none;
-            }
-            return types.definition(here, node);
-        },
+        .bound => |node| return types.definition(here, node),
         .reflected => |node| return if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@field")) types.reflected(here, node) else .{ .unknown = .unsupported },
         .asm_output => return .{ .unknown = .unsupported },
         .enum_literal => |node| held: {
