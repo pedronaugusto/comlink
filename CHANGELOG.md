@@ -74,6 +74,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or an address space (`*align(1) const T`).
 - A file a program wrote over as the editor saved it (`zig fmt` on save) is read as it is. The
   text the editor had saved was answered from until the file was written again.
+- A `.zig` file that is a symbolic link is checked after a Bash command as any other is, and a
+  tree on a file system that lists its entries without their kinds (some network and FUSE mounts)
+  is walked. The watcher held neither and said nothing of what changed there, and references left
+  the second's files out.
 - A request whose `id`, or a code action whose diagnostic, is an object of hundreds of names is
   answered. The server ran out of the memory it kept for writing one.
 - What was shown as wrong in a `glint.json` goes when the file is deleted. It stayed on it until

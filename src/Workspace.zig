@@ -739,18 +739,14 @@ fn readDirectory(self: *Workspace, a: std.mem.Allocator, directory: []const u8, 
     var walker = try dir.walkSelectively(self.gpa);
     defer walker.deinit();
     var files: std.ArrayList(FileId) = .empty;
-    while (try walker.next(self.io)) |entry| {
-        const kind = if (entry.kind != .unknown and entry.kind != .sym_link) entry.kind else kind: {
-            // A file system that does not say, or a link: a link to a file is read as the file it
-            // is; one to a directory is not followed.
-            const stat = entry.dir.statFile(self.io, entry.basename, .{}) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                error.FileNotFound, error.SymLinkLoop => continue, // A link to nothing.
-                else => return self.miss(try std.Io.Dir.path.join(a, &.{ directory, entry.path })),
-            };
-            break :kind if (entry.kind == .sym_link and stat.kind == .directory) .sym_link else stat.kind;
+    while (try walker.next(self.io)) |listed| {
+        var entry = listed;
+        entry.kind = seam.kindOf(self.io, entry.dir, entry.basename, listed.kind) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.FileNotFound, error.SymLinkLoop => continue, // A link to nothing.
+            else => return self.miss(try std.Io.Dir.path.join(a, &.{ directory, entry.path })),
         };
-        switch (kind) {
+        switch (entry.kind) {
             .directory => if (below and holdsSource(entry.basename)) walker.enter(self.io, entry) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
                 error.FileNotFound => {}, // Deleted since it was listed.
@@ -1681,9 +1677,15 @@ fn readDependents(self: *Workspace, a: std.mem.Allocator, package: []const u8) P
     var walker = try dir.walkSelectively(self.gpa);
     defer walker.deinit();
     var entries: usize = 0;
-    while (try walker.next(self.io)) |entry| {
+    while (try walker.next(self.io)) |listed| {
         entries += 1;
         if (entries > max_root_entries) return error.RootTooLarge;
+        var entry = listed;
+        if (listed.kind == .unknown) entry.kind = seam.kindOf(self.io, entry.dir, entry.basename, listed.kind) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.FileNotFound, error.SymLinkLoop => continue,
+            else => return self.miss(try std.Io.Dir.path.join(a, &.{ root_path, entry.path })),
+        };
         if (entry.kind == .directory and holdsSource(entry.basename)) {
             walker.enter(self.io, entry) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,

@@ -88,7 +88,10 @@ fn below(io: std.Io, dir: []const u8, depth: u8) bool {
     var entries = opened.iterate();
     var listed: usize = 0;
     while (entries.next(io) catch return false) |entry| {
-        if (entry.kind != .directory or entry.name[0] == '.' or listed == max_listed) continue;
+        if (entry.name[0] == '.' or listed == max_listed) continue;
+        // glint-ignore: Z026 -- an entry that cannot be looked at is no directory to look in
+        const kind = input.kindOf(io, opened, entry.name, entry.kind) catch continue;
+        if (kind != .directory) continue;
         listed += 1;
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         // glint-ignore: Z026 -- a path past the longest is no package's

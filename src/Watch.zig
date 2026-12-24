@@ -195,13 +195,21 @@ const Held = struct {
         defer walker.deinit();
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         while (true) {
-            const entry = walker.next(io) catch |err| switch (err) {
+            var entry = walker.next(io) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
                 else => {
                     log.warn("a directory in {s} was not read to its end: {t}", .{ root, err });
                     continue;
                 },
             } orelse return;
+            entry.kind = input.kindOf(io, entry.dir, entry.basename, entry.kind) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                error.FileNotFound, error.SymLinkLoop => continue, // A link to nothing.
+                else => {
+                    log.warn("{s}/{s} is not watched: {t}", .{ root, entry.path, err });
+                    continue;
+                },
+            };
             switch (entry.kind) {
                 .directory => if (!isIgnored(entry.basename)) walker.enter(io, entry) catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled => |halt| return halt,
@@ -609,6 +617,31 @@ test "a question names the .zig files a command changed, at once, and a drain ta
     try tmp.dir.deleteFile(io, "src/b.zig");
     try std.testing.expectEqual(@as(usize, 0), (try w.answer(io, a, .{ .changes = root })).changed.len);
     try std.testing.expectEqual(@as(usize, 1), w.held.aegis_data.files.count());
+}
+
+test "a linked .zig file is held as the file it is, and a linked directory is not entered" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.Io.Dir.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "tree" });
+    try tmp.dir.createDirPath(io, "tree");
+    try tmp.dir.createDirPath(io, "aside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "aside/a.zig", .data = "const x = 1;\n" });
+    try tmp.dir.symLink(io, "../aside/a.zig", "tree/a.zig", .{});
+    try tmp.dir.symLink(io, "../aside", "tree/aside", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "nothing.zig", "tree/none.zig", .{});
+    var w: Watch = try .init(gpa, io, root, .poll);
+    defer w.deinit(io);
+    try std.testing.expectEqual(@as(usize, 1), w.held.aegis_data.files.count());
+    try tmp.dir.writeFile(io, .{ .sub_path = "aside/a.zig", .data = "const x = 22;\n" });
+    const changed = (try w.answer(io, a, .{ .changes = root })).changed;
+    try std.testing.expectEqual(@as(usize, 1), changed.len);
+    try std.testing.expectEqualStrings(try std.Io.Dir.path.join(a, &.{ root, "a.zig" }), changed[0]);
 }
 
 test "a directory a question comes from is watched from then on, new files in it too" {

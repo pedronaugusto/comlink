@@ -42,6 +42,17 @@ pub fn build(io: std.Io, stdout: std.Io.File, buffer: []u8) std.Io.File.Reader {
     return stdout.readerStreaming(io, buffer);
 }
 
+/// What the entry `name` of `dir` is, which its listing gave as `listed`: a link to a file is the
+/// file it is, one to a directory stays a link, which no walk follows, and one a file system lists
+/// with no kind (some network and FUSE mounts) is looked at. `error.FileNotFound` for a link to
+/// nothing.
+pub fn kindOf(io: std.Io, dir: std.Io.Dir, name: []const u8, listed: std.Io.File.Kind) std.Io.Dir.StatFileError!std.Io.File.Kind {
+    const kind = if (listed == .unknown) (try dir.statFile(io, name, .{ .follow_symlinks = false })).kind else listed;
+    if (kind != .sym_link) return kind;
+    const target = (try dir.statFile(io, name, .{})).kind;
+    return if (target == .directory) .sym_link else target;
+}
+
 /// The files of the directory at `path` whose names end in `suffix`, each joined to `path`, in
 /// name order: a build's installed outputs (`compiling`). A directory not there has none.
 pub fn directoryFiles(io: std.Io, path: []const u8, a: std.mem.Allocator, suffix: []const u8) ![]const []const u8 {
@@ -53,7 +64,12 @@ pub fn directoryFiles(io: std.Io, path: []const u8, a: std.mem.Allocator, suffix
     var paths: std.ArrayList([]const u8) = .empty;
     var entries = dir.iterate();
     while (try entries.next(io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, suffix)) continue;
+        if (!std.mem.endsWith(u8, entry.name, suffix)) continue;
+        const kind = kindOf(io, dir, entry.name, entry.kind) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (kind != .file) continue;
         try paths.append(a, try std.Io.Dir.path.join(a, &.{ path, entry.name }));
     }
     std.mem.sort([]const u8, paths.items, {}, struct {
@@ -62,4 +78,27 @@ pub fn directoryFiles(io: std.Io, path: []const u8, a: std.mem.Allocator, suffix
         }
     }.lessThan);
     return paths.items;
+}
+
+test "an entry is what it is where its listing does not say, and a link to a directory stays a link" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest; // A link there takes a privilege.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "" });
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.symLink(io, "a.zig", "file", .{});
+    try tmp.dir.symLink(io, "src", "directory", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "none", "nothing", .{});
+    const cases = [_]struct { []const u8, std.Io.File.Kind, std.Io.File.Kind }{
+        .{ "a.zig", .file, .file },
+        .{ "src", .directory, .directory },
+        .{ "file", .sym_link, .file },
+        .{ "directory", .sym_link, .sym_link },
+    };
+    for (cases) |case| {
+        const name, const listed, const kind = case;
+        for ([_]std.Io.File.Kind{ listed, .unknown }) |as| try std.testing.expectEqual(kind, try kindOf(io, tmp.dir, name, as));
+    }
+    try std.testing.expectError(error.FileNotFound, kindOf(io, tmp.dir, "nothing", .sym_link));
 }
