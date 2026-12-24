@@ -46,7 +46,8 @@ pub const File = struct {
     /// `gpa`: another program wrote the file since, or comlink cannot take the text. What its next
     /// edit is counted in.
     given: ?[]const u8 = null,
-    /// Whether comlink cannot take the document's newest text (`lose`): it has none to answer from.
+    /// Whether comlink cannot take the newest text an editor or a build gave the file (`lose`): it has
+    /// none to answer from.
     lost: bool = false,
 };
 
@@ -325,6 +326,19 @@ pub fn update(self: *Workspace, id: FileId, text: []const u8) UpdateError!void {
     owner.lost = false;
 }
 
+/// `update`, with a text no editor gave: false where comlink cannot take it, which leaves the file
+/// with none, as an answer from the one before would be about another.
+pub fn replace(self: *Workspace, id: FileId, text: []const u8) UpdateError!bool {
+    self.update(id, text) catch |err| switch (err) {
+        error.SourceTooLarge, error.SourceTooComplex, error.InvalidIdentifier => {
+            self.lose(id);
+            return false;
+        },
+        else => |other| return other,
+    };
+    return true;
+}
+
 /// The editor's `text` of the open document `id`, at `version`: one with edits not saved, until
 /// `savedAs`, or until a question finds the file on disk holds the same (`begin`). A text comlink
 /// cannot take leaves the document with nothing to answer from, and the text its next edit is
@@ -421,8 +435,8 @@ pub fn apart(self: *Workspace, id: FileId) bool {
     return self.record(id).given != null;
 }
 
-/// Lets go of the text of an open document whose newest one comlink cannot take: an answer from the
-/// text before would be about another.
+/// Lets go of the text of a file an editor or a build gives where comlink cannot take its newest: an
+/// answer from the text before would be about another.
 fn lose(self: *Workspace, id: FileId) void {
     const owner = self.record(id);
     self.retire(owner);
@@ -450,10 +464,7 @@ fn follow(self: *Workspace, id: FileId) ReadError!void {
     const before: ?[]const u8 = if (self.current(id)) |generation| generation.parse.source else null;
     if (before == null or !std.mem.eql(u8, before.?, bytes)) {
         if (owner.given == null) owner.given = try self.gpa.dupe(u8, before orelse return);
-        self.update(id, bytes) catch |err| switch (err) {
-            error.SourceTooLarge, error.SourceTooComplex, error.InvalidIdentifier => self.lose(id),
-            else => |other| return other,
-        };
+        _ = try self.replace(id, bytes);
     }
     const now = self.record(id);
     now.disk = stamp;

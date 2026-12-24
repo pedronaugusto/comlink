@@ -414,11 +414,19 @@ fn refresh(self: *Server) !void {
 }
 
 /// Takes the build's modules: each import name resolves through them from here on, and the
-/// project's own files are read so each knows its module.
-fn takeConfiguration(self: *Server, a: std.mem.Allocator, result: anyerror!configured.Configured) !void {
+/// project's own files are read so each knows its module. A build that gave none to take is said in
+/// the log and is no failure of the caller's, which may be in the middle of a document's edit.
+fn takeConfiguration(self: *Server, a: std.mem.Allocator, result: anyerror!configured.Configured) (std.mem.Allocator.Error || std.Io.Cancelable)!void {
     var taken = result catch |err|
         return log.warn("the build did not configure ({s}): imports of its modules stay as they last resolved", .{@errorName(err)});
     defer taken.deinit();
+    self.takeModules(a, &taken) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |halt| return halt,
+        else => log.warn("the build's modules could not all be taken ({s}): some imports of them resolve to nothing", .{@errorName(err)}),
+    };
+}
+
+fn takeModules(self: *Server, a: std.mem.Allocator, taken: *const configured.Configured) !void {
     const modules = try a.alloc(Workspace.Module, taken.modules.len);
     for (modules, taken.modules) |*module, given| {
         const bindings = try a.alloc(Workspace.Module.Binding, given.imports.len);
@@ -428,7 +436,8 @@ fn takeConfiguration(self: *Server, a: std.mem.Allocator, result: anyerror!confi
     try self.workspace.configure(modules);
     // A generated root (an options step's file) is its text, never read from disk.
     for (taken.modules) |given| if (given.contents) |contents| {
-        try self.workspace.update(try self.workspace.file(given.root.?), contents);
+        if (try self.workspace.replace(try self.workspace.file(given.root.?), contents)) continue;
+        log.warn("{s}, which the build generates, is past what comlink parses: nothing in it is answered about", .{given.root.?});
     };
     try self.workspace.indexProject(self.root orelse return);
 }
@@ -1847,6 +1856,53 @@ test "a change that cannot be read leaves the document without a text, said so, 
     try harness.send(change ++ "4},\"contentChanges\":[{\"text\":\"const w = 1;\\n\"}]}}");
     try harness.expect(&.{diagnosed ++ "4,\"diagnostics\":[]}}"});
     try std.testing.expectEqualStrings("const w = 1;\n", harness.server.workspace.current(file).?.parse.source);
+}
+
+/// A build's one module, generated whole as `contents`, as `configured.read` gives it.
+fn generatedModule(contents: []const u8) !configured.Configured {
+    var arena: std.heap.ArenaAllocator = .init(Harness.gpa);
+    errdefer arena.deinit();
+    const Module = @typeInfo(@FieldType(configured.Configured, "modules")).pointer.child;
+    const modules = try arena.allocator().alloc(Module, 1);
+    modules[0] = .{ .root = "/w/generated/table.zig", .imports = &.{}, .contents = contents };
+    return .{ .arena = arena, .modules = modules };
+}
+
+/// A text Zig takes and glint's limits refuse: a chain of more operands than one expression may have.
+fn pastLimits(a: std.mem.Allocator) ![]const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(a, "pub const x = 1");
+    for (0..600) |_| try text.appendSlice(a, " + 1");
+    try text.appendSlice(a, ";\n");
+    return text.items;
+}
+
+test "a generated module past glint's limits is left unread, and the session goes on" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    harness.server.configuring = try Harness.io.concurrent(struct {
+        fn done() void {}
+    }.done, .{});
+    const a = harness.arena.allocator();
+    _ = try harness.server.step(a, .{ .configured = try generatedModule(try pastLimits(a)) });
+    const generated = (try harness.server.workspace.find("/w/generated/table.zig")).?;
+    try std.testing.expect(harness.server.workspace.current(generated) == null);
+    try harness.define("1");
+    try harness.take();
+    try harness.expect(&.{answer_1});
+}
+
+test "an edit applies whatever becomes of the build's modules taken before it" {
+    var harness: Harness = undefined;
+    try harness.init(true);
+    defer harness.deinit();
+    try harness.define("1");
+    harness.server.held = try generatedModule(try pastLimits(harness.arena.allocator()));
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\",\"version\":2},\"contentChanges\":[{\"text\":\"const z = 1;\\n\"}]}}");
+    try std.testing.expect(harness.server.held == null);
+    const file = (try harness.server.workspace.find("/w/a.zig")).?;
+    try std.testing.expectEqualStrings("const z = 1;\n", harness.server.workspace.current(file).?.parse.source);
 }
 
 test "a cancelled query is answered RequestCancelled: a waiting one at once, the running one at its next cancellation point" {
