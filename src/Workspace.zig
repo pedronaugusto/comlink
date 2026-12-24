@@ -336,6 +336,18 @@ pub fn give(self: *Workspace, id: FileId, text: []const u8, version: i32) Update
     return self.take(id, text);
 }
 
+/// Notes that the editor gave the open document `id` a text comlink could not read, at `version`
+/// where that was read: the document has none, nor one its next edit could be counted in, until it
+/// is given whole.
+pub fn giveUnread(self: *Workspace, id: FileId, version: ?i32) void {
+    const owner = self.record(id);
+    owner.version = version orelse owner.version orelse 0;
+    owner.edited = true;
+    if (owner.given) |old| self.gpa.free(old);
+    owner.given = null;
+    self.lose(id);
+}
+
 /// Makes the editor's `text` the document's current generation, or, where comlink cannot take it,
 /// keeps it as the text given.
 fn take(self: *Workspace, id: FileId, text: []const u8) UpdateError!void {
@@ -397,7 +409,8 @@ pub fn savedAs(self: *Workspace, id: FileId) ReadError!void {
 }
 
 /// The text the editor holds of the open document `id`, which its edits are counted in, whether
-/// comlink could take it or not; null for a document not open.
+/// comlink could take it or not; null for a document not open, and for one whose text could not be
+/// read (`giveUnread`).
 pub fn textGiven(self: *Workspace, id: FileId) ?[]const u8 {
     return self.record(id).given orelse (self.current(id) orelse return null).parse.source;
 }

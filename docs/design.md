@@ -313,12 +313,16 @@ comlink doesn't write (another server's) is passed over.
 
 - **Framing and JSON:** the base protocol's framing (`Content-Length`) is comlink's, a few
   lines. Every message body is strand's. Requests and replies are typed Zig structs, read with
-  `strand.json.parseLeaky` (unknown fields ignored, limits on) and written with
-  `strand.json.write`. A request's `id` and a reply's `params` pass through as
+  `protocol.read` and written with `protocol.write`. Members comlink doesn't know are passed
+  over, and what is no Unicode is read as U+FFFD: an editor sends half a surrogate pair where an
+  edit cuts one, and refusing it would leave the two texts apart. `rpc.max_body` (64 MiB) alone
+  bounds a message: strand's limits are raised to its length. A request's `id` passes through as
   `strand.json.Raw`.
 - **Positions** are counted in UTF-8 where the editor offers it (3.17's
   `positionEncodings`), else in UTF-16. They are converted at the edge.
-- **Document sync** is incremental: change ranges apply to a new generation's buffer.
+- **Document sync** is incremental: change ranges apply to a new generation's buffer. A change
+  that can't be read leaves the document with no text, and says so in its diagnostics, until the
+  editor gives it whole: the edits after it are counted in a text comlink never had.
 - **Lifecycle:**
   - before `initialize`, every request is refused (-32002);
   - after `shutdown`, every request but `exit` is refused;

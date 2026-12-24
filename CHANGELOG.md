@@ -27,6 +27,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   first question from a directory not watched before, and `Watch` no `root`. The two ends are one
   version's: end a session's watcher with the session, or its hooks say it did not run.
 - `Workspace.callees` takes a null byte for the calls in no declaration of a file.
+- `protocol.accept` is gone: `protocol.read` reads a message, `protocol.readExact` a value written
+  back as it came, and `protocol.write` writes one.
 - `Workspace.opened` takes no allocator, `Workspace.savedAs` fails as a read does, and
   `Workspace.textGiven` gives a text comlink could not take, where it gave null.
 
@@ -45,6 +47,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- An edit whose text holds half a surrogate pair (half of an emoji deleted) is taken, the half read
+  as U+FFFD. It was dropped unsaid, and every edit after it landed in the text before.
+- A document whose change cannot be read is said to have no text, and answers nothing until the
+  editor gives it whole. Its old text stayed, and the next edits were counted in it.
+- A message is read and written up to 64 MiB, so a document past 8 MiB is opened and changed as any
+  other is. It was dropped with nothing said of it.
 - A request whose `id`, or a code action whose diagnostic, is an object of hundreds of names is
   answered. The server ran out of the memory it kept for writing one.
 - What was shown as wrong in a `glint.json` goes when the file is deleted. It stayed on it until

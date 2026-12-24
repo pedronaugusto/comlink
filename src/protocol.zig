@@ -3,6 +3,7 @@
 const std = @import("std");
 const strand = @import("strand");
 const position = @import("position.zig");
+const rpc = @import("rpc.zig");
 
 pub const Position = position.Position;
 pub const Range = position.Range;
@@ -93,6 +94,11 @@ pub const DidChangeParams = struct {
     contentChanges: []const Change,
     /// A range's text replaces it; a change without one is the whole document.
     pub const Change = struct { range: ?Range = null, text: []const u8 };
+};
+
+/// What a document's notification says where the rest of it cannot be read.
+pub const DocumentNamed = struct {
+    textDocument: struct { uri: []const u8, version: ?i32 = null },
 };
 
 pub const DidCloseParams = struct { textDocument: TextDocumentIdentifier };
@@ -303,22 +309,52 @@ pub const PublishDiagnosticsParams = struct {
 /// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
 const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
 
-/// What strand accepts in every body: an editor sends members comlink never reads.
-pub const accept: strand.json.ParseOptions = .{ .ignore_unknown_fields = true };
+/// `bytes`, a message's body or a value in one, as a `T`, its strings in `bytes` or on `a`. A member
+/// comlink does not read is passed over. A byte or an escape that is no Unicode is read as U+FFFD:
+/// an editor cuts a surrogate pair in two where an edit does, and U+FFFD is one UTF-16 unit as the
+/// half is, so the positions after it stay the editor's. `rpc.max_body` alone bounds a message:
+/// strand's limits are raised to what one of this length needs.
+pub fn read(comptime T: type, a: std.mem.Allocator, bytes: []const u8) strand.json.ParseError(T)!T {
+    return strand.json.parseLeaky(T, a, bytes, .{ .ignore_unknown_fields = true, .invalid_unicode = .replace, .limits = .sized(bytes.len) });
+}
+
+/// `read`, for a value written back as it came: one that is no Unicode is refused, as strand writes
+/// none.
+pub fn readExact(comptime T: type, a: std.mem.Allocator, bytes: []const u8) strand.json.ParseError(T)!T {
+    return strand.json.parseLeaky(T, a, bytes, .{ .ignore_unknown_fields = true, .limits = .sized(bytes.len) });
+}
+
+/// Writes `message` to `out` as JSON, as long as a message read may be (`rpc.max_body`). `gpa` holds
+/// what strand keeps while it writes.
+pub fn write(out: *std.Io.Writer, gpa: std.mem.Allocator, message: anytype) strand.json.WriteError(@TypeOf(message))!void {
+    return strand.json.write(out, message, .{ .gpa = gpa, .limits = .sized(rpc.max_body) });
+}
 
 test "an envelope reads a request, a notification and a reply, each member it lacks at its default" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const request = try strand.json.parseLeaky(Envelope, a, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\"}", accept);
+    const request = try read(Envelope, a, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"shutdown\"}");
     try std.testing.expectEqualStrings("7", request.id.?.bytes);
     try std.testing.expectEqualStrings("shutdown", request.method.?);
     try std.testing.expectEqualStrings("null", request.params.bytes);
-    const notification = try strand.json.parseLeaky(Envelope, a, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{\"x\":[1]}}", accept);
+    const notification = try read(Envelope, a, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{\"x\":[1]}}");
     try std.testing.expect(notification.id == null);
     try std.testing.expectEqualStrings("{\"x\":[1]}", notification.params.bytes);
-    const reply = try strand.json.parseLeaky(Envelope, a, "{\"id\":\"a\",\"result\":null}", accept);
+    const reply = try read(Envelope, a, "{\"id\":\"a\",\"result\":null}");
     try std.testing.expect(reply.method == null);
+}
+
+test "a message is written however long, up to what a message read may be" {
+    const gpa = std.testing.allocator;
+    const long = try gpa.alloc(u8, 17 << 20);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    var buffer: [4096]u8 = undefined;
+    var out: std.Io.Writer.Discarding = .init(&buffer);
+    const start: Position = .{ .line = 0, .character = 0 };
+    try write(&out.writer, gpa, TextEdit{ .range = .{ .start = start, .end = start }, .newText = long });
+    try std.testing.expect(out.fullCount() > long.len);
 }
 
 test "a location carries writtenType only when a written type gave it" {
