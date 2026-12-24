@@ -146,6 +146,9 @@ std_root: ?Name = null,
 /// The configured build's modules, replaced whole when the build is read again.
 modules: []const Module = &.{},
 modules_arena: std.heap.ArenaAllocator,
+/// The files read before anything of a module imported them, now in one: their imports are resolved
+/// again before the workspace is asked anything (`resolveJoined`).
+joined: std.ArrayList(FileId) = .empty,
 /// The package's compiled roots (`compiling`), the caller's: a query reads its types from them
 /// first. Empty: the types are the ones the source writes.
 compiled: []const *const glint.Compiled = &.{},
@@ -214,6 +217,7 @@ pub fn deinit(self: *Workspace) void {
     self.names_region.deinit();
     self.modules_arena.deinit();
     self.stale.deinit(self.gpa);
+    self.joined.deinit(self.gpa);
     self.whole.deinit(self.gpa);
     self.* = undefined;
 }
@@ -296,6 +300,11 @@ pub const UpdateError = std.mem.Allocator.Error || aegis.Region.Error || Names.I
 /// and its tables in one region of their own. Nothing still reads the old generation (the
 /// caller's to promise).
 pub fn update(self: *Workspace, id: FileId, text: []const u8) UpdateError!void {
+    try self.generate(id, text);
+    try self.resolveJoined();
+}
+
+fn generate(self: *Workspace, id: FileId, text: []const u8) UpdateError!void {
     // A generation's parse, model and tables grow in a bump region, so a reservation of some
     // multiple of the text holds them; address space is not memory.
     var generation: Generation = .{ .region = try aegis.Region.reserve(.init(64 * 1024 * 1024 + 96 * text.len)), .parse = undefined, .imports = &.{} };
@@ -838,9 +847,7 @@ pub fn resolve(self: *Workspace, from: FileId, spelling: []const u8) (Names.Inte
         defer self.gpa.free(joined);
         const target = try self.file(joined);
         // A file reached by a relative import is its importer's module's.
-        const module = self.record(from).module;
-        const reached = self.record(target);
-        if (reached.module == null) reached.module = module;
+        try self.join(target, self.record(from).module orelse return target);
         return target;
     }
     if (std.mem.eql(u8, spelling, "std")) {
@@ -852,11 +859,24 @@ pub fn resolve(self: *Workspace, from: FileId, spelling: []const u8) (Names.Inte
         if (!std.mem.eql(u8, binding.name, spelling)) continue;
         const root = self.modules[binding.module].root orelse return null;
         const target = try self.file(self.names.get(root));
-        const reached = self.record(target);
-        if (reached.module == null) reached.module = binding.module;
+        try self.join(target, binding.module);
         return target;
     }
     return null;
+}
+
+/// Gives the file `module`, where it is in none. One read while nothing of a module imported it has
+/// its imports resolved again (`resolveJoined`): a module's names reach nothing without one.
+fn join(self: *Workspace, id: FileId, module: u32) std.mem.Allocator.Error!void {
+    const reached = self.record(id);
+    if (reached.module != null) return;
+    if (reached.current != null) try self.joined.append(self.gpa, id);
+    reached.module = module;
+}
+
+/// Resolves the imports of the files read before their module was known, and so of those they reach.
+fn resolveJoined(self: *Workspace) (Names.InternError || Files.InsertError)!void {
+    while (self.joined.pop()) |id| try self.resolveAgain(id);
 }
 
 /// Takes the build's module table, each root's file given its module, replacing the one before.
@@ -876,6 +896,7 @@ pub fn configure(self: *Workspace, modules: []const Module) (std.mem.Allocator.E
     // place in the table before: none until `indexProject` reaches it again.
     var known = self.paths.valueIterator();
     while (known.next()) |id| self.record(id.*).module = null;
+    self.joined.clearRetainingCapacity();
     for (roots, 0..) |root, index| self.record(root orelse continue).module = @intCast(index); // safe: a build's modules are counted in u32
     self.modules_arena.deinit();
     self.modules_arena = arena;
@@ -920,12 +941,15 @@ pub fn indexProject(self: *Workspace, given_root: []const u8) ReadError!void {
             if (!(try seen.getOrPut(self.gpa, target)).found_existing) try pending.append(self.gpa, target);
         }
     }
+    // Each file reached so far resolved its imports after it had its module.
+    self.joined.clearRetainingCapacity();
     // Listed first: resolving an import may add a path.
     var rest: std.ArrayList(FileId) = .empty;
     defer rest.deinit(self.gpa);
     var each = self.paths.valueIterator();
     while (each.next()) |id| if (!seen.contains(id.*)) try rest.append(self.gpa, id.*);
     for (rest.items) |id| try self.resolveAgain(id);
+    try self.resolveJoined();
 }
 
 /// Whether `file_path` is the project's own: under its root, outside the copies of its

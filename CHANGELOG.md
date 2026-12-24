@@ -56,6 +56,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A module the build generates with a text past glint's limits (an expression of more than a
   thousand operands, a file past 16 MiB) is left unread, said in the log. It ended the server at
   every start, or dropped the edit that came while the build was read.
+- A file opened or read before anything imports it reaches its build's modules once a file of one
+  does: a definition through them is found, and a rename of what they declare is not refused for
+  it. It reached none until it was edited or a build file was saved.
 - A request whose `id`, or a code action whose diagnostic, is an object of hundreds of names is
   answered. The server ran out of the memory it kept for writing one.
 - What was shown as wrong in a `glint.json` goes when the file is deleted. It stayed on it until

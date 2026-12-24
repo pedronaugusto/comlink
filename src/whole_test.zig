@@ -468,6 +468,32 @@ test "a build read again gives every file its module anew, a dependency's among 
     try t.expectEqual(try package.id("src/first.zig"), (try workspace.definition(a, inner, one_in_inner)).?.file);
 }
 
+test "a file read before anything imports it reaches its module's imports once something does, and so do those it imports" {
+    var package: Package = undefined;
+    try package.init(&.{
+        .{ "src/main.zig", "pub const none = 0;\n" },
+        .{ "src/dep.zig", "pub const one = 1;\n" },
+        .{ "src/new.zig", "const dep = @import(\"dep\");\nconst deeper = @import(\"deep/er.zig\");\npub const y = dep.one;\n" },
+        .{ "src/deep/er.zig", "const dep = @import(\"dep\");\npub const z = dep.one;\n" },
+    });
+    defer package.deinit();
+    const a = package.arena.allocator();
+    const workspace = &package.workspace;
+    const names = &workspace.names;
+    try workspace.configure(&.{
+        .{ .root = try names.intern(workspace.path(try package.id("src/main.zig"))), .imports = &.{.{ .name = "dep", .module = 1 }} },
+        .{ .root = try names.intern(workspace.path(try package.id("src/dep.zig"))), .imports = &.{} },
+    });
+    try workspace.indexProject(package.root);
+    const deeper, const one_in_deeper = try package.place("src/deep/er.zig", "one");
+    const new, const one = try package.place("src/new.zig", "one");
+    try t.expect(try workspace.definition(a, new, one) == null);
+    try workspace.update(try package.id("src/main.zig"), "pub const new = @import(\"new.zig\");\n");
+    const dep = try package.id("src/dep.zig");
+    try t.expectEqual(dep, (try workspace.definition(a, new, one)).?.file);
+    try t.expectEqual(dep, (try workspace.definition(a, deeper, one_in_deeper)).?.file);
+}
+
 test "a save over what another program wrote is the document's text again" {
     var package: Package = undefined;
     try package.init(&.{});
