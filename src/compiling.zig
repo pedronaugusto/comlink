@@ -104,9 +104,10 @@ pub const Prefix = struct {
 /// A save told to the session: a queue of one holds as many as came while a build ran.
 pub const Saved = enum(u8) { saved };
 
-/// The most of a build's standard output and error kept: what it wrote last is logged when it
-/// fails, and its configuration's path is read from its output.
-const max_output: aegis.units.Bytes(usize) = .fromRaw(64 * 1024);
+/// The most of a build's standard output and error kept, the end of each: what it wrote last, the
+/// step that failed and the summary, is logged when it fails, and its configuration's path is read
+/// from its output.
+const max_output = 64 * 1024;
 
 /// The lists of a manifest that name what the package is developed with, which bay reads and Zig
 /// does not: `.dev_dependencies`, the libraries its tests compile against, and `.tools`, the
@@ -225,9 +226,10 @@ const Session = struct {
             .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .pipe } },
         });
         defer child.deinit(s.io);
-        var ran: Ran = .{ .stdout = .init(s.gpa), .stderr = .init(s.gpa), .ended = undefined };
+        var ran: Ran = try .init(s.gpa);
         errdefer ran.deinit();
-        ran.ended = child.exchangeInto(s.io, "", .{ .stdout = &ran.stdout.writer, .stderr = &ran.stderr.writer }, .{ .max_bytes = max_output }) catch |err| {
+        // Each writer keeps the end of its stream, so none of it is dropped before them.
+        ran.ended = child.exchangeInto(s.io, "", .{ .stdout = &ran.stdout.writer, .stderr = &ran.stderr.writer }, .{ .max_bytes = .fromRaw(std.math.maxInt(usize)) }) catch |err| {
             if (err == error.Canceled) ran.tell("the compiled roots' build was cancelled", .{});
             return err;
         };
@@ -267,10 +269,16 @@ const Session = struct {
 
 /// One run of the build: what it wrote, and how it ended.
 const Ran = struct {
-    stdout: std.Io.Writer.Allocating,
-    stderr: std.Io.Writer.Allocating,
-    ended: conduit.Child.Ended,
+    stdout: Tail,
+    stderr: Tail,
+    ended: conduit.Child.Ended = undefined,
     succeeded: bool = false,
+
+    fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Ran {
+        var stdout: Tail = try .init(gpa);
+        errdefer stdout.deinit();
+        return .{ .stdout = stdout, .stderr = try .init(gpa) };
+    }
 
     fn deinit(ran: *Ran) void {
         ran.stdout.deinit();
@@ -282,11 +290,60 @@ const Ran = struct {
         return .{ .term = ran.ended.term };
     }
 
-    /// Logs `why` and what the build wrote to stderr: the end of it, where it wrote more than
-    /// is kept.
+    /// Logs `why` and what the build wrote to stderr: the end of it, said to be, where it wrote
+    /// more than is kept.
     fn tell(ran: *Ran, comptime why: []const u8, args: anytype) void {
-        const said = ran.stderr.written();
-        log.warn(why ++ "; the build wrote:\n{s}", args ++ .{said});
+        log.warn(why ++ "; {s}:\n{s}", args ++ .{ if (ran.stderr.cut()) "the build wrote more, and last" else "the build wrote", ran.stderr.written() });
+    }
+};
+
+/// A writer that keeps the last `max_output` bytes written to it.
+const Tail = struct {
+    gpa: std.mem.Allocator,
+    writer: std.Io.Writer,
+    /// The bytes kept, a ring: the one written `n`th is at `n` past whole turns.
+    held: []u8,
+    count: u64 = 0,
+
+    fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Tail {
+        // Unbuffered: every write reaches `drain`.
+        return .{ .gpa = gpa, .writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} }, .held = try gpa.alloc(u8, max_output) };
+    }
+
+    fn deinit(tail: *Tail) void {
+        tail.gpa.free(tail.held);
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const tail: *Tail = @alignCast(@fieldParentPtr("writer", w));
+        const before = tail.count;
+        for (data[0 .. data.len - 1]) |bytes| tail.keep(bytes);
+        for (0..splat) |_| tail.keep(data[data.len - 1]);
+        return @intCast(tail.count - before); // safe: what `data` holds is counted in usize
+    }
+
+    fn keep(tail: *Tail, bytes: []const u8) void {
+        const last = bytes[bytes.len -| tail.held.len..];
+        tail.count += bytes.len - last.len;
+        const at: usize = @intCast(tail.count % tail.held.len);
+        const first = @min(last.len, tail.held.len - at);
+        @memcpy(tail.held[at..][0..first], last[0..first]);
+        @memcpy(tail.held[0 .. last.len - first], last[first..]);
+        tail.count += last.len;
+    }
+
+    /// Whether more was written than is kept.
+    fn cut(tail: *const Tail) bool {
+        return tail.count > tail.held.len;
+    }
+
+    /// What is kept, in the order it was written.
+    fn written(tail: *Tail) []const u8 {
+        if (!tail.cut()) return tail.held[0..@intCast(tail.count)];
+        std.mem.rotate(u8, tail.held, @intCast(tail.count % tail.held.len));
+        // The ring starts at a whole turn now.
+        tail.count = 2 * @as(u64, tail.held.len);
+        return tail.held;
     }
 };
 
@@ -347,6 +404,24 @@ test "two sessions on one project have a prefix each, and one that ended leaves 
     const third: Prefix = try .take(io, a, directory);
     defer third.release(io);
     try std.testing.expectEqualStrings(first.path, third.path);
+}
+
+test "of what a build wrote, the end is kept" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest; // The build is a shell script.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    const script = "head -c 100000 /dev/zero | tr '\\0' x >&2; echo LAST LINE >&2; exit 1";
+    const session: Session = .{ .gpa = std.testing.allocator, .io = io, .options = .{ .argv = &.{ "/bin/sh", "-c", script }, .root = root, .prefix = root, .cache = root } };
+    var ran = try session.runBuild(&.{});
+    defer ran.deinit();
+    try std.testing.expect(!ran.succeeded);
+    try std.testing.expect(ran.stderr.cut());
+    try std.testing.expectEqual(max_output, ran.stderr.written().len);
+    try std.testing.expectStringEndsWith(ran.stderr.written(), "xLAST LINE\n");
+    try std.testing.expectEqualStrings("", ran.stdout.written());
 }
 
 test "a build that left no roots to read is no compilation" {

@@ -36,7 +36,7 @@ const Cli = struct {
         .about = "A language server for Zig, on stdin and stdout",
         .options = .{
             .zig = .{ .value_name = "PROGRAM", .help = "The Zig whose standard library `std` names" },
-            .bay = .{ .value_name = "PROGRAM", .help = "The bay that builds a package with development dependencies or tools, for its compiled roots" },
+            .bay = .{ .value_name = "PROGRAM", .help = "The bay that builds a package with development dependencies or tools, for its modules and compiled roots" },
         },
     };
 };

@@ -63,6 +63,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it. It reached none until it was edited or a build file was saved.
 - The build that names its modules ends with the read of them: one still configuring when the editor
   closed ran on, and each save of a `build.zig` that does not compile left a dead process behind.
+- The log of a compiled roots' build that failed has the end of what it wrote, where the step that
+  failed is named, and says where there was more. It had the first 64 KiB.
 - A request whose `id`, or a code action whose diagnostic, is an object of hundreds of names is
   answered. The server ran out of the memory it kept for writing one.
 - What was shown as wrong in a `glint.json` goes when the file is deleted. It stayed on it until
