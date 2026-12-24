@@ -127,14 +127,30 @@ watcher: lookout.Watcher,
 /// What the poll and the questions share.
 held: aegis.BlockingGuarded(Held),
 
+/// A directory watched, both ways it is spelled: they differ where a link leads to it.
+const Root = struct {
+    /// As the session gave it: how an answer spells what is in it.
+    given: []const u8,
+    /// With no link in it, as the system's events spell it.
+    real: []const u8,
+};
+
+/// The directory at `path` with no link in its spelling, as lookout spells one.
+fn resolved(io: std.Io, path: []const u8, buffer: []u8) ![]const u8 {
+    var dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+    defer dir.close(io);
+    return buffer[0..try dir.realPath(io, buffer)];
+}
+
 const Held = struct {
-    /// Each `.zig` file held, by absolute path (in `names`), with its stamp.
+    /// Each `.zig` file held, by absolute path (in `names`), with its stamp. The path is its
+    /// root's `real` and what is below it, whichever way it was heard of: a file is held once.
     files: std.array_hash_map.String(?Stamp) = .empty,
     /// The paths of `files`, of files since let go, and of the roots: a few hundred bytes a file.
     names: std.heap.ArenaAllocator,
     /// The directories watched, none in one before it.
-    roots: std.ArrayList([]const u8) = .empty,
-    /// Those of `roots` the poll task has yet to hand to the system's watch.
+    roots: std.ArrayList(Root) = .empty,
+    /// The `real` of those of `roots` the poll task has yet to hand to the system's watch.
     joining: std.ArrayList([]const u8) = .empty,
     /// The system's events overflowed: the next question walks the tree again for new files.
     rescan: bool = false,
@@ -152,18 +168,26 @@ const Held = struct {
         try h.files.put(gpa, try h.names.allocator().dupe(u8, path), stamp);
     }
 
-    /// The root `path` is in, or is; null for one of no tree watched.
-    fn rootOf(h: *const Held, path: []const u8) ?[]const u8 {
-        for (h.roots.items) |root| if (std.mem.eql(u8, root, path) or within(root, path)) return root;
+    /// The root whose `real` the `path` is in, or is; null for one of no tree watched.
+    fn rootOf(h: *const Held, path: []const u8) ?Root {
+        for (h.roots.items) |root| if (std.mem.eql(u8, root.real, path) or within(root.real, path)) return root;
         return null;
     }
 
-    /// Watches the directory at `path` too, each `.zig` file in it held as it is now.
-    fn join(h: *Held, gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void {
-        const root = try h.names.allocator().dupe(u8, path);
-        try h.walk(gpa, io, root, true);
+    /// The path of the file held at `path`, in `a`, as the session spells its root.
+    fn spelled(h: *const Held, a: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error![]const u8 {
+        const root = h.rootOf(path) orelse return a.dupe(u8, path);
+        const below = path[std.mem.trimEnd(u8, root.real, "/").len..];
+        return std.mem.concat(a, u8, &.{ std.mem.trimEnd(u8, root.given, "/"), below });
+    }
+
+    /// Watches the directory at `given` too, whose `resolved` path is `real`, each `.zig` file in
+    /// it held as it is now.
+    fn join(h: *Held, gpa: std.mem.Allocator, io: std.Io, given: []const u8, real: []const u8) !void {
+        const root: Root = .{ .given = try h.names.allocator().dupe(u8, given), .real = try h.names.allocator().dupe(u8, real) };
+        try h.walk(gpa, io, root.real, true);
         try h.roots.ensureUnusedCapacity(gpa, 1);
-        try h.joining.append(gpa, root);
+        try h.joining.append(gpa, root.real);
         h.roots.appendAssumeCapacity(root);
     }
 
@@ -174,10 +198,19 @@ const Held = struct {
         h.names.deinit();
     }
 
-    /// Holds the `.zig` file at `path` as it is now, so the next question does not name it. A file
+    /// Holds the `.zig` file at `given` as it is now, so the next question does not name it. A file
     /// gone, or of no tree watched, is none to hold.
-    fn drain(h: *Held, gpa: std.mem.Allocator, io: std.Io, path: []const u8) !void {
-        if (!std.mem.endsWith(u8, path, ".zig") or skipped(h.rootOf(path) orelse return, path)) return;
+    fn drain(h: *Held, gpa: std.mem.Allocator, io: std.Io, given: []const u8) !void {
+        if (!std.mem.endsWith(u8, given, ".zig")) return;
+        var directory_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const in = resolved(io, std.Io.Dir.path.dirname(given) orelse return, &directory_buffer) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => return,
+        };
+        var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        // glint-ignore: Z026 -- a path past the system's longest is no file to check
+        const path = std.mem.print(&buffer, "{s}/{s}", .{ std.mem.trimEnd(u8, in, "/"), std.Io.Dir.path.basename(given) }) catch return;
+        if (skipped((h.rootOf(path) orelse return).real, path)) return;
         const now: Stamp = if (std.Io.Dir.cwd().statFile(io, path, .{})) |stat| .of(stat) else |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return,
@@ -217,7 +250,7 @@ const Held = struct {
                 },
                 .file => if (std.mem.endsWith(u8, entry.basename, ".zig")) {
                     // glint-ignore: Z026 -- a path past the system's longest is no file to check
-                    const path = std.mem.print(&buffer, "{s}/{s}", .{ root, entry.path }) catch continue;
+                    const path = std.mem.print(&buffer, "{s}/{s}", .{ std.mem.trimEnd(u8, root, "/"), entry.path }) catch continue;
                     // A file that cannot be looked at now is unstamped: named at the next question.
                     const stamp: ?Stamp = if (!seeding) null else if (entry.dir.statFile(io, entry.basename, .{})) |stat| .of(stat) else |_| null;
                     try h.hold(gpa, path, stamp);
@@ -232,10 +265,12 @@ const Held = struct {
 pub fn init(gpa: std.mem.Allocator, io: std.Io, root: []const u8, backend: lookout.Backend) !Watch {
     var watcher: lookout.Watcher = try .init(gpa, io, .{ .backend = backend, .latency = .zero, .poll_interval = scan.toIoDuration() });
     errdefer watcher.deinit(io);
-    _ = try watcher.add(io, root, scope);
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const real = try resolved(io, root, &buffer);
+    _ = try watcher.add(io, real, scope);
     var held: Held = .{ .names = .init(gpa) };
     errdefer held.deinit(gpa);
-    try held.join(gpa, io, root);
+    try held.join(gpa, io, root, real);
     held.joining.clearRetainingCapacity(); // Added above: a session's own directory has to be there.
     return .{ .gpa = gpa, .watcher = watcher, .held = .init(held) };
 }
@@ -269,7 +304,7 @@ pub fn poll(w: *Watch, io: std.Io, polling: *const aegis.Atomic(Polling)) !void 
         const held = guard.value();
         for (events) |event| switch (event.kind) {
             .overflow => held.rescan = true,
-            else => if (std.mem.endsWith(u8, event.path, ".zig") and !skipped(held.rootOf(event.path) orelse "", event.path)) try held.hold(w.gpa, event.path, null),
+            else => if (std.mem.endsWith(u8, event.path, ".zig") and !skipped(if (held.rootOf(event.path)) |root| root.real else "", event.path)) try held.hold(w.gpa, event.path, null),
         };
     }
 }
@@ -311,13 +346,18 @@ pub fn answer(w: *Watch, io: std.Io, a: std.mem.Allocator, request: Request) !An
     };
     if (held.rescan) {
         held.rescan = false;
-        for (held.roots.items) |root| held.walk(w.gpa, io, root, false) catch |err| switch (err) {
+        for (held.roots.items) |root| held.walk(w.gpa, io, root.real, false) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |halt| return halt,
-            else => log.warn("{s} was not looked at for new files: {t}", .{ root, err }),
+            else => log.warn("{s} was not looked at for new files: {t}", .{ root.given, err }),
         };
     }
-    const joins = from.len != 0 and held.rootOf(from) == null;
-    if (joins) held.join(w.gpa, io, from) catch |err| switch (err) {
+    var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const real = if (from.len == 0) from else resolved(io, from, &buffer) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => from, // Not there now: a directory of a tree watched, or none to join.
+    };
+    const joins = from.len != 0 and held.rootOf(real) == null;
+    if (joins) held.join(w.gpa, io, from, real) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |halt| return halt,
         else => log.warn("{s} is not watched: {t}", .{ from, err }),
     };
@@ -340,7 +380,7 @@ pub fn answer(w: *Watch, io: std.Io, a: std.mem.Allocator, request: Request) !An
         i += 1;
         if (stamp.*) |was| if (std.meta.eql(was, now)) continue;
         stamp.* = now;
-        try paths.append(a, try a.dupe(u8, path));
+        try paths.append(a, try held.spelled(a, path));
     }
     std.mem.sort([]const u8, paths.items, {}, struct {
         fn lessThan(_: void, left: []const u8, right: []const u8) bool {
@@ -617,6 +657,49 @@ test "a question names the .zig files a command changed, at once, and a drain ta
     try tmp.dir.deleteFile(io, "src/b.zig");
     try std.testing.expectEqual(@as(usize, 0), (try w.answer(io, a, .{ .changes = root })).changed.len);
     try std.testing.expectEqual(@as(usize, 1), w.held.aegis_data.files.count());
+}
+
+test "a tree reached through a link is held once, and named as the session spells it" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const top = try tmp.dir.realPathFileAlloc(io, ".", a);
+    try tmp.dir.createDirPath(io, "real/src");
+    try tmp.dir.symLink(io, "real", "link", .{ .is_directory = true });
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/src/a.zig", .data = "const x = 1;\n" });
+    const link = try std.Io.Dir.path.join(a, &.{ top, "link" });
+    var w: Watch = try .init(gpa, io, link, .poll);
+    defer w.deinit(io);
+    var state: aegis.Atomic(Polling) = .init(.running);
+    var polling = try io.concurrent(poll, .{ &w, io, &state });
+    defer {
+        state.store(.stopped, .release);
+        polling.await(io) catch {};
+    }
+    // An edit drained under either spelling, and told of by the watch since: named by nothing.
+    for ([_][]const u8{ "link", "real" }, [_][]const u8{ "const x = 22;\n", "const x = 333;\n" }) |spelling, text| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "real/src/a.zig", .data = text });
+        _ = try w.answer(io, a, .{ .drain = try std.Io.Dir.path.join(a, &.{ top, spelling, "src/a.zig" }) });
+        try std.testing.expectEqual(@as(usize, 0), (try w.answer(io, a, .{ .changes = link })).changed.len);
+    }
+    // A new file: the watch names it by its real path, the answer as the session does, once.
+    try tmp.dir.writeFile(io, .{ .sub_path = "real/src/n.zig", .data = "const n = 1;\n" });
+    var named: []const []const u8 = &.{};
+    for (0..200) |_| {
+        named = (try w.answer(io, a, .{ .changes = link })).changed;
+        if (named.len != 0) break;
+        try io.sleep(.fromMilliseconds(100), .awake);
+    }
+    try std.testing.expectEqual(@as(usize, 1), named.len);
+    try std.testing.expectEqualStrings(try std.Io.Dir.path.join(a, &.{ link, "src/n.zig" }), named[0]);
+    // The directory asked from by its real path is the one watched already.
+    try std.testing.expect(try w.answer(io, a, .{ .changes = try std.Io.Dir.path.join(a, &.{ top, "real" }) }) == .changed);
+    try std.testing.expectEqual(@as(usize, 2), w.held.aegis_data.files.count());
 }
 
 test "a linked .zig file is held as the file it is, and a linked directory is not entered" {

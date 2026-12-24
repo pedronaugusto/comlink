@@ -78,6 +78,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   tree on a file system that lists its entries without their kinds (some network and FUSE mounts)
   is walked. The watcher held neither and said nothing of what changed there, and references left
   the second's files out.
+- A session in a directory reached through a symbolic link has each `.zig` file checked once after
+  a Bash command, under the path the session uses. A file an edit had changed was named again by
+  its other path.
 - A request whose `id`, or a code action whose diagnostic, is an object of hundreds of names is
   answered. The server ran out of the memory it kept for writing one.
 - What was shown as wrong in a `glint.json` goes when the file is deleted. It stayed on it until
