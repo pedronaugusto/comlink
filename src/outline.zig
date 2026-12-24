@@ -77,9 +77,9 @@ fn shown(a: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]Symbo
         };
         const named = index + 1 < tags.len and (tags[index + 1] == .identifier or (kind == .@"test" and tags[index + 1] == .string_literal));
         if (!named and kind != .@"test") continue; // `*const u8`, `fn (u32) void`: a type.
-        // `*const T`, `[]const u8`: a pointer's, not a declaration's.
+        // `*const T`, `[]const u8`, `*align(1) const T`: a pointer's, not a declaration's.
         if (kind == .constant and index > 0) switch (tags[index - 1]) {
-            .asterisk, .r_bracket, .keyword_align, .keyword_volatile, .keyword_allowzero => continue,
+            .asterisk, .r_bracket, .r_paren, .keyword_volatile, .keyword_allowzero => continue,
             else => {},
         };
         const name_token = if (named) token + 1 else token;
@@ -313,6 +313,17 @@ test "a call is in the innermost function or test it is written in, and is named
     for (try calls(a, &tree)) |token| try text.writer.print("{s} in {s}\n", .{ tree.tokenSlice(token), outline[running(outline, tree.tokenStart(token)).?].name });
     try t.expectEqualStrings("add in sum\nsum in test \"pairs\"\nmake in test\n", text.written());
     try t.expect(running(outline, 0) == null);
+}
+
+test "a pointer's const is no declaration of a text that does not parse" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tree = try Ast.parse(a, "const a = ;\nfn f(p: *align(1) const T, q: **const U, r: *addrspace(.gs) const V, s: [:0]const W) void {}\n", .{});
+    const outline = try of(a, &tree);
+    try t.expectEqual(2, outline.len);
+    try t.expectEqualStrings("a", outline[0].name);
+    try t.expectEqualStrings("f", outline[1].name);
 }
 
 test "a text that does not parse shows the declarations and the calls its tokens do" {
