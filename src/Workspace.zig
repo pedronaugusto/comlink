@@ -63,6 +63,9 @@ pub const Stamp = struct {
     size: u64,
     inode: std.Io.File.INode,
 
+    /// No file's: a file held with it is read at the next question.
+    const none: Stamp = .{ .mtime = .zero, .ctime = .zero, .size = std.math.maxInt(u64), .inode = 0 };
+
     fn of(stat: std.Io.File.Stat) Stamp {
         return .{ .mtime = stat.mtime, .ctime = stat.ctime, .size = stat.size, .inode = stat.inode };
     }
@@ -393,39 +396,52 @@ pub fn opened(self: *Workspace, id: FileId, text: []const u8, version: i32) Read
 /// Notes that the open document `id` has no edits where its file on disk holds the text the editor
 /// gave: an editor that loaded the file again, or whose edits came back to it.
 fn compare(self: *Workspace, id: FileId) ReadError!void {
-    const text = self.textGiven(id) orelse return;
+    switch (try self.onDisk(id)) {
+        .given => |stamp| {
+            const owner = self.record(id);
+            owner.edited = false;
+            owner.disk = stamp;
+        },
+        .other, .none => {},
+    }
+}
+
+/// What the file of the open document `id` holds: the text the editor gave, or another; none where
+/// there is no file (a document of a directory not made yet).
+fn onDisk(self: *Workspace, id: FileId) ReadError!union(enum) { given: Stamp, other, none } {
+    const text = self.textGiven(id) orelse return .none;
     // Looked at before it is read: a change made between the two is seen at the next question.
     const stamp: Stamp = if (std.Io.Dir.cwd().statFile(self.io, self.path(id), .{})) |stat| .of(stat) else |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => return, // Not on disk: a document of a directory not made yet.
+        else => return .none,
     };
-    if (stamp.size != text.len) return;
+    if (stamp.size != text.len) return .other;
     const bytes = seam.file(self.io, self.path(id), self.gpa, .fromRaw(max_file)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
-        else => return,
+        else => return .other, // Not to be read now: looked at again at the next question.
     };
     defer self.gpa.free(bytes);
-    if (!std.mem.eql(u8, bytes, text)) return;
-    const owner = self.record(id);
-    owner.edited = false;
-    owner.disk = stamp;
+    return if (std.mem.eql(u8, bytes, text)) .{ .given = stamp } else .other;
 }
 
-/// Notes that the open document `id` was saved: the file on disk is the editor's text, whatever
-/// another program had written there before, and a change of it after now is another's.
+/// Notes that the open document `id` was saved: it has no edits, whatever another program had
+/// written there before. A file that holds another text by now, one a program run on the save wrote
+/// (`zig fmt`), is read at the next question, as any change of it from here on is.
 pub fn savedAs(self: *Workspace, id: FileId) ReadError!void {
-    const owner = self.record(id);
-    owner.edited = false;
-    owner.disk = if (std.Io.Dir.cwd().statFile(self.io, self.path(id), .{})) |stat| .of(stat) else |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => null, // Not on disk: a document of a directory not made yet.
-    };
-    if (owner.given) |text| self.take(id, text) catch |err| switch (err) {
+    if (self.record(id).given) |text| self.take(id, text) catch |err| switch (err) {
         // Said when the editor gave it.
         error.SourceTooLarge, error.SourceTooComplex, error.InvalidIdentifier => {},
         else => |other| return other,
     };
+    const disk: ?Stamp = switch (try self.onDisk(id)) {
+        .given => |stamp| stamp,
+        .other => Stamp.none,
+        .none => null,
+    };
+    const owner = self.record(id);
+    owner.edited = false;
+    owner.disk = disk;
 }
 
 /// The text the editor holds of the open document `id`, which its edits are counted in, whether

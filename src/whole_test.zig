@@ -529,6 +529,21 @@ test "a save over what another program wrote is the document's text again" {
     try t.expectEqualStrings("counter.zig:4", try package.uses("count"));
 }
 
+test "a save another program wrote over before it was told of is read as the file is" {
+    var package: Package = undefined;
+    try package.init(&.{});
+    defer package.deinit();
+    const edited = counter ++ "pub const more  = 1;\n";
+    const formatted = counter ++ "pub const more = 1;\n";
+    try package.workspace.give(package.opened, edited, 2);
+    try package.write("src/counter.zig", formatted);
+    try package.workspace.savedAs(package.opened);
+    try package.workspace.begin();
+    try t.expectEqualStrings(formatted, package.workspace.current(package.opened).?.parse.source);
+    try t.expect(package.workspace.apart(package.opened));
+    try t.expectEqualStrings(edited, package.workspace.textGiven(package.opened).?);
+}
+
 test "a document holds edits only while its text is not the disk's, as it is opened and at each question" {
     var package: Package = undefined;
     try package.init(&.{});
