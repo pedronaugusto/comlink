@@ -46,6 +46,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   comlink builds it with `bay dev`, as it does one with `.dev_dependencies`.
 - The modules of a package bay develops are read from its development build (`bay dev`), so what
   only its tests import is found too. Without bay they are the ones `zig build` names, as before.
+- Before a package is built, a rename reaches the struct literal of a variable that writes its type
+  (`var x: T = .{ .f = 1 }`), where it was refused, and an enum literal there completes.
 
 ### Fixed
 

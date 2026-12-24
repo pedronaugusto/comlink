@@ -259,9 +259,8 @@ that is refused, saying where and why, instead of leaving a use behind:
   in a scope that holds it or that it holds: Zig refuses both, as a duplicate and as shadowing.
 - **A place marked `unsure`** (above). For a container's member (a field, an enum's tag, a
   container's declaration), every place that spells it as a member must have a holder or a place
-  whose type is known. `holder.count` on an `anytype` holder, or `.{ .count = 1 }` initializing a variable
-  before the compiled roots are built (glint types a variable's place only from the
-  compilation), could each name it, so either refuses. A local is reached only by its name, so
+  whose type is known. `holder.count` on an `anytype` holder, or `.{ .count = 1 }` as an
+  array's element, whose place glint gives no type, could each name it, so either refuses. A local is reached only by its name, so
   no member syntax can name it, and its rename is not refused this way.
 
 A struct literal's field names the field of its place's type (the literal's own type, where it
@@ -375,7 +374,3 @@ There is one binary, and a client per editor that only launches it:
   save's, takes milliseconds and types follow typing. Until then a build is whole (22 s on warp),
   so a build at each pause in typing, or a mirror of the package to build unsaved text in, would
   be a full rebuild at every pause: not done.
-- **Written types at a variable's place** (glint): `placeType` reads a variable's place from the
-  compilation alone, so before the compiled roots build a field rename meeting
-  `var x: T = .{ .f = 1 }` is refused and `const m: Mode = .` completes nothing. glint reading
-  the type the variable writes lifts both.

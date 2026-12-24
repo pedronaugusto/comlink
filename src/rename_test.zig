@@ -248,10 +248,20 @@ test "a member spelled where no type says what it names refuses a member's renam
     for (renamed.edits) |edit| try t.expect(std.meta.eql(edit.file, fixture.a));
 }
 
-test "a struct literal at a place only a compile types refuses its field's rename, with no compiled types" {
+test "a struct literal of a variable that writes its type is renamed with its field, with no compiled types" {
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    try fixture.workspace.update(try fixture.c(), "const b = @import(\"b.zig\");\nvar held: b.Counter = .{ .count = 3 };\n");
-    try fixture.refused(fixture.b, "count", 0, "tally", try fixture.kept("c.zig", ":2:27 spells `count`"));
+    const c = try fixture.c();
+    try fixture.workspace.update(c, "const b = @import(\"b.zig\");\nvar held: b.Counter = .{ .count = 3 };\n");
+    const renamed = try fixture.rename(fixture.b, "count", 0, "tally");
+    try t.expectEqualStrings("const b = @import(\"b.zig\");\nvar held: b.Counter = .{ .tally = 3 };\n", try fixture.applied(renamed, c, "tally"));
+}
+
+test "a struct literal at a place no type is known for, an array's element, refuses its field's rename" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    try fixture.workspace.update(try fixture.c(), "const b = @import(\"b.zig\");\nvar held: [1]b.Counter = .{.{ .count = 3 }};\n");
+    try fixture.refused(fixture.b, "count", 0, "tally", try fixture.kept("c.zig", ":2:32 spells `count`"));
 }

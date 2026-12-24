@@ -122,6 +122,14 @@ test "an enum's tags are its type's members" {
     try t.expectEqual(Workspace.Completion.Kind.enum_member, found.items[0].kind);
 }
 
+test "an enum literal of a variable that writes its type offers that type's tags, with no compiled types" {
+    const text = "const Color = enum { red, green };\nvar held: Color = .;\n";
+    var fixture: Fixture = undefined;
+    try fixture.init(text);
+    defer fixture.deinit();
+    try t.expectEqualStrings("red green", try fixture.offered(text.len - ";\n".len));
+}
+
 test "another file's members are its public ones" {
     const a = t.allocator;
     const text, const at = try written(a, "b.", "");

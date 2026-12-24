@@ -29,7 +29,7 @@ It answers today:
   behind or write code Zig refuses: a declaration outside the project, a file spelling the name
   that does not parse, a name that would collide with or shadow another, and, for a container's
   member, a place spelling the name as a member that no type places (an `anytype` holder, or a
-  literal at a place only a compile types, before the compiled roots are built);
+  literal that is an array's element);
 - members of a value (`self.update`) through the type its source writes: a parameter's, a
   field's or a variable's container type, where no compile has typed it yet. Such an answer
   carries `"writtenType": true` beside its `uri` and `range` (an `anytype` or generic

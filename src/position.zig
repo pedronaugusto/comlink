@@ -103,7 +103,9 @@ pub const Lines = struct {
                 var next = mark.byte;
                 while (next < mark.byte + stride) next += std.unicode.utf8ByteSequenceLength(text[next]) catch 1;
                 if (next >= end) break;
-                mark = .{ .byte = next, .at = walked(text, mark, next, encoding) };
+                // Walked before the mark is written: the walk reads it.
+                const at = walked(text, mark, next, encoding);
+                mark = .{ .byte = next, .at = at };
                 marks.appendAssumeCapacity(mark);
             }
             if (end == text.len) break;
