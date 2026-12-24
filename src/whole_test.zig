@@ -468,6 +468,30 @@ test "a build read again gives every file its module anew, a dependency's among 
     try t.expectEqual(try package.id("src/first.zig"), (try workspace.definition(a, inner, one_in_inner)).?.file);
 }
 
+test "a file that is the root of a library and of its tests reaches what the tests import, whichever the build names last" {
+    var package: Package = undefined;
+    try package.init(&.{
+        .{ "src/root.zig", "test {\n    _ = @import(\"checks\").one;\n}\n" },
+        .{ "src/checks.zig", "pub const one = 1;\n" },
+    });
+    defer package.deinit();
+    const a = package.arena.allocator();
+    const workspace = &package.workspace;
+    const root = try workspace.names.intern(workspace.path(try package.id("src/root.zig")));
+    const checks = try workspace.names.intern(workspace.path(try package.id("src/checks.zig")));
+    const library: Workspace.Module = .{ .root = root, .imports = &.{} };
+    const tests: Workspace.Module = .{ .root = root, .imports = &.{.{ .name = "checks", .module = 2 }} };
+    for ([_][3]Workspace.Module{
+        .{ library, tests, .{ .root = checks, .imports = &.{} } },
+        .{ tests, library, .{ .root = checks, .imports = &.{} } },
+    }) |modules| {
+        try workspace.configure(&modules);
+        try workspace.indexProject(package.root);
+        const from, const one = try package.place("src/root.zig", "one");
+        try t.expectEqual(try package.id("src/checks.zig"), (try workspace.definition(a, from, one)).?.file);
+    }
+}
+
 test "a file read before anything imports it reaches its module's imports once something does, and so do those it imports" {
     var package: Package = undefined;
     try package.init(&.{

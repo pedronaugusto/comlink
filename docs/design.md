@@ -134,7 +134,10 @@ An `@import` spelling resolves in one of three ways:
 
 The module table comes from the build itself, through the build protocol: `zig build
 --listen=-` and its `std.Build.Configuration`, read at startup and again after each save of the
-root's `build.zig` or `build.zig.zon`. Under bay, `bay dev --listen=-` does the same.
+root's `build.zig` or `build.zig.zon`. For a package bay develops it is `bay dev --listen=-`:
+the development build names what only the tests import. Where that doesn't configure (no bay on
+the machine), the modules are the ones `zig build` names. A file that is the root of several
+modules, a library's and its tests', resolves names by the one that names the most.
 
 gantry owns build and import graphs, so the configuration's reader is gantry's
 (`gantry.zig_build`: `notification`, `load`, `modules`), one for preflight and comlink both.

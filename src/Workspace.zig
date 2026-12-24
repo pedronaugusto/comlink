@@ -897,7 +897,13 @@ pub fn configure(self: *Workspace, modules: []const Module) (std.mem.Allocator.E
     var known = self.paths.valueIterator();
     while (known.next()) |id| self.record(id.*).module = null;
     self.joined.clearRetainingCapacity();
-    for (roots, 0..) |root, index| self.record(root orelse continue).module = @intCast(index); // safe: a build's modules are counted in u32
+    for (roots, 0..) |root, index| {
+        const owner = self.record(root orelse continue);
+        // One file may be the root of several, a library and its tests: the one that names the most
+        // answers for what the file imports only in its tests.
+        if (owner.module) |other| if (copied[other].imports.len > copied[index].imports.len) continue;
+        owner.module = @intCast(index); // safe: a build's modules are counted in u32
+    }
     self.modules_arena.deinit();
     self.modules_arena = arena;
     self.modules = copied;

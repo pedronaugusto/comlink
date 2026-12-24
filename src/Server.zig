@@ -311,11 +311,40 @@ fn isBuildFile(self: *Server, a: std.mem.Allocator, id: Workspace.FileId) !bool 
 
 /// The configuring task: the build at the project's root configured and its modules read.
 fn configure(self: *Server, root: []const u8) void {
-    const result = configured.read(self.gpa, self.io, root, &.{ self.options.zig, "build", "--listen=-" }, self.options.zig_lib);
+    const result: anyerror!configured.Configured = self.readConfiguration(root);
     self.events.putOne(self.io, .{ .configured = result }) catch |err| {
         log.debug("the build's configuration came after the session ended: {s}", .{@errorName(err)});
         release(result);
     };
+}
+
+/// The modules of the package's build, as `compiling.command` has it built: a package bay develops
+/// has the ones its tests are made of too, which its development build alone names. One that does
+/// not configure (no bay here, a tool not to be had) leaves the modules the package ships.
+fn readConfiguration(self: *Server, root: []const u8) !configured.Configured {
+    var arena: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const shipped: []const []const u8 = &.{ self.options.zig, "build" };
+    const listening: []const []const u8 = &.{"--listen=-"};
+    const command = try self.buildCommand(a, root);
+    if (!std.mem.eql(u8, command[0], self.options.zig)) {
+        if (configured.read(self.gpa, self.io, root, try std.mem.concat(a, []const u8, &.{ command, listening }), self.options.zig_lib)) |modules| return modules else |err| switch (err) {
+            error.OutOfMemory, error.Canceled => |halt| return halt,
+            else => log.warn("the development build did not configure ({s}): the modules read are the ones the package ships", .{@errorName(err)}),
+        }
+    }
+    return configured.read(self.gpa, self.io, root, try std.mem.concat(a, []const u8, &.{ shipped, listening }), self.options.zig_lib);
+}
+
+/// The command that builds the package at `root` (`compiling.command`), by the manifest it has.
+fn buildCommand(self: *Server, a: std.mem.Allocator, root: []const u8) ![]const []const u8 {
+    const manifest_path = try std.Io.Dir.path.join(a, &.{ root, Policy.manifest_path });
+    const manifest = seam.file(self.io, manifest_path, a, .fromRaw(Workspace.max_file)) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => |e| return e,
+    };
+    return compiling.command(a, manifest, self.options.zig, self.options.bay);
 }
 
 /// The compiled roots' task: the package's build, once and after each save, until the session
@@ -332,12 +361,7 @@ fn watchBuild(self: *Server, root: []const u8) void {
 }
 
 fn compiledRoots(self: *Server, a: std.mem.Allocator, root: []const u8) !void {
-    const manifest_path = try std.Io.Dir.path.join(a, &.{ root, Policy.manifest_path });
-    const manifest = seam.file(self.io, manifest_path, a, .fromRaw(Workspace.max_file)) catch |err| switch (err) {
-        error.FileNotFound => null,
-        else => |e| return e,
-    };
-    const argv = try compiling.command(a, manifest, self.options.zig, self.options.bay);
+    const argv = try self.buildCommand(a, root);
     const own = try std.Io.Dir.path.join(a, &.{ root, ".zig-cache", "comlink" });
     const prefix: compiling.Prefix = try .take(self.io, a, own);
     defer prefix.release(self.io);
@@ -1903,6 +1927,37 @@ test "an edit applies whatever becomes of the build's modules taken before it" {
     try std.testing.expect(harness.server.held == null);
     const file = (try harness.server.workspace.find("/w/a.zig")).?;
     try std.testing.expectEqualStrings("const z = 1;\n", harness.server.workspace.current(file).?.parse.source);
+}
+
+test "the modules of a package bay develops are its development build's, and the ones it ships where that does not configure" {
+    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest; // The programs are shell scripts.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    // Each says it ran, with what, and configures nothing.
+    for ([_][]const u8{ "bay", "zig" }) |program| try tmp.dir.writeFile(io, .{
+        .sub_path = program,
+        .data = try a.print("#!/bin/sh\necho {s} \"$@\" >> ran\n", .{program}),
+        .flags = .{ .permissions = .executable_file },
+    });
+    var out: std.Io.Writer.Allocating = .init(a);
+    var server: Server = undefined;
+    try server.init(std.testing.allocator, io, &out.writer, .{
+        .zig = try std.Io.Dir.path.join(a, &.{ root, "zig" }),
+        .bay = try std.Io.Dir.path.join(a, &.{ root, "bay" }),
+    });
+    defer server.deinit();
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = ".{ .name = .pkg, .version = \"0.1.0\", .dev_dependencies = .{} }\n" });
+    try std.testing.expectError(error.EndOfStream, server.readConfiguration(root));
+    try std.testing.expectEqualStrings("bay dev --listen=-\nzig build --listen=-\n", try tmp.dir.readFileAlloc(io, "ran", a, .limited(1024)));
+    try tmp.dir.deleteFile(io, "ran");
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig.zon", .data = Packaged.manifest });
+    try std.testing.expectError(error.EndOfStream, server.readConfiguration(root));
+    try std.testing.expectEqualStrings("zig build --listen=-\n", try tmp.dir.readFileAlloc(io, "ran", a, .limited(1024)));
 }
 
 test "a cancelled query is answered RequestCancelled: a waiting one at once, the running one at its next cancellation point" {

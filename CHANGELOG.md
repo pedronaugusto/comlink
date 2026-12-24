@@ -44,6 +44,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Compiled types for a package whose `build.zig.zon` has `.tools` and no `.dev_dependencies`:
   comlink builds it with `bay dev`, as it does one with `.dev_dependencies`.
+- The modules of a package bay develops are read from its development build (`bay dev`), so what
+  only its tests import is found too. Without bay they are the ones `zig build` names, as before.
 
 ### Fixed
 

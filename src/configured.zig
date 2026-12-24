@@ -1,6 +1,7 @@
-//! The configured build's module table, from the build itself: `zig build --listen=-` configures
-//! the project, names its `std.Build.Configuration` over the build protocol, and gantry's reader
-//! turns that into modules, each a root file and the module each import name reaches.
+//! The configured build's module table, from the build itself: `zig build --listen=-` (`bay dev
+//! --listen=-` for a package bay develops) configures the project, names its
+//! `std.Build.Configuration` over the build protocol, and gantry's reader turns that into modules,
+//! each a root file and the module each import name reaches.
 const std = @import("std");
 const conduit = @import("conduit");
 const build = @import("gantry").zig_build;
@@ -71,7 +72,8 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, root: []const u8, argv: []const 
     try to.interface.flush();
     _ = try child.wait(io);
     const read_modules = try build.modules(a, &configuration, .{ .zig_lib = zig_lib, .generated = generated });
-    // Each root absolute: the checked package's are the project's, another package's its own.
+    // Each root absolute: a build names its packages from the directory it runs in, which is the
+    // project's for bay's development build too.
     const modules = try a.alloc(build.Module, read_modules.len);
     for (modules, read_modules) |*module, given| {
         module.* = given;
