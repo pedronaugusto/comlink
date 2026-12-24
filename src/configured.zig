@@ -72,14 +72,46 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, root: []const u8, argv: []const 
     try to.interface.flush();
     _ = try child.wait(io);
     const read_modules = try build.modules(a, &configuration, .{ .zig_lib = zig_lib, .generated = generated });
-    // Each root absolute: a build names its packages from the directory it runs in, which is the
-    // project's for bay's development build too.
+    // Each root absolute: `zig build` names the package's files from the directory it runs in,
+    // bay's development build by the package's real path, which `root` may reach through a link.
+    const real: []const u8 = std.Io.Dir.cwd().realPathFileAlloc(io, root, a) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |halt| return halt,
+        else => root,
+    };
     const modules = try a.alloc(build.Module, read_modules.len);
     for (modules, read_modules) |*module, given| {
         module.* = given;
-        if (given.root) |relative| module.root = try std.Io.Dir.path.resolveAlloc(a, &.{ root, relative });
+        if (given.root) |named| module.root = try spelled(a, root, real, try std.Io.Dir.path.resolveAlloc(a, &.{ root, named }));
     }
     return .{ .arena = arena, .modules = modules };
+}
+
+/// `path` as the session spells it: under `root` where it is under `real`, the directory `root`
+/// is. A file has one name, the one its document has.
+fn spelled(a: std.mem.Allocator, root: []const u8, real: []const u8, path: []const u8) std.mem.Allocator.Error![]const u8 {
+    if (below(root, path) or !below(real, path)) return path;
+    return std.mem.concat(a, u8, &.{ root, path[real.len..] });
+}
+
+/// Whether `path` is below `directory`.
+fn below(directory: []const u8, path: []const u8) bool {
+    return path.len > directory.len and std.mem.startsWith(u8, path, directory) and std.Io.Dir.path.isSep(path[directory.len]);
+}
+
+test "a module's root is spelled as the session spells the project, whichever path the build names it by" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][4][]const u8{
+        .{ "/tmp/p", "/private/tmp/p", "/private/tmp/p/src/root.zig", "/tmp/p/src/root.zig" },
+        .{ "/tmp/p", "/private/tmp/p", "/tmp/p/src/root.zig", "/tmp/p/src/root.zig" },
+        // Another directory's file, one of a longer name among them.
+        .{ "/tmp/p", "/private/tmp/p", "/private/tmp/pair/root.zig", "/private/tmp/pair/root.zig" },
+        .{ "/tmp/p", "/private/tmp/p", "/zig/lib/std/std.zig", "/zig/lib/std/std.zig" },
+        // A link to the directory it is in.
+        .{ "/a/link", "/a", "/a/src/root.zig", "/a/link/src/root.zig" },
+        .{ "/a/link", "/a", "/a/link/src/root.zig", "/a/link/src/root.zig" },
+        .{ "/w", "/w", "/w/root.zig", "/w/root.zig" },
+    }) |case| try std.testing.expectEqualStrings(case[3], try spelled(arena.allocator(), case[0], case[1], case[2]));
 }
 
 /// A build that writes its process's number to `pid` in the directory it runs in, and then nothing.
