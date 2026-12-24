@@ -28,7 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   version's: end a session's watcher with the session, or its hooks say it did not run.
 - `Workspace.callees` takes a null byte for the calls in no declaration of a file.
 - `protocol.accept` is gone: `protocol.read` reads a message, `protocol.readExact` a value written
-  back as it came, and `protocol.write` writes one.
+  back as it came, and `protocol.write` writes one. `hook.accept` is gone with it.
 - `Workspace.opened` takes no allocator, `Workspace.savedAs` fails as a read does, and
   `Workspace.textGiven` gives a text comlink could not take, where it gave null.
 
@@ -65,6 +65,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   closed ran on, and each save of a `build.zig` that does not compile left a dead process behind.
 - The log of a compiled roots' build that failed has the end of what it wrote, where the step that
   failed is named, and says where there was more. It had the first 64 KiB.
+- A hook reads up to 128 MiB of what Claude Code gives it, and says so where it cannot read it. An
+  Edit of a file past some hundred KiB failed its hook, and its errors were told again after the
+  next Bash command.
 - A request whose `id`, or a code action whose diagnostic, is an object of hundreds of names is
   answered. The server ran out of the memory it kept for writing one.
 - What was shown as wrong in a `glint.json` goes when the file is deleted. It stayed on it until

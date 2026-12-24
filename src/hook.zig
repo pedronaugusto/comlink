@@ -43,11 +43,9 @@ pub const Given = struct {
     } = .{},
 };
 
-/// Claude Code's input carries members comlink never reads.
-pub const accept: strand.json.ParseOptions = .{ .ignore_unknown_fields = true };
-
-/// The most a hook reads of its input.
-pub const max_given: usize = 1 << 20;
+/// The most a hook reads of its input: an Edit's holds the text before, its replacement and what
+/// became of it, for a file as large as `max_file`, each escaped.
+pub const max_given: usize = 8 * max_file;
 
 /// What a session in a Zig tree is told as it starts.
 pub const guidance =
@@ -170,11 +168,19 @@ pub fn write(writer: *std.Io.Writer, event: Event, context: []const u8) !void {
     try writer.writeByte('\n');
 }
 
+/// What the session is told where a hook's input could not be read, `why` an error's name.
+pub fn unread(a: std.mem.Allocator, why: []const u8) std.mem.Allocator.Error![]const u8 {
+    return a.print("comlink: what this hook was given could not be read ({s}), so it checked nothing.", .{why});
+}
+
 /// What the session learns from the hook `event`, given `given` (its standard input) and the
 /// claude process it runs under, if known. The session's watcher is asked at its socket in the
 /// directory `sockets` (`Watch.directory`), and `start` starts it.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, event: Event, given_text: []const u8, claude: ?Watch.Pid, sockets: ?[]const u8, start: Start) ![]const u8 {
-    const given = strand.json.parseLeaky(Given, a, given_text, accept) catch Given{};
+    const given = protocol.read(Given, a, given_text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return unread(a, @errorName(err)),
+    };
     const root = if (given.cwd.len != 0 and std.Io.Dir.path.isAbsolute(given.cwd)) given.cwd else return "";
     const zig = event != .edit and isZigTree(io, root);
     if (!Watch.supported) {
@@ -379,6 +385,8 @@ test "a session in a Zig tree is told the guidance; one elsewhere, an Edit's dra
     try std.testing.expect(std.mem.startsWith(u8, try run(std.testing.allocator, io, a, .bash, given, nobody, root, none), "comlink: the session's watcher was not running"));
     // So does one with no directory for the watcher's socket.
     try std.testing.expect(std.mem.find(u8, try run(std.testing.allocator, io, a, .bash, given, nobody, null, none), "XDG_RUNTIME_DIR") != null);
+    // One given what is no JSON says so.
+    try std.testing.expect(std.mem.find(u8, try run(std.testing.allocator, io, a, .bash, "{", nobody, root, none), "could not be read") != null);
     // A hook not told the session's process says so.
     try std.testing.expect(std.mem.find(u8, try run(std.testing.allocator, io, a, .bash, given, null, root, none), "CLAUDE_PID") != null);
 }
@@ -462,5 +470,12 @@ test "a Bash command's changed files come back with their errors, through the se
     // An Edit's own file is the server's to check.
     try tmp.dir.writeFile(io, .{ .sub_path = "bad.zig", .data = "fn f() void {\n    const y = 22;\n}\n" });
     try std.testing.expectEqualStrings("", try run(gpa, io, a, .edit, try a.print("{{\"cwd\":\"{s}\",\"tool_input\":{{\"file_path\":\"{s}/bad.zig\"}}}}", .{ root, root }), self, sockets, .{ .program = null }));
+    try std.testing.expect(std.mem.find(u8, try run(gpa, io, a, .bash, given, self, sockets, .{ .program = null }), "✘") == null);
+    // However long what it became is: the hook's input carries it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.zig", .data = "fn f() void {\n    const z = 333;\n}\n" });
+    const long = try a.alloc(u8, 9 << 20);
+    @memset(long, 'x');
+    const edited = try std.mem.concat(a, u8, &.{ "{\"cwd\":\"", root, "\",\"tool_input\":{\"file_path\":\"", root, "/bad.zig\"},\"tool_response\":\"", long, "\"}" });
+    try std.testing.expectEqualStrings("", try run(gpa, io, a, .edit, edited, self, sockets, .{ .program = null }));
     try std.testing.expect(std.mem.find(u8, try run(gpa, io, a, .bash, given, self, sockets, .{ .program = null }), "✘") == null);
 }
