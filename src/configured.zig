@@ -30,8 +30,13 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, root: []const u8, argv: []const 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
-    var child = try conduit.Child.spawn(a, io, .{ .argv = argv, .cwd = root, .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } } });
-    // The build and what it started end with the read, however it ends.
+    var child = try conduit.Child.spawn(a, io, .{
+        .argv = argv,
+        .cwd = root,
+        // The build and what it started end with the read, however it ends.
+        .descendants = .contain,
+        .stdio = .{ .streams = .{ .stdin = .pipe, .stdout = .pipe, .stderr = .ignore } },
+    });
     defer child.deinit(io);
     var stdin = child.takeStdin() orelse return error.BuildProtocolPipe;
     defer stdin.deinit(io);
@@ -73,4 +78,41 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, root: []const u8, argv: []const 
         if (given.root) |relative| module.root = try std.Io.Dir.path.resolveAlloc(a, &.{ root, relative });
     }
     return .{ .arena = arena, .modules = modules };
+}
+
+/// A build that writes its process's number to `pid` in the directory it runs in, and then nothing.
+fn readSilent(gpa: std.mem.Allocator, io: std.Io, root: []const u8) anyerror!Configured {
+    return read(gpa, io, root, &.{ "/bin/sh", "-c", "echo $$ > written && mv written pid && exec sleep 600" }, null);
+}
+
+/// The process's number in the file `pid` of `dir`, once it is there.
+fn silentPid(io: std.Io, dir: std.Io.Dir) !i32 {
+    for (0..2000) |_| {
+        var buffer: [32]u8 = undefined;
+        const text = dir.readFile(io, "pid", &buffer) catch |err| switch (err) {
+            error.FileNotFound => {
+                try io.sleep(.fromMilliseconds(5), .awake);
+                continue;
+            },
+            else => |other| return other,
+        };
+        return std.fmt.parseInt(i32, std.mem.trim(u8, text, " \n"), 10);
+    }
+    return error.BuildNotStarted;
+}
+
+test "a read cancelled ends the build it started" {
+    const Watch = @import("Watch.zig");
+    if (!Watch.supported) return error.SkipZigTest; // No process is looked for by its number there.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    var reading = try io.concurrent(readSilent, .{ std.testing.allocator, io, root });
+    const started = silentPid(io, tmp.dir);
+    const running = if (started) |pid| Watch.alive(pid) else |_| false;
+    try std.testing.expectError(error.Canceled, reading.cancel(io));
+    try std.testing.expect(running);
+    try std.testing.expect(!Watch.alive(try started));
 }
