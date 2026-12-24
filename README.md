@@ -8,7 +8,8 @@ the build, strand speaks JSON, reactor carries the I/O, aegis lays out every tab
 It answers today:
 - `textDocument/definition`: the declaration a name, a member access, an enum literal, a
   struct literal's field or an `@import` names,
-  through `std`, relative imports and the build's modules (`zig build --listen=-`);
+  through `std`, relative imports and the build's modules (`zig build --listen=-`, or `bay dev
+  --listen=-` for a package bay develops);
 - `textDocument/references`: every name, member access, enum literal and struct literal's field
   that names that declaration, in every file of the package as it is on disk at that moment,
   whatever the editor opened and wherever the session started. A place that spells the
@@ -82,11 +83,11 @@ the configuration for each, and which were checked against comlink:
     watched from its first command there. Nothing changed, nothing is said; a watcher that is
     missing, a tree not watched yet, or one past its 32768 files, is said in one line. At most 64
     files a command.
-  - `comlink hook edit`, after Edit and Write: the watcher forgets the file they wrote, which the
-    server checks, and nothing else that changed.
+  - `comlink hook edit`, after Edit, MultiEdit and Write: the watcher forgets the file they
+    wrote, which the server checks, and nothing else that changed.
 
-  The watcher runs on macOS and Linux (lookout: FSEvents, inotify); on Windows only Edit and
-  Write are checked. It and the hooks meet at a socket in `$XDG_RUNTIME_DIR/comlink`, else in
+  The watcher runs on macOS and Linux (lookout: FSEvents, inotify); on Windows only those
+  edits are checked. It and the hooks meet at a socket in `$XDG_RUNTIME_DIR/comlink`, else in
   `~/.cache/comlink`, which only the user enters.
 
 ## Testing

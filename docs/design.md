@@ -31,76 +31,60 @@ Everything comlink keeps falls into three groups:
 - what the files say (their parses and the index built from them);
 - what a compile established (types).
 
-It is laid out with aegis's types, as if aegis's `.replaces` were already enforced: no
-`std.HashMap`, `ArrayList` of owned pointers, `MemoryPool` or string-keyed maps.
+What refers to a name, a file or a generation holds its id, a number aegis gives, and never a
+pointer to it.
 
-- **Names** are interned once. The bytes go in one append-only byte region, and a `Name` is
-  their `u32` offset (`aegis.handle.Offset`). One index from a name's hash to its `Name`
-  dedupes them, keyed by offset, not by an owned string (visor's grapheme pool's shape).
+- **Names** are interned once (`src/Names.zig`). The bytes go in one append-only byte region, and
+  a `Name` is their `u32` offset (`aegis.handle.Offset`). One index from a name's hash to its
+  `Name` dedupes them, keyed by offset, not by an owned string (visor's grapheme pool's shape).
   Paths, declaration names and module names are all `Name`s.
-- **Files** are `FileId`s, from an `aegis.handle.SlotPool(FileRecord)`: generational, so a
-  stale id from a cancelled request is caught, never reused unseen. A record holds:
+- **Files** are `FileId`s, from an `aegis.handle.SlotPool`: generational, so a stale id from a
+  cancelled request is caught, never reused unseen. A record (`Workspace.File`) holds:
   - the file's path `Name`;
   - its current generation;
-  - whether an editor holds it open.
+  - the version of an open document, the text the editor gave where the current generation is not
+    made from it, and whether it holds edits;
+  - what the disk said of the file when it was read;
+  - the module whose import table resolves its module names.
 - **A generation** is one text of a file and everything derived from it, in one
   `aegis.Region`. The Region holds:
-  - the source bytes;
-  - glint's `File` (tokens, AST, ZIR) and `Model` (scopes, declarations, references),
-    parsed with the Region as their allocator;
-  - the file's index tables.
+  - glint's parse (the text, tokens, AST, ZIR) and its model (scopes, declarations, references),
+    held in glint's `Project.Store` by the text;
+  - each `@import` the text spells and the `FileId` it resolves to;
+  - each name it spells, once;
+  - its lines, once an answer was written with positions.
 
-  An edit makes a new generation and frees the old one's Region whole, once no request still
-  reads it (below). Nothing of a generation is freed piece by piece.
-- **Index tables** are per generation, as `aegis.flat.Flat(T)` arrays:
-  - `Decl`: the name, the token span, the kind and the scope.
-  - `Ref`: the name, the token span, and the declaration it binds to lexically, if any.
-  - `Import`: the spelling and the `FileId` it resolves to.
-- **The reference index** maps a name to the places that spell it. It's an
-  `aegis.handle.RunPool`, one run per `Name`, each entry a file and a reference in that
-  file's table. A new generation rebuilds only its own entries. `references` reads the runs
-  of the declaration's name and asks the binder to confirm each candidate. An unrelated name
-  that happens to match never costs a binding.
-- **Side tables** live off the `FileId`s as `aegis.handle.SecondaryMap`s:
-  - each file's importers (the reverse import graph);
-  - each file's last diagnostics, and the document version they were made for;
-  - each file's resolved member bindings, each keyed on the generations of every file the
-    binding read (below).
-- **Open documents** are an `aegis.handle.DenseSlotMap(Document)`. A document holds its
-  `FileId`, its version, and the position encoding agreed for the session.
+  An edit makes a new generation and frees the old one's Region whole. Nothing of a generation
+  is freed piece by piece.
+- **The reference index** maps a name to the places that spell it: an `aegis.handle.RunPool`,
+  one run per `Name`, each entry a file's path and a token (`Workspace.Spot`). A new generation
+  replaces only its own entries. `references` reads the run of the declaration's name and asks
+  the binder what each candidate names. An unrelated name that happens to match costs that one
+  question, and only a request asks it.
 - **Compiled types** are one `glint.Compiled` per compiled root, replaced whole when a newer
   build completes, and taken by the workspace only while no query runs.
 
 ## Incrementality
 
 An edit re-parses one file. The binder is a set of queries over the parses, not a pass over
-the project, so rebinding is lazy. A request binds what it asks about, through the files it
-reaches. Nothing is cleared on an edit. A cached member binding records the generation of every file
-it read, the re-export chain included (`pub const x = @import("c.zig").y` read through
-`b.zig`). On use, those generations are checked against the current ones, and a binding that
-read an old one is computed again. That is transitive by construction: an edit to `c.zig`
-changes what `a.zig` sees through `b.zig`, and `a.zig`'s cached binding read `c.zig`'s
-generation, so it is computed again. It costs a check per use instead of a walk of the
-importers' closure on every edit.
+the project, so a request binds what it asks about, through the files it reaches, and nothing it
+bound is kept: an edit to `c.zig` changes what `a.zig` sees through `b.zig` with no cache to
+invalidate.
 
 Each query builds a `glint.Project` over the parses it needs. That is a view, not a re-parse:
-building one from N parsed files costs N lookups. glint's `Project.Store` is how comlink hands
-glint its parsed files. glint needs two changes for this (under "Changes in other packages"):
-- a Store entry parsed into an allocator the caller gives (the generation's Region);
-- an entry the caller removes once its generation is gone.
+building one from N parsed files costs N lookups in glint's `Project.Store`, where each
+generation's parse is held until the generation ends.
 
 ## Concurrency
 
 comlink runs on reactor's evented `std.Io`, so every wait (stdin, a child process, a timer)
 is the same kind of wait, and so is a cancel.
 
-- **The reader task** reads messages from stdin through `aegis.input.Untrusted`. Each message
-  is length-bounded and parsed by strand under limits. The reader hands each message to the
-  dispatcher.
+- **The reader task** reads messages from stdin (`rpc.read`), each bounded by `rpc.max_body`, and
+  hands each to the dispatcher, which parses it.
 - **The dispatcher** applies document changes in order: `didOpen`, `didChange`, `didClose`
   and `didSave` mutate state, so they run on its task alone. It answers each query
-  (definition, references, then hover and completion) from an `Io` task, kept with the
-  request's id, so `$/cancelRequest` cancels it.
+  from an `Io` task, kept with the request's id, so `$/cancelRequest` cancels it.
 - **A query holds the workspace alone.** A query reads files from disk as it reaches them and
   grows the reference index, so it runs beside neither an edit nor another query: one query
   task runs at a time, the rest wait in the order they came. An edit, and a document opened, saved
@@ -116,14 +100,9 @@ is the same kind of wait, and so is a cancel.
 - **Stale work is dropped.** A diagnostics pass is tied to the document version it ran
   for. It stops at its next cancellation point when a newer version arrives, and a result
   for an old version is never published.
-- **Background work runs on idle.** The background indexer and glint's lint pass are `Io`
-  tasks that yield to requests. The order is:
-  1. the open file's module first;
-  2. then the rest of the package;
-  3. then the dependencies;
-  4. then std.
-
-  A request for something not yet indexed indexes what it needs first.
+- **The lint runs on idle.** An open document's lint is a task like a query's, started when no
+  request waits, and it gives way to one: a lint cut short waits its turn again. Nothing else runs
+  unasked but the builds. A file is read and indexed when a request reaches it.
 
 ## The build and the imports
 
@@ -141,8 +120,7 @@ modules, a library's and its tests', resolves names by the one that names the mo
 
 gantry owns build and import graphs, so the configuration's reader is gantry's
 (`gantry.zig_build`: `notification`, `load`, `modules`), one for preflight and comlink both.
-gantry also gives comlink the import graph's edges (`gantry.imports`), from which the reverse
-import graph above is kept.
+gantry also gives comlink the imports a text spells (`gantry.imports`).
 
 ## Diagnostics
 
@@ -179,7 +157,7 @@ them.
 - **Builds.** A `didSave` asks for a build: the saves made while one runs ask for one build after
   it, however many they are (`compiling.Saved`, a queue of one). Each build configures from its
   cache, again where build.zig changed, and ends with its exit status; a failed one is logged
-  with what it wrote, as is one cancelled. A build that fails and whose configuration has no
+  with the end of what it wrote, as is one cancelled. A build that fails and whose configuration has no
   `compiled-roots` step ends the builds (`--print-configuration-path`): the package's
   types are the ones its source writes. A file changed outside the editor is built at the next
   save.
@@ -250,9 +228,9 @@ answered over whole packages, read before the answer (`Workspace.readPackage`):
   its old text. An open document's text is the editor's while it holds edits not saved, else the
   disk's too. It holds edits while its text is not what its file holds: an editor that loaded the
   file again holds none. The editor's own text is kept beside the disk's, as its edits are counted
-  in it, and a save of it is what the document says again. While the two differ, no edit is made:
-  formatting, renames and completion answer ContentModified, and the lint offers no fix. Within one
-  question no text changes.
+  in it, and a save of it is what the document says again, unless another program has written the
+  file since. While the two differ, no edit is made: formatting, renames and completion
+  answer ContentModified, and the lint offers no fix. Within one question no text changes.
 - **Every place accounted for.** The index gives each place that spells the name, `@"..."` as
   what it quotes, and a string given to a builtin (`@field(x, "count")`). A place is left out
   only where something says it names another declaration. Where nothing does, it is given and
@@ -337,16 +315,16 @@ comlink doesn't write (another server's) is passed over.
 
 | Package | Its part in comlink |
 |---|---|
-| aegis | Every table's layout (Region, Flat, SlotPool, DenseSlotMap, SecondaryMap, RunPool, Offset), input bounds (`input.Untrusted` at stdin and every file read), owned handles |
+| aegis | The names', files', generations' and index's layout (Region, Offset, SlotPool, RunPool), files read whole to a bound (`own.readFile`), times and sizes by their unit (`units`) |
 | glint | Parse and lowering (`File`), scopes and declarations (`Model`), the binder (`binding`), what a package's findings are held to (`Policy`), findings (`run`), compiled types (`Compiled`) |
-| gantry | The build's modules (`zig_build`, the configured build's reader) and the import graph (`imports`) |
+| gantry | The build's modules (`zig_build`, the configured build's reader) and the imports a text spells (`imports`) |
 | strand | Every JSON body, both ways |
 | reactor | The evented `std.Io`: stdin, timers, cancellation |
 | conduit | The configuring build and each build of the compiled roots, as children whose descendants end with them |
 | ensign | The command line (`comlink`, `comlink hook`, `comlink watch`, `comlink --version`) |
 | lookout | The system's file events for a Claude Code session's watcher |
 | blackbox | Not used: the logs are `std.log`'s, on stderr |
-| shakedown | Simulated `Io` for the protocol tests, properties on the index, fuzzing the request path, the benchmarks |
+| shakedown | Simulated `Io` for the protocol tests, properties on the index, fuzzing the request path |
 | bay | Installs it (`bay install comlink`) and develops it |
 | preflight | Its gate, a development tool: nothing of it is in what comlink ships |
 | almanac | Not used: comlink keeps no civil time |
@@ -382,24 +360,12 @@ There is one binary, and a client per editor that only launches it:
   edits, with queries read between them, gives the same definition and references at every
   name as a fresh index of the final texts. The cases include a re-export chain (`a` reads
   `b`'s `pub const x = @import("c.zig").y`, and `c` is the one edited) and a text that does
-  not parse. Diagnostics join the property when they come from AstGen in-process.
+  not parse.
 - **Fuzzing the request path** (shakedown's `check`, the fuzzer's under `zig build test
   --fuzz`; `src/request_fuzz_test.zig`): arbitrary bytes into the reader, which takes a
   message or refuses the stream and always ends, and mutated editor messages into the
   dispatcher, whose session always ends and whose every message is a JSON-RPC 2.0 reply,
   error or notification. No crash, no leak, and a body bounded by `rpc.max_body`.
-- **The benchmark harness** (shakedown.bench) replays a transcript on relic and on Zig's std
-  and records per-request latency (p50, p99) and peak memory. It's built now, and its numbers
-  are measured in the benchmark phase on a quiet Mac.
-
-## Changes in other packages
-
-Each change lands in its own package, on its own branch, through its owner:
-1. **glint:** `binding` is exported as the query surface, and `glint.Symbol` and
-   `glint.Unknown` are removed (one name each: `binding.Decl`, `binding.Unknown`). Approved by
-   main 12-03. The branch goes to glint-c.
-2. **glint** (approved 12-03): `Project.Store` takes the caller's allocator per entry and lets the caller remove
-   an entry. That way a generation's Region holds its parse, and an edit frees it whole.
 
 ## Next
 

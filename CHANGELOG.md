@@ -65,7 +65,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   closed ran on, and each save of a `build.zig` that does not compile left a dead process behind.
 - The log of a compiled roots' build that failed has the end of what it wrote, where the step that
   failed is named, and says where there was more. It had the first 64 KiB.
-- A hook reads up to 128 MiB of what Claude Code gives it, and says so where it cannot read it. An
+- A hook reads up to 128 MiB of what it is given, and says so where it cannot read it. An
   Edit of a file past some hundred KiB failed its hook, and its errors were told again after the
   next Bash command.
 - A file whose name holds `\` on Linux or macOS is answered under its own URI: a rename's edits and

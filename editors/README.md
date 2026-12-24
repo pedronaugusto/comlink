@@ -8,8 +8,8 @@ bay install git+ssh://git@github.com/pedronaugusto/comlink
 ```
 
 It takes two options, both optional: `--zig <PROGRAM>`, the Zig whose standard library it reads
-(default `zig` on `PATH`), and `--bay <PROGRAM>`, the bay that builds the package's compiled roots
-(default `bay`). The workspace root is the editor's: the directory holding `build.zig` or
+(default `zig` on `PATH`), and `--bay <PROGRAM>`, the bay that names a package's modules and builds
+its compiled roots (default `bay`). The workspace root is the editor's: the directory holding `build.zig` or
 `build.zig.zon`.
 
 Checked here means started against comlink on 12-06 (macOS, comlink main b4eec22), the configuration

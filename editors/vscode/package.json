@@ -28,7 +28,7 @@
         "comlink.bay": {
           "type": "string",
           "default": "",
-          "markdownDescription": "The bay that builds the package's compiled roots (`--bay`). Empty: `bay` on `PATH`."
+          "markdownDescription": "The bay that names a package's modules and builds its compiled roots (`--bay`). Empty: `bay` on `PATH`."
         }
       }
     },
