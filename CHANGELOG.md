@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
 ### Breaking
 
 - The build step comlink reads compiled types from is `compiled-roots`, glint's name for it
@@ -41,6 +43,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Pins aegis 0.6.0, glint 0.11.0, strand 0.18.0, conduit 0.13.0, gantry 0.6.0, reactor 0.11.1, ensign 0.5.0 and lookout 0.10.0.
 - A finding's severity follows `glint.json`'s `profile` and `rules`, glint's `standard` where the
   package has neither. A rule set below its profile is noted on `glint.json`.
 - A file `glint.json` lists as vendored has no findings while it is its upstream's unchanged copy,
