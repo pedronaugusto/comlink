@@ -228,13 +228,13 @@ const Held = struct {
         defer walker.deinit();
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         while (true) {
-            var entry = walker.next(io) catch |err| switch (err) {
+            var entry = (walker.next(io) catch |err| switch (err) {
                 error.OutOfMemory, error.Canceled => |halt| return halt,
                 else => {
                     log.warn("a directory in {s} was not read to its end: {t}", .{ root, err });
                     continue;
                 },
-            } orelse return;
+            }) orelse return;
             entry.kind = input.kindOf(io, entry.dir, entry.basename, entry.kind) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.FileNotFound, error.SymLinkLoop => continue, // A link to nothing.

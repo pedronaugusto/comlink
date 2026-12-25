@@ -363,7 +363,7 @@ fn watchBuild(self: *Server, root: []const u8) void {
 fn compiledRoots(self: *Server, a: std.mem.Allocator, root: []const u8) !void {
     const argv = try self.buildCommand(a, root);
     const own = try std.Io.Dir.path.join(a, &.{ root, ".zig-cache", "comlink" });
-    const prefix: compiling.Prefix = try .take(self.io, a, own);
+    var prefix: compiling.Prefix = try .take(self.io, a, own);
     defer prefix.release(self.io);
     const cache = try std.Io.Dir.path.join(a, &.{ own, "cache" });
     try compiling.run(self.gpa, self.io, .{ .argv = argv, .root = root, .prefix = prefix.path, .cache = cache }, &self.saves, Sink{ .server = self });
@@ -1735,7 +1735,7 @@ const Harness = struct {
 /// A package on disk, and a harness whose project it is: its open documents are linted, the
 /// harness's own a.zig, outside it, among them.
 const Packaged = struct {
-    tmp: std.testing.TmpDir,
+    tmp: aegis.own.OwnedIo(std.testing.TmpDir, cleanTmp),
     arena: std.heap.ArenaAllocator,
     harness: Harness,
     root_uri: []const u8,
@@ -1743,25 +1743,29 @@ const Packaged = struct {
     const manifest = ".{ .name = .pkg, .version = \"0.1.0\", .fingerprint = 0x1c0ffee, .paths = .{\"src\"} }\n";
 
     fn init(self: *Packaged, gated: bool, files: []const [2][]const u8) !void {
-        self.tmp = std.testing.tmpDir(.{});
-        errdefer self.tmp.cleanup();
+        self.tmp = .init(std.testing.tmpDir(.{}));
+        errdefer self.tmp.deinit(Harness.io);
         self.arena = .init(Harness.gpa);
         errdefer self.arena.deinit();
-        try self.tmp.dir.createDirPath(Harness.io, "src");
+        try self.tmp.borrow().dir.createDirPath(Harness.io, "src");
         try self.write("build.zig.zon", manifest);
         for (files) |each| try self.write(each[0], each[1]);
-        self.root_uri = try uri.fromPath(self.arena.allocator(), try self.tmp.dir.realPathFileAlloc(Harness.io, ".", self.arena.allocator()));
+        self.root_uri = try uri.fromPath(self.arena.allocator(), try self.tmp.borrow().dir.realPathFileAlloc(Harness.io, ".", self.arena.allocator()));
         try self.harness.initAt(gated, self.root_uri);
     }
 
     fn deinit(self: *Packaged) void {
         self.harness.deinit();
         self.arena.deinit();
-        self.tmp.cleanup();
+        self.tmp.deinit(Harness.io);
+    }
+
+    fn cleanTmp(tmp: *std.testing.TmpDir, _: std.Io) void {
+        tmp.cleanup();
     }
 
     fn write(self: *Packaged, path: []const u8, text: []const u8) !void {
-        try self.tmp.dir.writeFile(Harness.io, .{ .sub_path = path, .data = text });
+        try self.tmp.borrow().dir.writeFile(Harness.io, .{ .sub_path = path, .data = text });
     }
 
     fn uriOf(self: *Packaged, path: []const u8) ![]const u8 {

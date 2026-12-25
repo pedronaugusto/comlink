@@ -3,6 +3,7 @@
 //! `std.Build.Configuration` over the build protocol, and gantry's reader turns that into modules,
 //! each a root file and the module each import name reaches.
 const std = @import("std");
+const aegis = @import("aegis");
 const conduit = @import("conduit");
 const build = @import("gantry").zig_build;
 const seam = @import("input.zig");
@@ -65,7 +66,7 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, root: []const u8, argv: []const 
     // A poisoned configuration is deleted when the build exits: it is read while the build waits.
     const resolved = try std.Io.Dir.path.resolveAlloc(a, &.{ root, path });
     const bytes = try seam.file(io, resolved, a, .fromRaw(256 * 1024 * 1024));
-    const configuration = try build.load(a, bytes);
+    const configuration = try build.load(a, bytes, .{});
     var out_buffer: [16]u8 = undefined;
     var to = stdin.borrow().writerStreaming(io, &out_buffer);
     try to.interface.writeStruct(std.zig.Client.Message.Header{ .tag = .exit, .bytes_len = 0 }, .little);
@@ -119,17 +120,21 @@ fn readSilent(gpa: std.mem.Allocator, io: std.Io, root: []const u8) anyerror!Con
     return read(gpa, io, root, &.{ "/bin/sh", "-c", "echo $$ > written && mv written pid && exec sleep 600" }, null);
 }
 
-/// The process's number in the file `pid` of `dir`, once it is there.
-fn silentPid(io: std.Io, dir: std.Io.Dir) !i32 {
+/// The process's number in the file `pid` of the directory `root`, once it is there.
+fn silentPid(io: std.Io, root: []const u8) !i32 {
+    const between: aegis.units.Duration(.millisecond, u32) = .fromRaw(5);
+    const gpa = std.testing.allocator;
+    const path = try std.Io.Dir.path.join(gpa, &.{ root, "pid" });
+    defer gpa.free(path);
     for (0..2000) |_| {
-        var buffer: [32]u8 = undefined;
-        const text = dir.readFile(io, "pid", &buffer) catch |err| switch (err) {
+        const text = seam.file(io, path, gpa, .fromRaw(32)) catch |err| switch (err) {
             error.FileNotFound => {
-                try io.sleep(.fromMilliseconds(5), .awake);
+                try io.sleep(between.toIoDuration(), .awake);
                 continue;
             },
             else => |other| return other,
         };
+        defer gpa.free(text);
         return std.fmt.parseInt(i32, std.mem.trim(u8, text, " \n"), 10);
     }
     return error.BuildNotStarted;
@@ -144,7 +149,7 @@ test "a read cancelled ends the build it started" {
     const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
     var reading = try io.concurrent(readSilent, .{ std.testing.allocator, io, root });
-    const started = silentPid(io, tmp.dir);
+    const started = silentPid(io, root);
     const running = if (started) |pid| Watch.alive(pid) else |_| false;
     try std.testing.expectError(error.Canceled, reading.cancel(io));
     try std.testing.expect(running);

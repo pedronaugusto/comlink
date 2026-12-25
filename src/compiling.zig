@@ -76,7 +76,7 @@ pub const Options = struct {
 /// the first build into it.
 pub const Prefix = struct {
     path: []const u8,
-    lock: std.Io.File,
+    lock: aegis.own.File,
 
     /// The most sessions on one project at once.
     const most = 64;
@@ -91,13 +91,13 @@ pub const Prefix = struct {
                 error.WouldBlock => continue, // Another session's.
                 else => |e| return e,
             };
-            return .{ .path = path, .lock = lock };
+            return .{ .path = path, .lock = .init(lock) };
         }
         return error.TooManySessions;
     }
 
-    pub fn release(prefix: Prefix, io: std.Io) void {
-        prefix.lock.close(io);
+    pub fn release(prefix: *Prefix, io: std.Io) void {
+        prefix.lock.deinit(io);
     }
 };
 
@@ -204,7 +204,7 @@ const Session = struct {
         if (named.len == 0 or named.len > max_path) return error.MalformedConfigurationPath;
         const path = try std.Io.Dir.path.resolveAlloc(a, &.{ s.options.root, named });
         const bytes = try seam.file(s.io, path, a, .fromRaw(256 * 1024 * 1024));
-        const configuration = try build.load(a, bytes);
+        const configuration = try build.load(a, bytes, .{});
         return stepNamed(&configuration, glint.Compiled.step_name) != null;
     }
 
@@ -396,12 +396,12 @@ test "two sessions on one project have a prefix each, and one that ended leaves 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const directory = try std.Io.Dir.path.join(a, &.{ try tmp.dir.realPathFileAlloc(io, ".", a), "comlink" });
-    const first: Prefix = try .take(io, a, directory);
-    const second: Prefix = try .take(io, a, directory);
+    var first: Prefix = try .take(io, a, directory);
+    var second: Prefix = try .take(io, a, directory);
     defer second.release(io);
     try std.testing.expect(!std.mem.eql(u8, first.path, second.path));
     first.release(io);
-    const third: Prefix = try .take(io, a, directory);
+    var third: Prefix = try .take(io, a, directory);
     defer third.release(io);
     try std.testing.expectEqualStrings(first.path, third.path);
 }

@@ -88,7 +88,7 @@ pub const Lines = struct {
     const stride = 4096;
 
     /// A character's start, and its position.
-    const Mark = struct { byte: usize, at: Position };
+    pub const Mark = struct { byte: usize, at: Position };
 
     /// The table of `text`, which it reads as long as it is used; its marks are on `a`.
     pub fn init(a: std.mem.Allocator, text: []const u8, encoding: Encoding) std.mem.Allocator.Error!Lines {
