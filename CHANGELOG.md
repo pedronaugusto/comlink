@@ -22,15 +22,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `~/.cache/comlink`, which only the user enters; `TMPDIR` and `/tmp` hold none. `Watch.socketPath`
   takes that directory (`Watch.directory`) and gives null for none, and `hook.run` takes it where
   it took `tmpdir`.
-- `Watch.Request` is a union: `present` asks only whether the watcher is there, `changes` names the
-  directory the session is in, `drain` the one file to forget. `Watch.Answer` has `joined`, for the
-  first question from a directory not watched before, and `Watch` no `root`. The two ends are one
-  version's: end a session's watcher with the session, or its hooks say it did not run.
+- `Watch.Request` is a union: `present` asks only whether the watcher is there,
+  `Watch.Request.changes` names the directory the session is in, `Watch.Request.drain` the one
+  file to forget. `Watch.Answer` has `joined`, for the first question from a directory not
+  watched before, and `Watch.root` is gone. The two ends are one version's: end a session's
+  watcher with the session, or its hooks say it did not run.
 - `Workspace.callees` takes a null byte for the calls in no declaration of a file.
 - `protocol.accept` is gone: `protocol.read` reads a message, `protocol.readExact` a value written
   back as it came, and `protocol.write` writes one. `hook.accept` is gone with it.
 - `Workspace.opened` takes no allocator, `Workspace.savedAs` fails as a read does, and
   `Workspace.textGiven` gives a text comlink could not take, where it gave null.
+- `Server.unsaved` is gone: whether an open document's text is other than its file's is the
+  `edited` of its `Workspace.record`.
+- `protocol.CallsParams.item` has a `kind`, the symbol's, 0 where none is given: a literal
+  without it compiles as before.
 
 ### Changed
 
@@ -44,6 +49,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Compiled types for a package whose `build.zig.zon` has `.tools` and no `.dev_dependencies`:
   comlink builds it with `bay dev`, as it does one with `.dev_dependencies`.
+  `compiling.developedWithBay` is true for either, and false for a file that does not parse.
 - The modules of a package bay develops are read from its development build (`bay dev`), so what
   only its tests import is found too. Without bay they are the ones `zig build` names, as before.
 - Before a package is built, a rename reaches the struct literal of a variable that writes its type
