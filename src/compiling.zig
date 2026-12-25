@@ -413,14 +413,20 @@ test "of what a build wrote, the end is kept" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    const script = "head -c 100000 /dev/zero | tr '\\0' x >&2; echo LAST LINE >&2; exit 1";
+    // More than is kept, and than a pipe holds.
+    const script = "dd if=/dev/zero bs=1000 count=100 >&2 2>/dev/null; echo LAST LINE >&2; exit 1";
     const session: Session = .{ .gpa = std.testing.allocator, .io = io, .options = .{ .argv = &.{ "/bin/sh", "-c", script }, .root = root, .prefix = root, .cache = root } };
     var ran = try session.runBuild(&.{});
     defer ran.deinit();
+    const count = ran.stderr.count;
+    const kept = ran.stderr.written();
+    errdefer std.debug.print("the build's end: {f}; it wrote {d} bytes, the last of them \"{f}\"\n", .{ ran.term(), count, std.ascii.hexEscape(kept[kept.len -| 200..], .lower) });
+    try std.testing.expectEqual(conduit.Child.Term{ .exited = 1 }, ran.ended.term);
     try std.testing.expect(!ran.succeeded);
+    try std.testing.expectEqual(100_000 + "LAST LINE\n".len, count);
     try std.testing.expect(ran.stderr.cut());
-    try std.testing.expectEqual(max_output, ran.stderr.written().len);
-    try std.testing.expectStringEndsWith(ran.stderr.written(), "xLAST LINE\n");
+    try std.testing.expectEqual(max_output, kept.len);
+    try std.testing.expectStringEndsWith(kept, "\x00LAST LINE\n");
     try std.testing.expectEqualStrings("", ran.stdout.written());
 }
 
