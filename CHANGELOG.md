@@ -36,6 +36,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `edited` of its `Workspace.record`.
 - `protocol.CallsParams.item` has a `kind`, the symbol's, 0 where none is given: a literal
   without it compiles as before.
+- `compiling.developedWithBay` names its error set, `std.mem.Allocator.Error`, which held the same
+  error before.
 
 ### Changed
 
