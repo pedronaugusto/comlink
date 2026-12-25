@@ -10,20 +10,20 @@
             .hash = "aegis-0.5.1-rsxourZqDgA5PtZgqxWGXDk3Pi5lhNR_x5RuATjKxETM",
         },
         .glint = .{
-            .url = "git+https://github.com/pedronaugusto/glint?ref=v0.9.3#7662f41f7d255536ea636a6677770246717738af",
-            .hash = "glint-0.9.3-3jcpoZXPGgD2WsZsvKQDw5kggXEvTyXebcLudOY9CbCV",
+            .url = "git+https://github.com/pedronaugusto/glint?ref=v0.10.1#a819e8f916e78dcf5b1e8c9969df11244d9160cb",
+            .hash = "glint-0.10.1-3jcpoSReHwDtcLFv2gaQTRPr5unuYEEDZrooSZzd42jF",
         },
         .strand = .{
             .url = "git+https://github.com/pedronaugusto/strand?ref=v0.16.2#9d79523260da3c3ceac2eb670c17651ef39d316e",
             .hash = "strand-0.16.2-8LNWVgnXJwCVOB1XcowXouHSNxRlq8E1YbWf2ge4nXaS",
         },
         .conduit = .{
-            .url = "git+https://github.com/pedronaugusto/conduit?ref=v0.11.3#397cad3c0d8f8893a60efb51f7e00273598ef500",
-            .hash = "conduit-0.11.3-4rIA78s1GACVnw64zY5GRegjmBpUGZaoZlUQ0sGSevPq",
+            .url = "git+https://github.com/pedronaugusto/conduit?ref=v0.12.0#89ceebda83d025e5fbf951975123fb1c6e4117e6",
+            .hash = "conduit-0.12.0-4rIA71-7GACmh3pgUcOZBl4EP6muudVAwZ_W7Bk22h_2",
         },
         .gantry = .{
-            .url = "git+https://github.com/pedronaugusto/gantry?ref=v0.5.1#8da949640a7872d924066406602e36817336eb74",
-            .hash = "gantry-0.5.1-1iNrkcoRDgA9RBKznOuQhJ00DIyE2QK_S20oOSrI2-mm",
+            .url = "git+https://github.com/pedronaugusto/gantry?ref=v0.5.3#81e197ec13d4252d802ebde2fc44842800df4cf8",
+            .hash = "gantry-0.5.3-1iNrkfxBDwCUHf-7FO4nV3r82oZ5NyW2TyP9D1Mu2TKo",
         },
         .reactor = .{
             .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.10.4#adf08ab6187cdf085d0649122b99f6e178316e5e",
@@ -34,8 +34,8 @@
             .hash = "ensign-0.4.2-6eMTDybABQDqcoxem_cOyWsedvvCv9bh2jbskj6ItdyF",
         },
         .lookout = .{
-            .url = "git+https://github.com/pedronaugusto/lookout?ref=v0.8.3#71470619efad5eff50701f5d1d286dfdc718b468",
-            .hash = "lookout-0.8.3-EbT0_5b_FAAai_oR8Z_Op4-R_d8jG2pheBOuFaRIIHU9",
+            .url = "git+https://github.com/pedronaugusto/lookout?ref=v0.9.1#fefc4b60414050c1d6b2a09d0ec9e45644fccd00",
+            .hash = "lookout-0.9.1-EbT0_7X8GADIJY4sSUSattRCXRkx3cB0rAYesnnQ2-Ha",
         },
     },
     .dev_dependencies = .{
