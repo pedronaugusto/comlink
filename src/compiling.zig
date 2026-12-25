@@ -413,9 +413,10 @@ test "of what a build wrote, the end is kept" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
     defer std.testing.allocator.free(root);
-    // More than is kept, and than a pipe holds.
+    // More than is kept, and than a pipe holds. The name after the script is its $0, and ends the shell's own
+    // options: FreeBSD's reads those the run adds, `--prefix` first, as its own without one.
     const script = "dd if=/dev/zero bs=1000 count=100 >&2 2>/dev/null; echo LAST LINE >&2; exit 1";
-    const session: Session = .{ .gpa = std.testing.allocator, .io = io, .options = .{ .argv = &.{ "/bin/sh", "-c", script }, .root = root, .prefix = root, .cache = root } };
+    const session: Session = .{ .gpa = std.testing.allocator, .io = io, .options = .{ .argv = &.{ "/bin/sh", "-c", script, "sh" }, .root = root, .prefix = root, .cache = root } };
     var ran = try session.runBuild(&.{});
     defer ran.deinit();
     const count = ran.stderr.count;
