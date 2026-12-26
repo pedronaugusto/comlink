@@ -1,9 +1,11 @@
 # comlink
 
-A language server for Zig, built on the family's packages: glint parses and binds, gantry reads
-the build, strand speaks JSON, reactor carries the I/O, aegis lays out every table. One binary,
-`comlink`, speaks the Language Server Protocol on stdin and stdout. The design is in
-[docs/design.md](docs/design.md).
+comlink is a language server for Zig: definitions, references, renames, completion, hover,
+formatting and diagnostics, in any editor that speaks the Language Server Protocol. It asks a
+package's own build which modules there are and what the compiler made of its types, so a name is
+followed through both, and it shows the findings of the linter
+[glint](https://github.com/pedronaugusto/glint) while you work. It is one program, `comlink`, on
+stdin and stdout. The design is in [docs/design.md](docs/design.md).
 
 It answers today:
 - `textDocument/definition`: the declaration a name, a member access, an enum literal, a
@@ -53,11 +55,19 @@ It answers today:
 
 ## Install
 
-`comlink` goes onto your `PATH` with bay, which fetches it over SSH and builds it (ReleaseSafe)
-into `~/.local/bin`:
+Requires Zig 0.17.1. Build `comlink` into a directory on your `PATH`, here `~/.local/bin`:
 
+```sh
+git clone https://github.com/pedronaugusto/comlink
+cd comlink
+zig build --release=safe --prefix ~/.local
 ```
-bay install git+ssh://git@github.com/pedronaugusto/comlink
+
+[bay](https://github.com/pedronaugusto/bay) does the same in one command, and
+`bay install --update comlink` brings it up to date:
+
+```sh
+bay install git+https://github.com/pedronaugusto/comlink
 ```
 
 It runs on no 32-bit targets.

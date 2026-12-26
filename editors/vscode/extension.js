@@ -23,7 +23,7 @@ async function start(context) {
     await client.start();
   } catch (err) {
     const choice = await vscode.window.showErrorMessage(
-      `comlink did not start (${err.message}). Install it with \`bay install git+ssh://git@github.com/pedronaugusto/comlink\`, or set comlink.path.`,
+      `comlink did not start (${err.message}). Install it with \`bay install git+https://github.com/pedronaugusto/comlink\`, or set comlink.path.`,
       "Open settings",
     );
     if (choice) vscode.commands.executeCommand("workbench.action.openSettings", "comlink.path");

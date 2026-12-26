@@ -18,7 +18,7 @@
         "comlink.path": {
           "type": "string",
           "default": "",
-          "markdownDescription": "The comlink program. Empty: `comlink` on `PATH` (`bay install git+ssh://git@github.com/pedronaugusto/comlink` puts it there)."
+          "markdownDescription": "The comlink program. Empty: `comlink` on `PATH` (`bay install git+https://github.com/pedronaugusto/comlink` puts it there)."
         },
         "comlink.zig": {
           "type": "string",

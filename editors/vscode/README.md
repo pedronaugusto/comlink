@@ -8,7 +8,7 @@ This extension only starts the `comlink` program. It bundles, downloads and buil
 Install comlink with bay first, which puts it in `~/.local/bin`:
 
 ```
-bay install git+ssh://git@github.com/pedronaugusto/comlink
+bay install git+https://github.com/pedronaugusto/comlink
 ```
 
 ## Settings

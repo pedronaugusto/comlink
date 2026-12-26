@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The README says what comlink does first, and how to build and install it with Zig alone. Installing it with bay takes no
+  SSH key: `bay install git+https://github.com/pedronaugusto/comlink`.
 - Upgrading from 0.2, which 0.3.0's section left out: the entries of
   `configured.Configured.modules` are gantry's `zig_build.Module` (they were `build.Module` of the
   module `gantry.zig`). The fields are the same, so only a program that names the type changes, to

@@ -4,7 +4,7 @@ comlink is one program, `comlink`, speaking the Language Server Protocol on stdi
 Every editor below only starts it: install it with bay first, which puts it in `~/.local/bin`:
 
 ```
-bay install git+ssh://git@github.com/pedronaugusto/comlink
+bay install git+https://github.com/pedronaugusto/comlink
 ```
 
 It takes two options, both optional: `--zig <PROGRAM>`, the Zig whose standard library it reads
