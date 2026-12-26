@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Upgrading from 0.2, which 0.3.0's section left out: the entries of
+  `configured.Configured.modules` are gantry's `zig_build.Module` (they were `build.Module` of the
+  module `gantry.zig`). The fields are the same, so only a program that names the type changes, to
+  gantry 0.6's.
+
 ## [0.3.0] - 2026-12-25
 
 ### Breaking

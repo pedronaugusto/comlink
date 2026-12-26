@@ -60,6 +60,8 @@ into `~/.local/bin`:
 bay install git+ssh://git@github.com/pedronaugusto/comlink
 ```
 
+It runs on no 32-bit targets.
+
 ## Editors
 
 Each editor only starts `comlink`, installed as above. [editors/README.md](editors/README.md) has
