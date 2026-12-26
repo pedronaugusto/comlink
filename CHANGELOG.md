@@ -15,6 +15,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   module `gantry.zig`). The fields are the same, so only a program that names the type changes, to
   gantry 0.6's.
 
+### Removed
+
+- The `comlink` module: comlink is a program, and its package exports no module. With it go `name`, `rpc`, `protocol`,
+  `position`, `uri`, `Names`, `Workspace`, `configured`, `compiling`, `Server`, `toolchain`, `input`, `Watch` and `hook`.
+  They were the program's own parts, for it and its tests. A project that needs comlink runs the program.
+
 ## [0.3.0] - 2026-12-25
 
 ### Breaking

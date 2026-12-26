@@ -2,8 +2,8 @@ const std = @import("std");
 const name = @import("src/name.zig").name;
 const zon = @import("build.zig.zon");
 
-/// What a project that depends on comlink builds: the `comlink` module and the language server
-/// program, installed under the package's name. The tests and the gate are `dev`'s.
+/// The language server program, installed under the package's name. comlink is a program: it
+/// exports no module. The tests and the gate are `dev`'s.
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -13,10 +13,9 @@ pub fn build(b: *std.Build) void {
 
 const dependencies = [_][]const u8{ "aegis", "glint", "strand", "gantry", "conduit", "reactor", "lookout" };
 
-/// The module a dependent imports, its name and root literals: the gate's changelog check reads
-/// what a release exported from this text, at the release's tag.
+/// The server's parts, for the program and for the transcripts' driver.
 fn comlinkModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) *std.Build.Module {
-    const module = b.addModule("comlink", .{ .root_source_file = b.path("src/comlink.zig"), .target = target, .optimize = optimize });
+    const module = b.createModule(.{ .root_source_file = b.path("src/comlink.zig"), .target = target, .optimize = optimize });
     addImports(module, b, target, optimize);
     return module;
 }
@@ -84,7 +83,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         .target = target,
         .optimize = transcripts_optimize,
         .imports = &.{
-            .{ .name = name, .module = driven.module(name) },
+            .{ .name = name, .module = comlinkModule(driven.builder, target, transcripts_optimize) },
             .{ .name = "conduit", .module = driven.builder.dependency("conduit", .{ .target = target, .optimize = transcripts_optimize }).module("conduit") },
             .{ .name = "transcripts_options", .module = transcripts_options.createModule() },
         },
