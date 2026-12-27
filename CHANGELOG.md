@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `configured.Configured.modules` are gantry's `zig_build.Module` (they were `build.Module` of the
   module `gantry.zig`). The fields are the same, so only a program that names the type changes, to
   gantry 0.6's.
+- Pins reactor 0.11.3, conduit 0.13.1, lookout 0.10.1 and glint 0.14.0.
 
 ### Removed
 
