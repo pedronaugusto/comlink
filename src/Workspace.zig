@@ -455,7 +455,7 @@ fn compare(self: *Workspace, id: FileId) ReadError!void {
 fn onDisk(self: *Workspace, id: FileId) ReadError!union(enum) { given: Stamp, other, none } {
     const text = self.textGiven(id) orelse return .none;
     // Looked at before it is read: a change made between the two is seen at the next question.
-    const stamp: Stamp = if (std.Io.Dir.cwd().statFile(self.io, self.path(id), .{})) |stat| .of(stat) else |err| switch (err) {
+    const stamp: Stamp = if (seam.stat(self.io, std.Io.Dir.cwd(), self.path(id))) |stat| .of(stat) else |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return .none,
     };
@@ -515,7 +515,7 @@ fn lose(self: *Workspace, id: FileId) void {
 fn follow(self: *Workspace, id: FileId) ReadError!void {
     const owner = self.record(id);
     const known = owner.disk orelse return;
-    const stamp: Stamp = if (std.Io.Dir.cwd().statFile(self.io, self.path(id), .{})) |stat| .of(stat) else |err| switch (err) {
+    const stamp: Stamp = if (seam.stat(self.io, std.Io.Dir.cwd(), self.path(id))) |stat| .of(stat) else |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return, // Gone, or not to be read now: the editor's text is what there is.
     };
@@ -717,7 +717,7 @@ pub fn ensureRead(self: *Workspace, id: FileId) ReadError!bool {
     if (owner.lost) return false;
     if (owner.looked == self.question) return owner.current != null;
     const file_path = self.names.get(owner.path);
-    const stamp: Stamp = if (std.Io.Dir.cwd().statFile(self.io, file_path, .{})) |stat| .of(stat) else |err| switch (err) {
+    const stamp: Stamp = if (seam.stat(self.io, std.Io.Dir.cwd(), file_path)) |stat| .of(stat) else |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return self.unread(owner),
     };
@@ -816,7 +816,7 @@ fn readDirectory(self: *Workspace, a: std.mem.Allocator, directory: []const u8, 
                 }
                 // One deleted since it was listed is no file of the package; any other holds uses
                 // that an answer without it would leave out unsaid.
-                _ = entry.dir.statFile(self.io, entry.basename, .{}) catch |err| switch (err) {
+                _ = seam.stat(self.io, entry.dir, entry.basename) catch |err| switch (err) {
                     error.FileNotFound => continue,
                     error.Canceled => return error.Canceled,
                     else => {},

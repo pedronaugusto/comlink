@@ -59,6 +59,9 @@ For Zig code that imports the `comlink` module; an editor or Claude Code changes
   question, and takes its files away then too.
 - A session's watcher that hears of no new files any more, as its events ended, looks through the
   trees at each question, so the new `.zig` files a Bash command makes are checked all the same.
+### Fixed
+
+- A file the editor or an `@import` names by a name longer than the file system's names may be is one that cannot be read, whatever the build mode.
 
 ## [0.4.0] - 2026-12-27
 

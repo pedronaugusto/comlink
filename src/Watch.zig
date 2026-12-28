@@ -214,7 +214,7 @@ const Held = struct {
         const path = std.mem.print(&buffer, "{s}/{s}", .{ std.mem.trimEnd(u8, in, "/"), std.Io.Dir.path.basename(given) }) catch |err|
             return log.warn("{s} is not watched: {t}", .{ given, err });
         if (skipped((h.rootOf(path) orelse return).real, path)) return;
-        const now: Stamp = if (std.Io.Dir.cwd().statFile(io, path, .{})) |stat| .of(stat) else |err| switch (err) {
+        const now: Stamp = if (input.stat(io, std.Io.Dir.cwd(), path)) |stat| .of(stat) else |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return,
         };
@@ -256,7 +256,7 @@ const Held = struct {
                         log.warn("{s}/{s} is not watched: {t}", .{ root, entry.path, err });
                         continue;
                     };
-                    const stamp: ?Stamp = if (!seeding) null else if (entry.dir.statFile(io, entry.basename, .{})) |stat| .of(stat) else |err| switch (err) {
+                    const stamp: ?Stamp = if (!seeding) null else if (input.stat(io, entry.dir, entry.basename)) |stat| .of(stat) else |err| switch (err) {
                         error.Canceled => return error.Canceled,
                         // A file that cannot be looked at now is unstamped: named at the next question.
                         else => null,
@@ -384,7 +384,7 @@ pub fn answer(w: *Watch, io: std.Io, a: std.mem.Allocator, request: Request) !An
     var i: usize = 0;
     while (i < held.files.count()) {
         const path = held.files.keys()[i];
-        const now: Stamp = if (std.Io.Dir.cwd().statFile(io, path, .{})) |stat| .of(stat) else |err| switch (err) {
+        const now: Stamp = if (input.stat(io, std.Io.Dir.cwd(), path)) |stat| .of(stat) else |err| switch (err) {
             error.FileNotFound, error.NotDir => {
                 held.files.swapRemoveAt(i);
                 continue;

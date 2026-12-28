@@ -43,14 +43,21 @@ pub fn child(io: std.Io, stream: std.Io.File, buffer: []u8) std.Io.File.Reader {
     return stream.readerStreaming(io, buffer);
 }
 
+/// What `path` in `dir`, one a client or a link gives, leads to. `access` is asked first: it has an error on every system
+/// for a name longer than the file system's names may be, and std's stat has not.
+pub fn stat(io: std.Io, dir: std.Io.Dir, path: []const u8) (std.Io.Dir.AccessError || std.Io.Dir.StatFileError)!std.Io.File.Stat {
+    try dir.access(io, path, .{});
+    return dir.statFile(io, path, .{});
+}
+
 /// What the entry `name` of `dir` is, which its listing gave as `listed`: a link to a file is the
 /// file it is, one to a directory stays a link, which no walk follows, and one a file system lists
 /// with no kind (some network and FUSE mounts) is looked at. `error.FileNotFound` for a link to
 /// nothing.
-pub fn kindOf(io: std.Io, dir: std.Io.Dir, name: []const u8, listed: std.Io.File.Kind) std.Io.Dir.StatFileError!std.Io.File.Kind {
+pub fn kindOf(io: std.Io, dir: std.Io.Dir, name: []const u8, listed: std.Io.File.Kind) (std.Io.Dir.AccessError || std.Io.Dir.StatFileError)!std.Io.File.Kind {
     const kind = if (listed == .unknown) (try dir.statFile(io, name, .{ .follow_symlinks = false })).kind else listed;
     if (kind != .sym_link) return kind;
-    const target = (try dir.statFile(io, name, .{})).kind;
+    const target = (try stat(io, dir, name)).kind;
     return if (target == .directory) .sym_link else target;
 }
 
@@ -102,4 +109,20 @@ test "an entry is what it is where its listing does not say, and a link to a dir
         for ([_]std.Io.File.Kind{ listed, .unknown }) |as| try std.testing.expectEqual(kind, try kindOf(io, tmp.dir, name, as));
     }
     try std.testing.expectError(error.FileNotFound, kindOf(io, tmp.dir, "nothing", .sym_link));
+}
+
+test "a name longer than any is NameTooLong, a client's or a link's, and never reaches std's stat" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const past: [256]u8 = @splat('n');
+    // A stat would be a cancel.
+    const faults = try @import("shakedown").FaultIo.init(std.testing.allocator, io, .{ .plan = &.{.{ .at = .{ .nth = .{ .call = .dirStatFile, .n = 1 } }, .fault = .cancel }} });
+    defer faults.deinit();
+    // Windows says of it that it is a bad one.
+    const expected = if (@import("builtin").target.os.tag == .windows) error.BadPathName else error.NameTooLong;
+    try std.testing.expectError(expected, stat(faults.io(), tmp.dir, &past));
+    if (@import("builtin").target.os.tag == .windows) return; // A link there takes a privilege.
+    try tmp.dir.symLink(io, &past, "link", .{});
+    try std.testing.expectError(error.NameTooLong, kindOf(faults.io(), tmp.dir, "link", .sym_link));
 }
