@@ -3,6 +3,7 @@
 //! and the build's protocol and the configuration it writes are read here and nowhere else; what
 //! reads the bytes these hand back parses them as the input they are.
 const std = @import("std");
+const builtin = @import("builtin");
 const aegis = @import("aegis");
 
 /// The bytes of the file at `path` (absolute, or from the working directory), at most `limit`
@@ -43,10 +44,10 @@ pub fn child(io: std.Io, stream: std.Io.File, buffer: []u8) std.Io.File.Reader {
     return stream.readerStreaming(io, buffer);
 }
 
-/// What `path` in `dir`, one a client or a link gives, leads to. `access` is asked first: it has an error on every system
-/// for a name longer than the file system's names may be, and std's stat has not.
+/// What `path` in `dir`, one a client or a link gives, leads to. `access` is asked first: it has an error for a name
+/// longer than the file system's names may be, and std's stat has not. On Windows it is the other way about.
 pub fn stat(io: std.Io, dir: std.Io.Dir, path: []const u8) (std.Io.Dir.AccessError || std.Io.Dir.StatFileError)!std.Io.File.Stat {
-    try dir.access(io, path, .{});
+    if (builtin.target.os.tag != .windows) try dir.access(io, path, .{});
     return dir.statFile(io, path, .{});
 }
 
