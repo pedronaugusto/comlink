@@ -33,6 +33,10 @@ pub const hints = @import("hints.zig");
 pub const type_definition = @import("type_definition.zig");
 /// The places of a document that name one thing.
 pub const highlight = @import("highlight.zig");
+/// What an editor may hide of a document.
+pub const folding = @import("folding.zig");
+/// What a selection grows to.
+pub const selection = @import("selection.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");
 /// The Zig comlink reads `std` from.

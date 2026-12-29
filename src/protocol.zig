@@ -77,6 +77,8 @@ pub const ClientCapabilities = struct {
         inlayHint: ?struct {} = null,
         typeDefinition: ?struct {} = null,
         documentHighlight: ?struct {} = null,
+        foldingRange: ?struct { rangeLimit: ?u32 = null, lineFoldingOnly: bool = false } = null,
+        selectionRange: ?struct {} = null,
     } = null,
     workspace: ?struct {
         semanticTokens: ?struct { refreshSupport: bool = false } = null,
@@ -122,12 +124,16 @@ pub const ServerCapabilities = struct {
     inlayHintProvider: ?bool = null,
     typeDefinitionProvider: ?bool = null,
     documentHighlightProvider: ?bool = null,
+    foldingRangeProvider: ?bool = null,
+    selectionRangeProvider: ?bool = null,
     pub const strand = .{ .fields = .{
         .signatureHelpProvider = .{ .omit = .null_value },
         .semanticTokensProvider = .{ .omit = .null_value },
         .inlayHintProvider = .{ .omit = .null_value },
         .typeDefinitionProvider = .{ .omit = .null_value },
         .documentHighlightProvider = .{ .omit = .null_value },
+        .foldingRangeProvider = .{ .omit = .null_value },
+        .selectionRangeProvider = .{ .omit = .null_value },
     } };
 };
 
@@ -319,6 +325,27 @@ pub const InlayHint = struct {
 /// A place that names what the cursor is on: read there (kind 2) or written (3).
 pub const DocumentHighlight = struct { range: Range, kind: u8 };
 
+/// Lines an editor may hide: from the end of `startLine`, or from `startCharacter` on it, to the end
+/// of `endLine`, or to `endCharacter`.
+pub const FoldingRange = struct {
+    startLine: u32,
+    startCharacter: ?u32 = null,
+    endLine: u32,
+    endCharacter: ?u32 = null,
+    /// `comment` or `imports`; none for any other.
+    kind: ?[]const u8 = null,
+    pub const strand = .{ .fields = .{ .startCharacter = .{ .omit = .null_value }, .endCharacter = .{ .omit = .null_value }, .kind = .{ .omit = .null_value } } };
+};
+
+pub const SelectionRangeParams = struct { textDocument: TextDocumentIdentifier, positions: []const Position };
+
+/// A range a selection grows to, and the one that grows to.
+pub const SelectionRange = struct {
+    range: Range,
+    parent: ?*const SelectionRange = null,
+    pub const strand = .{ .fields = .{ .parent = .{ .omit = .null_value } } };
+};
+
 /// `textDocument/formatting`'s params: the editor's options are not read, as `zig fmt` has none.
 pub const DocumentFormattingParams = struct { textDocument: TextDocumentIdentifier };
 
@@ -430,7 +457,7 @@ pub const PublishDiagnosticsParams = struct {
 };
 
 /// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
-const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, ServerCapabilities, SignatureHelp, SignatureInformation, SemanticTokens, InlayHint, DocumentHighlight, Failure };
+const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, ServerCapabilities, SignatureHelp, SignatureInformation, SemanticTokens, InlayHint, DocumentHighlight, FoldingRange, SelectionRange, Failure };
 
 /// `bytes`, a message's body or a value in one, as a `T`, its strings in `bytes` or on `a`. A member
 /// comlink does not read is passed over. A byte or an escape that is no Unicode is read as U+FFFD:

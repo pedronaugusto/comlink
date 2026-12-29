@@ -22,6 +22,8 @@ const tokens = @import("tokens.zig");
 const type_definition = @import("type_definition.zig");
 const hints = @import("hints.zig");
 const highlight = @import("highlight.zig");
+const selection = @import("selection.zig");
+const folding = @import("folding.zig");
 const seam = @import("input.zig");
 const Policy = glint.Policy;
 const Server = @This();
@@ -69,7 +71,7 @@ pub const Event = union(enum) {
 
 /// A request answered from the workspace by a task, or an open document's lint, which no one
 /// asked and which runs only when no request waits.
-pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, semantic_tokens, inlay_hint, type_definition, document_highlight, lint };
+pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, semantic_tokens, inlay_hint, type_definition, document_highlight, folding_range, selection_range, lint };
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
 /// lint's id and params empty, its document `file`.
@@ -108,6 +110,15 @@ pub const Client = struct {
 
     /// Document highlight.
     highlights: bool = false,
+    /// Folding ranges; null where it takes none.
+    folds: ?struct {
+        /// The most it takes; null for any number.
+        limit: ?u32,
+        /// Whether it hides whole lines alone.
+        lines: bool,
+    } = null,
+    /// Selection ranges.
+    selections: bool = false,
 
     pub const Colours = struct {
         range: bool = true,
@@ -152,6 +163,8 @@ pub const Client = struct {
         if (document_features.inlayHint != null) client.hints = .{ .refresh = if (given.workspace) |all| (if (all.inlayHint) |each| each.refreshSupport else false) else false };
         client.type_definition = document_features.typeDefinition != null;
         client.highlights = document_features.documentHighlight != null;
+        if (document_features.foldingRange) |taken| client.folds = .{ .limit = taken.rangeLimit, .lines = taken.lineFoldingOnly };
+        client.selections = document_features.selectionRange != null;
         return client;
     }
 
@@ -174,6 +187,8 @@ pub const Client = struct {
             .inlayHintProvider = if (client.hints == null) null else true,
             .typeDefinitionProvider = if (client.type_definition) true else null,
             .documentHighlightProvider = if (client.highlights) true else null,
+            .foldingRangeProvider = if (client.folds == null) null else true,
+            .selectionRangeProvider = if (client.selections) true else null,
         };
     }
 };
@@ -734,6 +749,10 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .type_definition
     else if (std.mem.eql(u8, method, "textDocument/documentHighlight"))
         .document_highlight
+    else if (std.mem.eql(u8, method, "textDocument/foldingRange"))
+        .folding_range
+    else if (std.mem.eql(u8, method, "textDocument/selectionRange"))
+        .selection_range
     else
         return self.fail(a, id, .method_not_found, method);
     {
@@ -835,7 +854,7 @@ fn compose(self: *Server, pending: Pending) Answer {
     const id: strand.json.Raw = .{ .bytes = pending.id };
     switch (pending.query) {
         // Asked at every key, of one document.
-        .signature_help, .semantic_tokens, .inlay_hint, .document_highlight => try self.workspace.beginDocument(),
+        .signature_help, .semantic_tokens, .inlay_hint, .document_highlight, .folding_range, .selection_range => try self.workspace.beginDocument(),
         else => try self.workspace.begin(),
     }
     switch (pending.query) {
@@ -957,6 +976,16 @@ fn compose(self: *Server, pending: Pending) Answer {
             const given = protocol.read(protocol.TextDocumentPositionParams, a, pending.params) catch
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
             return self.answered(a, id, self.documentHighlight(a, given));
+        },
+        .selection_range => {
+            const given = protocol.read(protocol.SelectionRangeParams, a, pending.params) catch
+                return self.encode(failure(id, .invalid_params, "the params are no selection range params"));
+            return self.answered(a, id, self.selectionRanges(a, given));
+        },
+        .folding_range => {
+            const given = protocol.read(protocol.DocumentSymbolParams, a, pending.params) catch
+                return self.encode(failure(id, .invalid_params, "the params name no document"));
+            return self.answered(a, id, self.foldingRanges(a, given));
         },
     }
 }
@@ -1599,6 +1628,64 @@ fn documentHighlight(self: *Server, a: std.mem.Allocator, given: protocol.TextDo
         .read => 2,
         .write => 3,
     } };
+    return out;
+}
+
+/// What may be hidden of the document, as the editor hides it: to one that hides whole lines, the
+/// line a bracket closes on stays, and one fold starts on a line.
+fn foldingRanges(self: *Server, a: std.mem.Allocator, given: protocol.DocumentSymbolParams) ![]const protocol.FoldingRange {
+    const id, _ = try self.textOf(a, given.textDocument.uri) orelse return &.{};
+    const whole_lines = if (self.client.folds) |taken| taken.lines else false;
+    const limit: usize = if (self.client.folds) |taken| taken.limit orelse std.math.maxInt(u32) else std.math.maxInt(u32);
+    const lines = try self.workspace.linesOf(id, self.encoding);
+    var folds: std.ArrayList(folding.Fold) = .empty;
+    var last_line: ?u32 = null;
+    for (try folding.of(a, &self.workspace.current(id).?.parse.tree)) |fold| {
+        const range = lines.range(fold.start, fold.end);
+        if (whole_lines and fold.kind == .bracket and range.end.line == range.start.line + 1) continue; // Nothing between.
+        if (whole_lines and last_line == range.start.line) continue;
+        last_line = range.start.line;
+        try folds.append(a, fold);
+    }
+    const kept = try folding.limited(a, folds.items, limit);
+    const out = try a.alloc(protocol.FoldingRange, kept.len);
+    for (out, kept) |*to, fold| {
+        const range = lines.range(fold.start, fold.end);
+        to.* = .{
+            .startLine = range.start.line,
+            .startCharacter = if (whole_lines) null else range.start.character,
+            .endLine = if (whole_lines and fold.kind == .bracket) range.end.line - 1 else range.end.line,
+            .endCharacter = if (whole_lines) null else range.end.character,
+            .kind = switch (fold.kind) {
+                .comment => "comment",
+                .imports => "imports",
+                .bracket, .string => null,
+            },
+        };
+    }
+    return out;
+}
+
+/// What a selection at each position grows to, in the positions' order.
+fn selectionRanges(self: *Server, a: std.mem.Allocator, given: protocol.SelectionRangeParams) !?[]const protocol.SelectionRange {
+    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return null;
+    const lines = try self.workspace.linesOf(id, self.encoding);
+    const parts: selection.Parts = try .init(a, &self.workspace.current(id).?.parse.tree);
+    const out = try a.alloc(protocol.SelectionRange, given.positions.len);
+    for (out, given.positions) |*to, at| {
+        try self.io.checkCancel();
+        const spans = try parts.around(a, position.offset(text, at, self.encoding));
+        // The outermost first, each the next one's parent.
+        var parent: ?*const protocol.SelectionRange = null;
+        var index = spans.len;
+        while (index > 1) {
+            index -= 1;
+            const each = try a.create(protocol.SelectionRange);
+            each.* = .{ .range = lines.range(spans[index].start, spans[index].end), .parent = parent };
+            parent = each;
+        }
+        to.* = .{ .range = lines.range(spans[0].start, spans[0].end), .parent = parent };
+    }
     return out;
 }
 
@@ -2835,4 +2922,31 @@ test "inlay hints are written as an editor shows them, a parameter's before its 
     var out: std.Io.Writer.Allocating = .init(a);
     try protocol.write(&out.writer, a, try server.inlayHints(a, .{ .textDocument = .{ .uri = "file:///w/h.zig" }, .range = whole }));
     try std.testing.expectEqualStrings("[{\"position\":{\"line\":1,\"character\":6},\"label\":\"all:\",\"kind\":2,\"paddingRight\":true}]", out.written());
+}
+
+test "folds are whole lines to an editor that hides those, and selections nest as LSP writes them" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const server = &harness.server;
+    const a = harness.arena.allocator();
+    server.client = .of(try protocol.read(protocol.ClientCapabilities, a, "{\"textDocument\":{\"foldingRange\":{\"rangeLimit\":5000,\"lineFoldingOnly\":true},\"selectionRange\":{}}}"));
+    const offered = server.client.offered(.@"utf-16");
+    try std.testing.expectEqual(true, offered.foldingRangeProvider);
+    try std.testing.expectEqual(true, offered.selectionRangeProvider);
+    const id = try server.workspace.file("/w/f.zig");
+    try server.workspace.update(id, "// a\n// b\nfn f() void {\n    g(.{\n        1,\n    });\n}\n");
+    var out: std.Io.Writer.Allocating = .init(a);
+    try protocol.write(&out.writer, a, try server.foldingRanges(a, .{ .textDocument = .{ .uri = "file:///w/f.zig" } }));
+    try std.testing.expectEqualStrings("[{\"startLine\":0,\"endLine\":1,\"kind\":\"comment\"},{\"startLine\":2,\"endLine\":5},{\"startLine\":3,\"endLine\":4}]", out.written());
+    server.client.folds.?.lines = false;
+    out.clearRetainingCapacity();
+    const exact = try server.foldingRanges(a, .{ .textDocument = .{ .uri = "file:///w/f.zig" } });
+    try protocol.write(&out.writer, a, exact[1]);
+    try std.testing.expectEqualStrings("{\"startLine\":2,\"startCharacter\":13,\"endLine\":6,\"endCharacter\":0}", out.written());
+
+    try server.workspace.update(id, "const x = 1;");
+    out.clearRetainingCapacity();
+    try protocol.write(&out.writer, a, try server.selectionRanges(a, .{ .textDocument = .{ .uri = "file:///w/f.zig" }, .positions = &.{.{ .line = 0, .character = 6 }} }));
+    try std.testing.expectEqualStrings("[{\"range\":{\"start\":{\"line\":0,\"character\":6},\"end\":{\"line\":0,\"character\":7}},\"parent\":{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":11}},\"parent\":{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":12}}}}}]", out.written());
 }

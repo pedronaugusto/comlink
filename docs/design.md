@@ -27,6 +27,7 @@ own.
 | `textDocument/inlayHint` | The type of a constant, variable or capture that writes none, and the parameter an argument is for | `glint.Typed.declaration` and `Typed.calls` (`src/hints.zig`) |
 | `textDocument/typeDefinition` | The container a value is of, through pointers, slices, optionals and error unions | `glint.Typed.declaration` (`src/type_definition.zig`) |
 | `textDocument/documentHighlight` | The document's places that name what the cursor is on, those that write it apart | the binder and `glint.Typed`, over the document alone (`src/highlight.zig`) |
+| `textDocument/foldingRange`, `textDocument/selectionRange` | What may be hidden: brackets, comments, imports, string lines; and what a selection grows to | the document's tokens and tree alone (`src/folding.zig`, `src/selection.zig`) |
 | `$/cancelRequest` | The request's task is cancelled | `std.Io` cancellation |
 
 ## Data layout
@@ -290,6 +291,13 @@ where the type it writes does, marked `writtenType` as a definition is.
 cursor, each asked what it names, as `references` asks, and kept where that is the same
 declaration. No other file is asked about and the package is not read. A place that spells it where
 nothing says what it names is left out: a highlight has no way to say so.
+
+**Folding and selection ranges** (`src/folding.zig`, `src/selection.zig`). Folds come from the
+tokens' brackets and the lines' first characters, so a text that does not parse folds too; to an
+editor that hides whole lines, the line a bracket closes on stays shown, and past the number it takes
+the outermost are kept. A selection grows by the tree's nodes and the brackets' contents, each
+inside the next; where the text does not parse, by the brackets alone. Neither reads a type or
+another file.
 
 ## Whole packages
 
