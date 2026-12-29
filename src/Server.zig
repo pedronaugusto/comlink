@@ -3225,7 +3225,7 @@ fn madeBuild(types: usize, path: []const u8, text: []const u8, errors: []const f
     if (errors.len != 0) made.errors.files = try a.dupe(faults.File, &.{.{ .path = path, .text = text, .shown = errors }});
     if (types != 0) {
         const compilation = try Harness.gpa.create(compiling.Compilation);
-        compilation.* = .{ .gpa = Harness.gpa, .loaded = try Harness.gpa.alloc(glint.Compiled, 0), .roots = try Harness.gpa.alloc(*const glint.Compiled, types) };
+        compilation.* = .{ .gpa = Harness.gpa, .loaded = try Harness.gpa.alloc(compiling.Binary, 0), .roots = try Harness.gpa.alloc(*const glint.Compiled, types) };
         made.compilation = compilation;
     }
     return .{ .built = made };

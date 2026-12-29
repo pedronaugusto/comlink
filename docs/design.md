@@ -18,7 +18,7 @@ own.
 | `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls` | A function's calls, by the function or test they are written in, and the calls it makes, by what they name; a call no type establishes is given apart, marked `unsure` | `references`' places that are calls, and the binder over the function's own calls |
 | `textDocument/rename` | The declaration and every place `references` finds, or a refusal saying why | the same, refused where a file spelling the name does not parse, the new name would collide with or shadow a declaration, or `references` marks a place `unsure` (below) |
 | `textDocument/publishDiagnostics` | Parse and AstGen errors as you type, the errors of the package's last compile, and glint's findings | `std.zig.Ast` and `std.zig.AstGen` in-process, the compile the types come from (`src/faults.zig`), and `glint.run` |
-| `textDocument/hover` | The declaration's first line, the type the compile gives a value, its doc comment | `glint.Typed` over the binaries of the package's compile (`glint.Compiled`, their DWARF), read again after each |
+| `textDocument/hover` | The declaration's first line, the type the compile gives a value, its doc comment | `glint.Typed` over the binaries of the package's compile (`glint.Compiled`, their DWARF), each read again when a build made it anew |
 | `textDocument/completion` | A holder's members after `.`, an enum literal's tags, the declarations in scope, an `@import` string's files and modules | `glint.Typed` for a holder's type, glint's scopes for the rest, over the text completed at the cursor until it parses |
 | `textDocument/formatting` | The document as `zig fmt` writes it | `std.zig.Ast.render` in-process |
 | `textDocument/codeAction` | Each glint finding's fix as a quick fix | glint's fixes (`Report.Edit`, `glint.Fix`) |
@@ -74,7 +74,8 @@ pointer to it.
   the binder what each candidate names. An unrelated name that happens to match costs that one
   question, and only a request asks it.
 - **Compiled types** are one `glint.Compiled` per binary the package's compile made, replaced whole
-  when a newer one gives any, and taken by the workspace only while no query runs.
+  when a newer one gives any, and taken by the workspace only while no query runs. A binary the
+  newer build left as it was is shared by the two (`compiling.Binary`), and not read again.
 
 ## Incrementality
 

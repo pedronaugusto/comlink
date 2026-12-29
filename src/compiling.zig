@@ -25,17 +25,21 @@ const log = std.log.scoped(.comlink);
 /// A build's time and its binaries' reading, as logged.
 const Elapsed = aegis.units.Duration(.nanosecond, i96);
 
+/// The types one binary states: held by the compilation of each build that gave it, and by the session
+/// for the next build.
+pub const Binary = aegis.Shared(glint.Compiled, glint.Compiled.deinit);
+
 /// The types one completed build gave, on `gpa`: each binary it made that glint reads, with its
 /// files named under the package's directory; `roots` is what `glint.Typed.compiled` takes, and
 /// holds one at least.
 pub const Compilation = struct {
     gpa: std.mem.Allocator,
-    loaded: []glint.Compiled,
+    loaded: []Binary,
     roots: []*const glint.Compiled,
 
     pub fn destroy(self: *Compilation) void {
         const gpa = self.gpa;
-        for (self.loaded) |*each| each.deinit();
+        for (self.loaded) |*each| each.release();
         gpa.free(self.loaded);
         gpa.free(self.roots);
         gpa.destroy(self);
@@ -139,6 +143,7 @@ pub fn developedWithBay(a: std.mem.Allocator, bytes: []const u8) std.mem.Allocat
 /// runs ends it, and the next begins at once.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options, saves: *std.Io.Queue(Saved), sink: anytype) !void {
     var session: Session = .{ .gpa = gpa, .io = io, .options = options };
+    defer letGoOf(gpa, &session.binaries);
     while (true) {
         sink.update(.{ .started = .now(io, .real) });
         const ended = session.untilSaved(saves) catch |err| switch (err) {
@@ -164,12 +169,28 @@ const on_typed_target = builtin.target.cpu.arch == .x86_64 and builtin.target.os
 /// How far an error in a dependency or in Zig's library is followed back to a line of the package's.
 const reference_trace = "-freference-trace=32";
 
+/// A binary, and its file as it was read.
+const Held = struct { binary: Binary, stamp: Workspace.Stamp };
+
+/// Binaries by their path.
+const Binaries = std.array_hash_map.String(Held);
+
+fn letGoOf(gpa: std.mem.Allocator, given: *Binaries) void {
+    for (given.keys(), given.values()) |path, *held| {
+        gpa.free(path);
+        held.binary.release();
+    }
+    given.deinit(gpa);
+}
+
 const Session = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     options: Options,
     /// Whether the build takes a target (`b.standardTargetOptions`), as far as the last one said.
     targeted: bool = true,
+    /// Those of the last build that gave types: one the next build leaves as it is is not read again.
+    binaries: Binaries = .empty,
 
     /// The two ends a build has: its own, or a save that makes it needless.
     const End = union(enum) {
@@ -319,36 +340,48 @@ const Session = struct {
     /// Each binary at `paths` glint reads types from. One it does not read (another machine's, one
     /// LLVM wrote) gives none, which is no failure of the build's.
     fn load(s: *Session, paths: []const []const u8) !?*Compilation {
-        var loaded: std.ArrayList(glint.Compiled) = try .initCapacity(s.gpa, paths.len);
-        errdefer {
-            for (loaded.items) |*each| each.deinit();
-            loaded.deinit(s.gpa);
-        }
+        var now: Binaries = .empty;
+        errdefer letGoOf(s.gpa, &now);
         for (paths) |path| {
-            const made = glint.Compiled.load(s.gpa, s.io, path, s.options.root) catch |err| switch (err) {
+            if (now.contains(path)) continue;
+            var held = s.binaryAt(path) catch |err| switch (err) {
                 error.Canceled, error.OutOfMemory => |halt| return halt,
                 else => {
                     log.info("{s} gives no types ({t})", .{ path, err });
                     continue;
                 },
             };
-            loaded.appendAssumeCapacity(made);
+            errdefer held.binary.release();
+            const kept = try s.gpa.dupe(u8, path);
+            errdefer s.gpa.free(kept);
+            try now.put(s.gpa, kept, held);
         }
-        if (loaded.items.len == 0) {
-            loaded.deinit(s.gpa);
+        if (now.count() == 0) {
+            now.deinit(s.gpa);
             return null;
         }
-        const kept = try loaded.toOwnedSlice(s.gpa);
-        errdefer {
-            for (kept) |*each| each.deinit();
-            s.gpa.free(kept);
-        }
-        const roots = try s.gpa.alloc(*const glint.Compiled, kept.len);
-        errdefer s.gpa.free(roots);
-        for (roots, kept) |*pointer, *each| pointer.* = each;
         const compilation = try s.gpa.create(Compilation);
-        compilation.* = .{ .gpa = s.gpa, .loaded = kept, .roots = roots };
+        errdefer s.gpa.destroy(compilation);
+        const loaded = try s.gpa.alloc(Binary, now.count());
+        errdefer s.gpa.free(loaded);
+        const roots = try s.gpa.alloc(*const glint.Compiled, now.count());
+        for (loaded, roots, now.values()) |*each, *root, *held| {
+            each.* = held.binary.retain();
+            root.* = each.get();
+        }
+        compilation.* = .{ .gpa = s.gpa, .loaded = loaded, .roots = roots };
+        letGoOf(s.gpa, &s.binaries);
+        s.binaries = now;
         return compilation;
+    }
+
+    /// The binary at `path`: the one held, where its file is as it was when that was read.
+    fn binaryAt(s: *Session, path: []const u8) !Held {
+        const stamp: Workspace.Stamp = .of(try std.Io.Dir.cwd().statFile(s.io, path, .{}));
+        if (s.binaries.getPtr(path)) |held| if (std.meta.eql(held.stamp, stamp)) return .{ .binary = held.binary.retain(), .stamp = stamp };
+        var made = try glint.Compiled.load(s.gpa, s.io, path, s.options.root);
+        errdefer made.deinit();
+        return .{ .binary = try Binary.create(s.gpa, made), .stamp = stamp };
     }
 };
 

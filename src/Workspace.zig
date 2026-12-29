@@ -67,7 +67,7 @@ pub const Stamp = struct {
     /// No file's: a file held with it is read at the next question.
     const none: Stamp = .{ .mtime = .zero, .ctime = .zero, .size = std.math.maxInt(u64), .inode = 0 };
 
-    fn of(stat: std.Io.File.Stat) Stamp {
+    pub fn of(stat: std.Io.File.Stat) Stamp {
         return .{ .mtime = stat.mtime, .ctime = stat.ctime, .size = stat.size, .inode = stat.inode };
     }
 

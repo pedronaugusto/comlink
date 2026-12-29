@@ -2,6 +2,7 @@
 //! ones that never heard of it, compiled as the session starts and after a save, their binaries
 //! read into the workspace's types; and one of a package's tests built and run.
 const std = @import("std");
+const glint = @import("glint");
 const compiling = @import("compiling.zig");
 const Workspace = @import("Workspace.zig");
 const hints = @import("hints.zig");
@@ -339,6 +340,11 @@ test "a package whose build declares nothing for it is compiled for its types, i
     try std.testing.expectEqual(inner_end, hinted[0].at);
     try std.testing.expectStringEndsWith(hinted[0].text, "Point");
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "zig-out", .{}));
+    // Built again as it is, it gives the binaries it gave, which are not read again.
+    try building.saves.putOne(io, .saved);
+    const same = try nextBuilt(&building.queue, io);
+    defer same.discard();
+    try std.testing.expectEqualSlices(*const glint.Compiled, compilation.roots, same.compilation.?.roots);
 }
 
 test "a build that takes no target, and one with nothing of the package's to compile, end with no types and stay open to a save" {
