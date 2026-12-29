@@ -21,7 +21,7 @@ const transcripts_options = @import("transcripts_options");
 /// for another architecture than the build's host, the driver runs under an emulator (riscv64
 /// under QEMU), which is slower again: lint.lsp and navigate.lsp passed 20 s there in ReleaseSafe,
 /// so it takes Debug's bound.
-const deadline: std.Io.Duration = .fromSeconds(if (builtin.mode == .debug or transcripts_options.emulated) 120 else 20);
+const deadline: std.Io.Duration = .fromSeconds(if (builtin.optimize == .debug or transcripts_options.emulated) 120 else 20);
 
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
