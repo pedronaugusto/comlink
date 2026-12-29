@@ -136,6 +136,6 @@ test "a selection grows from the token through what holds it to the text" {
 test "a text that does not parse grows by its brackets, and an empty one is itself" {
     try expectSpans("g(a b, [c], ;\n) x", "c", &.{ "c", "[c]", "a b, [c], ;\n", "(a b, [c], ;\n)" });
     // A bracket that closes none ends none.
-    try expectSpans("{ a ) b }", "b", &.{ "b", " a ) b ", "{ a ) b }" });
+    try expectSpans("{ a ) b } x", "b", &.{ "b", " a ) b ", "{ a ) b }" });
     try expectSpans("", "", &.{});
 }
