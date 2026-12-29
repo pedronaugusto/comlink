@@ -523,7 +523,9 @@ fn valueAt(code: Code, variable: Ast.full.VarDecl, value: Node.Index, use: Node.
     };
     const up = code.above(use).?;
     const alone = switch (tree.nodeTag(up)) {
-        .grouped_expression, .@"return", .assign, .local_var_decl, .simple_var_decl, .aligned_var_decl, .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma => true,
+        // Its value, and not its type.
+        .local_var_decl, .simple_var_decl, .aligned_var_decl => tree.fullVarDecl(up).?.ast.init_node.unwrap() == use,
+        .grouped_expression, .@"return", .assign, .struct_init_dot_two, .struct_init_dot_two_comma, .struct_init_dot, .struct_init_dot_comma => true,
         .call, .call_comma, .call_one, .call_one_comma => called: {
             var buffer: [1]Node.Index = undefined;
             break :called tree.fullCall(&buffer, up).?.ast.fn_expr != use;
@@ -642,6 +644,10 @@ test "a constant is written where it is used" {
     try expectMade(.inlined, "fn f(n: u8) u8 {\n    const «»m = n + 1;\n    return m * m;\n}\n", .{ .text = each });
     try expectMade(.inlined, "fn f(n: u8) u8 {\n    const m = n + 1;\n    return «»m * m;\n}\n", .{ .text = each });
     try expectMade(.inlined, "fn f(n: u8) void {\n    const «»m: u16 = n;\n    g(m);\n}\n", .{ .text = "fn f(n: u8) void {\n    g(@as(u16, n));\n}\n" });
+    // A type of several parts in parentheses, and none about a value that stands alone.
+    const sets = "const A = error{A};\nconst B = error{B};\n";
+    try expectMade(.inlined, sets ++ "fn f() void {\n    const «»E = A || B;\n    const e: E = error.A;\n    g(e);\n}\n", .{ .text = sets ++ "fn f() void {\n    const e: (A || B) = error.A;\n    g(e);\n}\n" });
+    try expectMade(.inlined, "fn f(n: u8) void {\n    const «»m = n + 1;\n    const o: u8 = m;\n    g(o);\n}\n", .{ .text = "fn f(n: u8) void {\n    const o: u8 = n + 1;\n    g(o);\n}\n" });
     // Read or called, in the next statement alone.
     try expectMade(.inlined, "fn f(s: *S) void {\n    const «»m = s.pop();\n    g(m);\n}\n", .{ .text = "fn f(s: *S) void {\n    g(s.pop());\n}\n" });
 }
