@@ -333,12 +333,16 @@ test "a package whose build declares nothing for it is compiled for its types, i
     const found = (try workspace.definition(arena.allocator(), id, use)).?;
     try std.testing.expectEqual(std.mem.find(u8, plain_text, "sum(").?, found.start);
     try std.testing.expect(!found.written);
-    // The type `inner` does not write is hinted, and none of `boxed`, which writes its own.
+    // The type `inner` does not write is hinted, and none of `boxed`, which writes its own; there it
+    // is `Box`'s parameter that is.
     const inner_end = std.mem.find(u8, plain_text, "const inner").? + "const inner".len;
     const hinted = try hints.of(&workspace, arena.allocator(), id, 0, plain_text.len);
-    try std.testing.expectEqual(1, hinted.len);
-    try std.testing.expectEqual(inner_end, hinted[0].at);
-    try std.testing.expectStringEndsWith(hinted[0].text, "Point");
+    try std.testing.expectEqual(2, hinted.len);
+    try std.testing.expectEqual(.parameter, hinted[0].kind);
+    try std.testing.expectEqualStrings("T", hinted[0].text);
+    try std.testing.expectEqual(.type, hinted[1].kind);
+    try std.testing.expectEqual(inner_end, hinted[1].at);
+    try std.testing.expectStringEndsWith(hinted[1].text, "Point");
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "zig-out", .{}));
     // Built again as it is, it gives the binaries it gave, which are not read again.
     try building.saves.putOne(io, .saved);
@@ -396,7 +400,8 @@ test "the compile's errors come with its types: on the line that is wrong, and g
     {
         const built = try nextBuilt(&building.queue, io);
         defer built.discard();
-        try std.testing.expectEqual(null, built.compilation);
+        // The program's is refused; the tests', which never reach `main`, give their types.
+        try std.testing.expectEqual(1, built.compilation.?.roots.len);
         try std.testing.expectEqual(1, built.errors.files.len);
         const file = built.errors.files[0];
         try std.testing.expectStringEndsWith(file.path, "main.zig");

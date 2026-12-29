@@ -101,7 +101,10 @@ fn add(a: std.mem.Allocator, reading: *const Workspace.Reading, function: glint.
 /// The signature of the function pointer the declaration `callee` names is declared with.
 fn held(a: std.mem.Allocator, reading: *Workspace.Reading, callee: Ast.Node.Index) (std.mem.Allocator.Error || glint.Typed.Error)!?Signature {
     const project = reading.types.project;
-    const decl = switch (try reading.types.definition(reading.here, callee)) {
+    var named = callee;
+    // `hook.?(…)`: what is called is what the optional holds.
+    while (reading.tree().nodeTag(named) == .unwrap_optional) named = reading.tree().nodeData(named).node_and_token[0];
+    const decl = switch (try reading.types.definition(reading.here, named)) {
         .decl => |decl| decl,
         .none, .unknown => return null,
     };
@@ -211,9 +214,10 @@ test "the signature is the callee's, and the active parameter the argument's the
         // A comma inside an argument is not the call's.
         .{ .call = "call(.{ 1, 2, |3 }, 4);", .label = call_label, .active = 0, .parameter = "comptime T: type" },
         .{ .call = "_ = printf(\"\", 1, |2);", .label = "fn printf(format: [*:0]const u8, ...) c_int", .active = 2, .parameter = null },
-        .{ .call = "p.hook(1, |\"\");", .label = "fn hook(u8, [:0]const u8) void", .active = 1, .parameter = "[:0]const u8" },
+        .{ .call = "p.hook.?(1, |\"\");", .label = "fn hook(u8, [:0]const u8) void", .active = 1, .parameter = "[:0]const u8" },
     }) |case| {
-        const found = (try asked(&workspace, a, try std.mem.concat(a, u8, &.{ declared, "fn use(p: Point) void {\n    ", case.call, "\n}\n" }))).?;
+        errdefer std.debug.print("{s}\n", .{case.call});
+        const found = (try asked(&workspace, a, try std.mem.concat(a, u8, &.{ declared, "fn use(p: Point) void {\n    ", case.call, "\n}\n" }))) orelse return error.NoSignature;
         try t.expectEqual(1, found.signatures.len);
         const signature = found.signatures[0];
         try t.expectEqualStrings(case.label, signature.label);

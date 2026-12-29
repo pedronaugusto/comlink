@@ -258,7 +258,9 @@ const Session = struct {
             var asked: building.Program = undefined;
             try asked.start(s.gpa, s.io, .{ .argv = try s.command(a, targeted), .root = s.options.root, .cache = s.options.cache, .environ = s.options.environ });
             defer asked.end();
-            switch (try asked.configuration(a)) {
+            // A build given an option it does not take writes so and ends: over the protocol it says nothing.
+            const answer: ?building.Said = asked.configuration(a) catch |err| if (err == error.EndOfStream) null else return err;
+            if (answer) |said| switch (said) {
                 .configured => |configuration| {
                     s.targeted = targeted or takesTarget(&configuration);
                     var built = s.compile(a, &asked, &configuration, directory) catch |err| switch (err) {
@@ -276,10 +278,10 @@ const Session = struct {
                     // A build script the compiler refuses is refused for any machine.
                     if (errors.files.len != 0) return .{ .compilation = null, .errors = errors };
                     errors.deinit();
-                    if (count < tries.len) continue;
-                    log.warn("the package's build did not configure: what the last one said of it stays; it wrote:\n{s}", .{try asked.said()});
                 },
-            }
+            };
+            if (count == tries.len)
+                log.warn("the package's build did not configure: what the last one said of it stays; it wrote:\n{s}", .{try asked.said()});
         }
         return null;
     }
