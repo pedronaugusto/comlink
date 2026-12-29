@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+For Zig code that imports the `comlink` module; an editor or Claude Code changes nothing.
+
+- `hook.isZigTree` returns `std.Io.Cancelable!bool`, where it returned a `bool`: write `try` before it.
+
 ### Added
 
 - Compiled types in every package with a `build.zig`: its programs, libraries and tests are compiled
@@ -37,6 +43,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A save made while the package compiles ends that compile and begins the next, where it waited
   for it to end.
 - A document's address whose `%` is not followed by two hex digits names no document: `%+1` as well.
+
+### Fixed
+
+- `hook.run` and `hook.isZigTree` return `error.Canceled` when they are canceled while they look for a
+  Zig tree.
 
 ## [0.4.0] - 2026-12-27
 

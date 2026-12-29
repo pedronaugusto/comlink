@@ -15,6 +15,7 @@ const Server = @import("Server.zig");
 const protocol = @import("protocol.zig");
 const input = @import("input.zig");
 const Watch = @import("Watch.zig");
+const log = std.log.scoped(.hook);
 
 /// The hooks the plugin runs.
 pub const Event = enum {
@@ -63,40 +64,56 @@ pub const max_file: u64 = 16 << 20;
 
 /// Whether `dir` is in a Zig tree: it or a directory above it holds `build.zig`, or one of its
 /// directories, or theirs, does (a session started above its packages' clones).
-pub fn isZigTree(io: std.Io, dir: []const u8) bool {
+pub fn isZigTree(io: std.Io, dir: []const u8) std.Io.Cancelable!bool {
     var at: ?[]const u8 = dir;
     while (at) |each| : (at = std.Io.Dir.path.dirname(each)) {
-        if (holdsBuild(io, each)) return true;
+        if (try holdsBuild(io, each)) return true;
     }
     return below(io, dir, 2);
 }
 
-fn holdsBuild(io: std.Io, dir: []const u8) bool {
+fn holdsBuild(io: std.Io, dir: []const u8) std.Io.Cancelable!bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = std.mem.print(&buffer, "{s}/build.zig", .{dir}) catch return false;
-    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return false,
+    };
     return true;
 }
 
 /// The most directories `below` looks at, each level.
 const max_listed = 512;
 
-fn below(io: std.Io, dir: []const u8, depth: u8) bool {
+/// Whether a directory in `dir`, or in one of its, holds `build.zig`. What cannot be looked at
+/// holds none.
+fn below(io: std.Io, dir: []const u8, depth: u8) std.Io.Cancelable!bool {
     if (depth == 0) return false;
-    var opened = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch return false;
+    var opened = std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return false,
+    };
     defer opened.close(io);
     var entries = opened.iterate();
     var listed: usize = 0;
-    while (entries.next(io) catch return false) |entry| {
+    while (entries.next(io) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return false,
+    }) |entry| {
         if (entry.name[0] == '.' or listed == max_listed) continue;
-        // glint-ignore: Z026 -- an entry that cannot be looked at is no directory to look in
-        const kind = input.kindOf(io, opened, entry.name, entry.kind) catch continue;
+        const kind: std.Io.File.Kind = input.kindOf(io, opened, entry.name, entry.kind) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => .unknown,
+        };
         if (kind != .directory) continue;
         listed += 1;
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        // glint-ignore: Z026 -- a path past the longest is no package's
-        const path = std.mem.print(&buffer, "{s}/{s}", .{ dir, entry.name }) catch continue;
-        if (holdsBuild(io, path) or below(io, path, depth - 1)) return true;
+        const joined: ?[]const u8 = std.mem.print(&buffer, "{s}/{s}", .{ dir, entry.name }) catch |err| switch (err) {
+            // Past the system's longest path, which nothing opens.
+            error.NoSpaceLeft => null,
+        };
+        const path = joined orelse continue;
+        if (try holdsBuild(io, path) or try below(io, path, depth - 1)) return true;
     }
     return false;
 }
@@ -185,7 +202,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, event: Even
         else => return unread(a, @errorName(err)),
     };
     const root = if (given.cwd.len != 0 and std.Io.Dir.path.isAbsolute(given.cwd)) given.cwd else return "";
-    const zig = event != .edit and isZigTree(io, root);
+    const zig = event != .edit and try isZigTree(io, root);
     if (!Watch.supported) {
         return if (event == .@"session-start" and zig) try a.print("{s}\n- On this system comlink does not check Bash edits: only Edit and Write are checked.", .{guidance}) else "";
     }
@@ -287,8 +304,7 @@ const Outside = struct {
     }
 
     fn deinit(tree: *Outside, io: std.Io) void {
-        // glint-ignore: Z026 -- a tree left in /tmp is the system's to clear
-        std.Io.Dir.cwd().deleteTree(io, tree.where()) catch {};
+        std.Io.Dir.cwd().deleteTree(io, tree.where()) catch |err| log.warn("{s} is left: {t}", .{ tree.where(), err });
     }
 };
 
@@ -303,13 +319,29 @@ test "a Zig tree is a directory with build.zig, one below such a directory, or o
     try dir.createDirPath(io, "clones/pkg/src");
     try dir.createDirPath(io, "docs");
     const docs = try std.mem.print((&paths[0]), "{s}/docs", .{root});
-    try std.testing.expect(!isZigTree(io, docs));
+    try std.testing.expect(!try isZigTree(io, docs));
     try dir.writeFile(io, .{ .sub_path = "clones/pkg/build.zig", .data = "" });
     const src = try std.mem.print((&paths[1]), "{s}/clones/pkg/src", .{root});
-    try std.testing.expect(isZigTree(io, src));
-    try std.testing.expect(isZigTree(io, root));
+    try std.testing.expect(try isZigTree(io, src));
+    try std.testing.expect(try isZigTree(io, root));
     const clones = try std.mem.print((&paths[2]), "{s}/clones", .{root});
-    try std.testing.expect(isZigTree(io, clones));
+    try std.testing.expect(try isZigTree(io, clones));
+}
+
+/// Asks `isZigTree` on a task that is canceled, and has yet to end for it.
+fn askedCanceled(io: std.Io, dir: []const u8) std.Io.Cancelable!bool {
+    if (io.sleep(.fromSeconds(600), .awake)) |_| {} else |err| switch (err) {
+        error.Canceled => io.recancel(),
+    }
+    return isZigTree(io, dir);
+}
+
+test "a cancel ends the search for a Zig tree, and is no answer to it" {
+    const io = std.testing.io;
+    var tmp: Outside = try .init(io);
+    defer tmp.deinit(io);
+    var asking = try io.concurrent(askedCanceled, .{ io, tmp.where() });
+    try std.testing.expectError(error.Canceled, asking.cancel(io));
 }
 
 test "a changed file's errors are its parse's, or else its AstGen's, as the server reports them" {
