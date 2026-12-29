@@ -37,6 +37,8 @@ pub const highlight = @import("highlight.zig");
 pub const folding = @import("folding.zig");
 /// What a selection grows to.
 pub const selection = @import("selection.zig");
+/// The language's keywords, types and builtins.
+pub const words = @import("words.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");
 /// The Zig comlink reads `std` from.

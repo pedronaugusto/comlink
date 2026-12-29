@@ -22,6 +22,7 @@ const tokens = @import("tokens.zig");
 const type_definition = @import("type_definition.zig");
 const hints = @import("hints.zig");
 const highlight = @import("highlight.zig");
+const words = @import("words.zig");
 const selection = @import("selection.zig");
 const folding = @import("folding.zig");
 const seam = @import("input.zig");
@@ -110,6 +111,8 @@ pub const Client = struct {
 
     /// Document highlight.
     highlights: bool = false,
+    /// Whether a completion may be a snippet, its places filled in one after the other.
+    snippets: bool = false,
     /// Folding ranges; null where it takes none.
     folds: ?struct {
         /// The most it takes; null for any number.
@@ -163,6 +166,9 @@ pub const Client = struct {
         if (document_features.inlayHint != null) client.hints = .{ .refresh = if (given.workspace) |all| (if (all.inlayHint) |each| each.refreshSupport else false) else false };
         client.type_definition = document_features.typeDefinition != null;
         client.highlights = document_features.documentHighlight != null;
+        if (document_features.completion) |taken| if (taken.completionItem) |item| {
+            client.snippets = item.snippetSupport;
+        };
         if (document_features.foldingRange) |taken| client.folds = .{ .limit = taken.rangeLimit, .lines = taken.lineFoldingOnly };
         client.selections = document_features.selectionRange != null;
         return client;
@@ -265,6 +271,10 @@ pub fn init(self: *Server, gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writ
         const root = try std.Io.Dir.path.join(gpa, &.{ lib, "std", "std.zig" });
         defer gpa.free(root);
         self.workspace.std_root = try self.workspace.names.intern(root);
+        // Where Zig's own release holds it; a package manager's may be elsewhere, and is not looked for.
+        const reference = try std.Io.Dir.path.join(gpa, &.{ std.Io.Dir.path.dirname(lib) orelse lib, "doc", "langref.html" });
+        defer gpa.free(reference);
+        self.workspace.langref = try self.workspace.names.intern(reference);
     }
 }
 
@@ -1785,24 +1795,77 @@ fn completion(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentP
         .start = position.position(text, found.start, self.encoding),
         .end = position.position(text, found.end, self.encoding),
     };
-    const items = try a.alloc(protocol.CompletionItem, found.items.len);
-    for (items, found.items) |*item, offered| item.* = .{
-        .label = offered.label,
-        .kind = switch (offered.kind) {
-            .function => 3,
-            .field => 5,
-            .variable => 6,
-            .module => 9,
-            .file => 17,
-            .enum_member => 20,
-            .constant => 21,
+    var items: std.ArrayList(protocol.CompletionItem) = try .initCapacity(a, found.items.len);
+    for (found.items) |offered| {
+        // A function is written with a place for each argument, where none are written yet.
+        const names: ?[]const []const u8 = if (self.client.snippets and !found.called) offered.parameters else null;
+        items.appendAssumeCapacity(.{
+            .label = offered.label,
+            .kind = switch (offered.kind) {
+                .function => 3,
+                .field => 5,
+                .variable => 6,
+                .module => 9,
+                .file => 17,
+                .enum_member => 20,
+                .constant => 21,
+                .type => 22,
+            },
+            .detail = offered.detail,
+            .documentation = if (offered.documentation) |text_of| .{ .value = text_of } else null,
+            .insertTextFormat = if (names == null) null else 2,
+            .textEdit = .{ .range = range, .newText = if (names) |each| try words.call(a, offered.label, each) else offered.label },
+        });
+    }
+    switch (found.words) {
+        .none => {},
+        .everywhere => try self.offerWords(a, range, &items),
+        .builtins => try self.offerBuiltins(a, range, found.called, &items),
+    }
+    return .{ .items = items.items, .writtenType = found.written };
+}
+
+/// Adds the language's words, after every name the program declares, and the shapes of code to an
+/// editor that fills them in.
+fn offerWords(self: *Server, a: std.mem.Allocator, range: protocol.Range, items: *std.ArrayList(protocol.CompletionItem)) !void {
+    for (words.everywhere) |word| try items.append(a, .{
+        .label = word.label,
+        .kind = switch (word.kind) {
+            .keyword => 14,
             .type => 22,
         },
-        .detail = offered.detail,
-        .documentation = if (offered.documentation) |text_of| .{ .value = text_of } else null,
-        .textEdit = .{ .range = range, .newText = offered.label },
-    };
-    return .{ .items = items, .writtenType = found.written };
+        .sortText = try std.mem.concat(a, u8, &.{ "~", word.label }),
+        .textEdit = .{ .range = range, .newText = word.label },
+    });
+    if (!self.client.snippets) return;
+    for (words.shapes) |shape| try items.append(a, .{
+        .label = shape.label,
+        .kind = 15,
+        .detail = shape.detail,
+        .sortText = try std.mem.concat(a, u8, &.{ "~", shape.label }),
+        .insertTextFormat = 2,
+        .textEdit = .{ .range = range, .newText = shape.body },
+    });
+}
+
+/// Adds Zig's builtins, each with its signature and the first paragraph its reference says of it.
+fn offerBuiltins(self: *Server, a: std.mem.Allocator, range: protocol.Range, called: bool, items: *std.ArrayList(protocol.CompletionItem)) !void {
+    const builtins = try self.workspace.builtins();
+    for (builtins.keys(), builtins.values()) |label, builtin| {
+        const signature_text = try words.oneLine(a, builtin.signature);
+        const described = !std.mem.eql(u8, signature_text, label);
+        const filled = self.client.snippets and !called and described;
+        var names: std.ArrayList([]const u8) = .empty;
+        if (filled) for (try words.parameters(a, signature_text)) |span| try names.append(a, words.parameterName(signature_text[span.start..span.end]));
+        try items.append(a, .{
+            .label = label,
+            .kind = 3,
+            .detail = if (described) signature_text else null,
+            .documentation = .{ .value = builtin.summary },
+            .insertTextFormat = if (filled) 2 else null,
+            .textEdit = .{ .range = range, .newText = if (filled) try words.call(a, label, names.items) else label },
+        });
+    }
 }
 
 /// A quick fix for each glint finding the editor sends that has one, made for the document's
@@ -2949,4 +3012,29 @@ test "folds are whole lines to an editor that hides those, and selections nest a
     out.clearRetainingCapacity();
     try protocol.write(&out.writer, a, try server.selectionRanges(a, .{ .textDocument = .{ .uri = "file:///w/f.zig" }, .positions = &.{.{ .line = 0, .character = 6 }} }));
     try std.testing.expectEqualStrings("[{\"range\":{\"start\":{\"line\":0,\"character\":6},\"end\":{\"line\":0,\"character\":7}},\"parent\":{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":11}},\"parent\":{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":12}}}}}]", out.written());
+}
+
+test "a function completes as a snippet to an editor that takes one, and as its name to another" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const server = &harness.server;
+    const a = harness.arena.allocator();
+    const id = try server.workspace.file("/w/s.zig");
+    try server.workspace.update(id, "fn add(left: u8, right: u8) void {}\nfn use() void {\n    ad\n}\n");
+    const at: protocol.TextDocumentPositionParams = .{ .textDocument = .{ .uri = "file:///w/s.zig" }, .position = .{ .line = 2, .character = 6 } };
+    for ([_]bool{ false, true }) |snippets| {
+        server.client.snippets = snippets;
+        const list = (try server.completion(a, at)).?;
+        var shaped = false;
+        for (list.items) |item| {
+            if (item.kind == 15) shaped = true;
+            if (std.mem.eql(u8, item.label, "add")) {
+                try std.testing.expectEqualStrings(if (snippets) "add(${1:left}, ${2:right})$0" else "add", item.textEdit.newText);
+                try std.testing.expectEqual(if (snippets) @as(?u8, 2) else null, item.insertTextFormat);
+            }
+            if (std.mem.eql(u8, item.label, "return")) try std.testing.expectEqualStrings("~return", item.sortText.?);
+        }
+        try std.testing.expectEqual(snippets, shaped);
+    }
 }

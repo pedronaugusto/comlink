@@ -20,6 +20,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Go to type definition.
 - Document highlight: the document's places that name what the cursor is on, and which write it.
 - Folding ranges and selection ranges, in a text that does not parse as well.
+- Completion offers Zig's builtins, keywords, primitive types and snippets, and a function with a
+  place for each argument where the editor takes snippets; hover and signature help describe a
+  builtin as the installed Zig's language reference does.
 
 ### Changed
 

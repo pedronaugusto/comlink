@@ -47,6 +47,8 @@ It answers today:
 - `textDocument/typeDefinition`: the container a value is of;
 - `textDocument/documentHighlight`: the places of the document that name what the cursor is on;
 - `textDocument/foldingRange` and `textDocument/selectionRange`;
+- in completion also builtins, keywords, primitive types, snippets, and a call with a place for each
+  argument; hover and signature help of builtins from the installed Zig's language reference;
 - compiled types, in any package with a `build.zig`, which declares nothing for it: comlink has
   the package's own build (`zig build`, or `bay dev`) compile its programs, libraries and tests as
   the session starts and after each save, installing and running none of them, and reads the types

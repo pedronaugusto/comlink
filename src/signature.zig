@@ -4,6 +4,7 @@
 const std = @import("std");
 const glint = @import("glint");
 const Workspace = @import("Workspace.zig");
+const words = @import("words.zig");
 const Ast = std.zig.Ast;
 
 /// A parameter's text, from and to in its signature's `label`.
@@ -32,6 +33,10 @@ pub fn help(workspace: *Workspace, a: std.mem.Allocator, id: Workspace.FileId, a
     defer reading.end();
     const tree = reading.tree();
     const call = innermost(tree, at) orelse return null;
+    if (tree.tokenTag(tree.nodeMainToken(call.node)) == .builtin) {
+        const signature = try builtin(a, try workspace.builtins(), tree.tokenSlice(tree.nodeMainToken(call.node))) orelse return null;
+        return .{ .signatures = try a.dupe(Signature, &.{signature}), .active = call.argument };
+    }
     const types = &reading.types;
     const known = try glint.Typed.calls.at(types, reading.here, call.node) orelse return null;
     var out: std.ArrayList(Signature) = .empty;
@@ -52,9 +57,10 @@ const Call = struct { node: Ast.Node.Index, argument: u32 };
 fn innermost(tree: *const Ast, at: usize) ?Call {
     var found: ?struct { node: Ast.Node.Index, open: Ast.TokenIndex } = null;
     for (tree.nodes.items(.tag), 0..) |tag, index| switch (tag) {
-        .call, .call_comma, .call_one, .call_one_comma => {
+        .call, .call_comma, .call_one, .call_one_comma, .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => {
             const node: Ast.Node.Index = @fromBackingInt(@intCast(index)); // safe: a tree's nodes are counted in u32
-            const open = tree.nodeMainToken(node);
+            // A builtin's node is its name.
+            const open = tree.nodeMainToken(node) + @intFromBool(tree.tokenTag(tree.nodeMainToken(node)) == .builtin);
             if (tree.tokenStart(open) >= at or tree.tokenStart(tree.lastToken(node)) < at) continue;
             if (found == null or found.?.open < open) found = .{ .node = node, .open = open };
         },
@@ -62,12 +68,27 @@ fn innermost(tree: *const Ast, at: usize) ?Call {
     };
     const call = found orelse return null;
     var buffer: [1]Ast.Node.Index = undefined;
+    var builtin_buffer: [2]Ast.Node.Index = undefined;
+    const arguments = tree.builtinCallParams(&builtin_buffer, call.node) orelse tree.fullCall(&buffer, call.node).?.ast.params;
     var argument: u32 = 0;
-    for (tree.fullCall(&buffer, call.node).?.ast.params) |given| {
+    for (arguments) |given| {
         const after = tree.lastToken(given) + 1;
         if (tree.tokenTag(after) == .comma and tree.tokenStart(after) < at) argument += 1;
     }
     return .{ .node = call.node, .argument = argument };
+}
+
+/// The signature the language reference gives the builtin `name`; null where it gives none.
+fn builtin(a: std.mem.Allocator, builtins: *const words.Builtins, name: []const u8) std.mem.Allocator.Error!?Signature {
+    const known = builtins.get(name) orelse return null;
+    if (std.mem.eql(u8, known.signature, name)) return null;
+    const label = try words.oneLine(a, known.signature);
+    var parameters: std.ArrayList(Parameter) = .empty;
+    const variadic = for (try words.parameters(a, label)) |span| {
+        if (std.mem.eql(u8, label[span.start..span.end], "...")) break true;
+        try parameters.append(a, .{ .start = span.start, .end = span.end });
+    } else false;
+    return .{ .label = label, .parameters = parameters.items, .documentation = known.summary, .variadic = variadic };
 }
 
 fn add(a: std.mem.Allocator, reading: *const Workspace.Reading, function: glint.binding.Decl, out: *std.ArrayList(Signature)) std.mem.Allocator.Error!void {
@@ -220,4 +241,29 @@ test "the doc comment comes with it; outside a call, and in one of no known call
         declared ++ "fn use() void {\n    ) ( |\n}\n",
         "|",
     }) |text| try t.expectEqual(null, try asked(&workspace, a, text));
+}
+
+test "a builtin's signature is its language reference's, and there is none without one" {
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "langref.html", .data =
+        \\<h3 id="as">@as</h3><pre>@as(comptime T: type, expression) T</pre><p>A <em>coercion</em>.</p><p>More.</p>
+        \\<h3 id="max">@max</h3><pre>@max(...) T</pre>
+    });
+    var workspace: Workspace = undefined;
+    try workspace.init(t.allocator, t.io);
+    defer workspace.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    workspace.langref = try workspace.names.intern(try tmp.dir.realPathFileAlloc(t.io, "langref.html", a));
+    const as = (try asked(&workspace, a, "const x = @as(u8, |1);\n")).?;
+    try t.expectEqualStrings("@as(comptime T: type, expression) T", as.signatures[0].label);
+    try t.expectEqualStrings("A coercion.", as.signatures[0].documentation.?);
+    try t.expectEqual(1, as.active);
+    try t.expectEqual(2, as.signatures[0].parameters.len);
+    const max = (try asked(&workspace, a, "const x = @max(1, |2);\n")).?;
+    try t.expect(max.signatures[0].variadic and max.signatures[0].parameters.len == 0);
+    // One it does not hold.
+    try t.expectEqual(null, try asked(&workspace, a, "const x = @min(1, |2);\n"));
 }

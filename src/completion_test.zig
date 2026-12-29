@@ -165,3 +165,59 @@ test "an @import's string offers the files beside it" {
     try t.expectEqual(Workspace.Completion.Kind.file, found.items[0].kind);
     try t.expectEqual(at, found.start);
 }
+
+test "a name may be one of the language's words, a member none, and a builtin is told by its `@`" {
+    const a = t.allocator;
+    for ([_]struct { []const u8, Workspace.Completions.Words, bool, usize }{
+        .{ "fir", .everywhere, false, 3 },
+        .{ "p.", .none, false, 0 },
+        .{ "@", .builtins, false, 1 },
+        .{ "@int", .builtins, false, 4 },
+        .{ "1 + @as", .builtins, true, 3 },
+    }) |case| {
+        const fill, const kind, const called, const length = case;
+        const text, const at = try written(a, fill, if (called) "(i32, 1);" else ";");
+        defer a.free(text);
+        var fixture: Fixture = undefined;
+        try fixture.init(text);
+        defer fixture.deinit();
+        const found = (try fixture.workspace.completion(fixture.arena.allocator(), fixture.id, at)).?;
+        try t.expectEqual(kind, found.words);
+        try t.expectEqual(called, found.called);
+        try t.expectEqual(at - length, found.start);
+        try t.expectEqual(at, found.end);
+    }
+}
+
+test "a function is offered with its parameters' names, a method on a value without the value's" {
+    const a = t.allocator;
+    for ([_]struct { []const u8, []const u8, []const []const u8 }{
+        .{ "p.", "sum", &.{} },
+        .{ "Point.", "sum", &.{"p"} },
+        .{ "", "use", &.{ "p", "count" } },
+    }) |case| {
+        const fill, const name, const parameters = case;
+        const text, const at = try written(a, fill, "");
+        defer a.free(text);
+        var fixture: Fixture = undefined;
+        try fixture.init(text);
+        defer fixture.deinit();
+        const found = (try fixture.workspace.completion(fixture.arena.allocator(), fixture.id, at)).?;
+        const item = for (found.items) |item| {
+            if (std.mem.eql(u8, item.label, name)) break item;
+        } else return error.NotOffered;
+        try t.expectEqual(parameters.len, item.parameters.?.len);
+        for (parameters, item.parameters.?) |wanted, given| try t.expectEqualStrings(wanted, given);
+    }
+}
+
+test "hovering a builtin says what its language reference does, or how many arguments it takes" {
+    var fixture: Fixture = undefined;
+    try fixture.init("const x = @alignCast(y);\n");
+    defer fixture.deinit();
+    const a = fixture.arena.allocator();
+    const found = (try fixture.workspace.hover(a, fixture.id, 12)).?;
+    try t.expectEqualStrings("```zig\n@alignCast\n```\n\nTakes 1 argument.", found.text);
+    try t.expectEqual(10, found.start);
+    try t.expectEqual(20, found.end);
+}

@@ -12,6 +12,7 @@ const outline = @import("outline.zig");
 const Encoding = @import("position.zig").Encoding;
 const Lines = @import("position.zig").Lines;
 const Names = @import("Names.zig");
+const words = @import("words.zig");
 const seam = @import("input.zig");
 const Style = @import("uri.zig").Style;
 const host = @import("uri.zig").host;
@@ -147,6 +148,12 @@ whole: std.AutoHashMapUnmanaged(Name, u32) = .empty,
 missed: ?Name = null,
 /// The file Zig's standard library starts at, `std`'s root.
 std_root: ?Name = null,
+/// Zig's language reference on disk (`doc/langref.html` beside its library), where its builtins are
+/// described; null where none is known of.
+langref: ?Name = null,
+/// The builtins, read once something asks what one is (`builtins`), on `language_arena`.
+language: ?words.Builtins = null,
+language_arena: std.heap.ArenaAllocator,
 /// The configured build's modules, replaced whole when the build is read again.
 modules: []const Module = &.{},
 modules_arena: std.heap.ArenaAllocator,
@@ -186,6 +193,7 @@ pub fn init(self: *Workspace, gpa: std.mem.Allocator, io: std.Io) InitError!void
         .spots = undefined,
         .store = .init(gpa),
         .modules_arena = .init(gpa),
+        .language_arena = .init(gpa),
     };
     errdefer self.names_region.deinit();
     self.names = try Names.init(gpa, &self.names_region);
@@ -220,6 +228,7 @@ pub fn deinit(self: *Workspace) void {
     self.names.deinit();
     self.names_region.deinit();
     self.modules_arena.deinit();
+    self.language_arena.deinit();
     self.stale.deinit(self.gpa);
     self.joined.deinit(self.gpa);
     self.whole.deinit(self.gpa);
@@ -1280,6 +1289,26 @@ pub fn definition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize)
     return .{ .file = projected.fileOf(found.file), .start = span[0], .end = span[1], .written = types.written_reads != before };
 }
 
+/// The largest language reference read: 0.17's is 1 MB.
+const max_reference = 16 << 20;
+
+/// Zig's builtins by their names, as its language reference describes them; where that is not to be
+/// read, by name alone. Read once.
+pub fn builtins(self: *Workspace) (std.mem.Allocator.Error || std.Io.Cancelable)!*const words.Builtins {
+    if (self.language == null) {
+        const a = self.language_arena.allocator();
+        const html: []const u8 = if (self.langref) |name| seam.file(self.io, self.names.get(name), self.gpa, .fromRaw(max_reference)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
+            else => "",
+        } else "";
+        defer if (html.len != 0) self.gpa.free(html);
+        const read = try words.described(a, html);
+        self.language = if (read.count() != 0) read else try words.named(a);
+    }
+    return &self.language.?;
+}
+
 /// The replacements that make `id`'s text what `zig fmt` writes, by the renderer it runs
 /// (`std.zig.Ast.render`) over the parse the generation holds: whole lines, those that differ, so
 /// a cursor and folds outside them stay put. None for a formatted text; null for one that does not
@@ -1305,6 +1334,10 @@ pub fn hover(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (Vie
     const tree = reading.tree();
     const token = tokenAt(tree, at) orelse return null;
     const span = tokenSpan(tree, token);
+    if (tree.tokenTag(token) == .builtin) {
+        const known = (try self.builtins()).get(tree.tokenSlice(token)) orelse return null;
+        return .{ .start = span[0], .end = span[1], .text = try std.mem.concat(a, u8, &.{ "```zig\n", known.signature, "\n```\n\n", known.text }), .written = false };
+    }
     const types = &reading.types;
     const project = types.project;
     const before = types.written_reads;
@@ -1438,13 +1471,28 @@ pub const Completion = struct {
     kind: Kind,
     detail: ?[]const u8 = null,
     documentation: ?[]const u8 = null,
+    /// A function's parameters by name, empty for one with none, but the one the value before the `.`
+    /// is given for: what a call of it is written with.
+    parameters: ?[]const []const u8 = null,
 
     pub const Kind = enum { function, field, variable, constant, type, module, file, enum_member };
 };
 
 /// What `completion` offers at a place: the names, and the span of the name being written that
 /// the one chosen replaces. `written`: a holder's type came from what the source writes.
-pub const Completions = struct { start: u32, end: u32, items: []const Completion, written: bool = false };
+pub const Completions = struct {
+    start: u32,
+    end: u32,
+    items: []const Completion,
+    written: bool = false,
+    words: Words = .none,
+    /// Whether a call's arguments follow already.
+    called: bool = false,
+
+    /// The language's words that may be written there too: any, beside a name in scope, or a
+    /// builtin alone, the span from its `@` on.
+    pub const Words = enum { none, everywhere, builtins };
+};
 
 /// glint's model of a file: its scopes, declarations and names.
 pub const Model = @FieldType(glint.Project.Source, "model");
@@ -1472,6 +1520,9 @@ pub fn completion(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize)
     while (start > 0 and nameByte(text[start - 1])) start -= 1;
     var end = cursor;
     while (end < text.len and nameByte(text[end])) end += 1;
+    const called = end < text.len and text[end] == '(';
+    if (start > 0 and text[start - 1] == '@' and startsBuiltin(&self.current(id).?.parse.tree, start - 1))
+        return .{ .start = @intCast(start - 1), .end = @intCast(end), .items = &.{}, .words = .builtins, .called = called }; // safe: a source is under 4 GiB
     var reading: Reading = undefined;
     if (!try self.readAt(&reading, a, id, end, &.{if (start == end) placeholder else ""})) return null;
     defer reading.end();
@@ -1483,7 +1534,8 @@ pub fn completion(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize)
     const types = &reading.types;
     const before = types.written_reads;
     var offered: Offered = .{ .a = a, .project = types.project, .here = here };
-    if (token > 0 and tags[token - 1] == .period) {
+    const member = token > 0 and tags[token - 1] == .period;
+    if (member) {
         for (tree.nodes.items(.tag), 0..) |tag, position| {
             const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(position));
             switch (tag) {
@@ -1494,7 +1546,22 @@ pub fn completion(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize)
             }
         }
     } else try offered.inScope(reading.model(), tree, token);
-    return .{ .start = @intCast(start), .end = @intCast(end), .items = offered.items.items, .written = types.written_reads != before };
+    return .{ .start = @intCast(start), .end = @intCast(end), .items = offered.items.items, .written = types.written_reads != before, .words = if (member) .none else .everywhere, .called = called };
+}
+
+/// Whether the `@` at byte `at` starts a builtin's name, written or not: not one in a string, in a
+/// comment or of a quoted name.
+fn startsBuiltin(tree: *const std.zig.Ast, at: usize) bool {
+    const token = std.sort.lowerBound(std.zig.Ast.ByteOffset, tree.tokens.items(.start), at, struct {
+        fn order(wanted: usize, start: std.zig.Ast.ByteOffset) std.math.Order {
+            return std.math.order(wanted, start);
+        }
+    }.order);
+    if (token == tree.tokens.len or tree.tokens.items(.start)[token] != at) return false;
+    return switch (tree.tokens.items(.tag)[token]) {
+        .builtin, .invalid => true,
+        else => false,
+    };
 }
 
 fn nameByte(byte: u8) bool {
@@ -1563,7 +1630,7 @@ const Offered = struct {
         for (held.items) |each| switch (types.kindOf(each) orelse continue) {
             .keyword_enum, .keyword_union => for (try offered.inOrder(each)) |index| {
                 const decl: glint.binding.Decl = .{ .file = each.file, .index = index };
-                if (offered.declaration(decl).kind == .field) try offered.add(decl, .enum_member);
+                if (offered.declaration(decl).kind == .field) try offered.add(decl, .enum_member, false);
             },
             else => {},
         };
@@ -1584,7 +1651,7 @@ const Offered = struct {
                 .variable => as == .type,
                 .parameter, .capture => false,
             };
-            if (wanted) try offered.add(decl, if (declared.kind == .field and tagged) .enum_member else completionKind(offered.project, decl));
+            if (wanted) try offered.add(decl, if (declared.kind == .field and tagged) .enum_member else completionKind(offered.project, decl), as == .value);
         }
     }
 
@@ -1614,7 +1681,7 @@ const Offered = struct {
                 const declared = model.declarations[@backingInt(index)];
                 if (declared.kind == .field) continue;
                 if (!ordered and (declared.token >= token or (tree.firstToken(declared.node) <= token and token <= tree.lastToken(declared.node)))) continue;
-                try offered.add(.{ .file = offered.here, .index = index }, completionKind(offered.project, .{ .file = offered.here, .index = index }));
+                try offered.add(.{ .file = offered.here, .index = index }, completionKind(offered.project, .{ .file = offered.here, .index = index }), false);
             }
             scope = each.parent;
         }
@@ -1624,7 +1691,8 @@ const Offered = struct {
         return offered.project.at(decl.file).model.declarations[@backingInt(decl.index)];
     }
 
-    fn add(offered: *Offered, decl: glint.binding.Decl, kind: Completion.Kind) Error!void {
+    /// `bound`: a value stands before the name, and is a method's first argument.
+    fn add(offered: *Offered, decl: glint.binding.Decl, kind: Completion.Kind, bound: bool) Error!void {
         const declared = offered.declaration(decl);
         if ((try offered.seen.getOrPut(offered.a, declared.name)).found_existing) return;
         // The view's project is freed as the completion returns: the item's text is copied out.
@@ -1637,7 +1705,22 @@ const Offered = struct {
             .kind = kind,
             .detail = if (detail) |text| try offered.a.dupe(u8, text) else null,
             .documentation = try docComment(offered.a, offered.project, decl),
+            .parameters = if (declared.kind == .function) try offered.parametersOf(decl, bound) else null,
         });
+    }
+
+    /// The names of a function's parameters, `bound` without the first; empty for one with no name.
+    fn parametersOf(offered: *Offered, decl: glint.binding.Decl, bound: bool) std.mem.Allocator.Error![]const []const u8 {
+        const tree = &offered.project.at(decl.file).file.tree;
+        var buffer: [1]std.zig.Ast.Node.Index = undefined;
+        const proto = tree.fullFnProto(&buffer, offered.declaration(decl).node) orelse return &.{};
+        var out: std.ArrayList([]const u8) = .empty;
+        var each = proto.iterate(tree);
+        while (each.next()) |parameter| {
+            if (parameter.anytype_ellipsis3) |token| if (tree.tokenTag(token) == .ellipsis3) break;
+            try out.append(offered.a, if (parameter.name_token) |token| try offered.a.dupe(u8, tree.tokenSlice(token)) else "");
+        }
+        return if (bound and out.items.len != 0) out.items[1..] else out.items;
     }
 };
 

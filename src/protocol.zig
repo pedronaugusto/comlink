@@ -77,6 +77,7 @@ pub const ClientCapabilities = struct {
         inlayHint: ?struct {} = null,
         typeDefinition: ?struct {} = null,
         documentHighlight: ?struct {} = null,
+        completion: ?struct { completionItem: ?struct { snippetSupport: bool = false } = null } = null,
         foldingRange: ?struct { rangeLimit: ?u32 = null, lineFoldingOnly: bool = false } = null,
         selectionRange: ?struct {} = null,
     } = null,
@@ -108,8 +109,8 @@ pub const ServerCapabilities = struct {
     definitionProvider: bool = true,
     referencesProvider: bool = true,
     hoverProvider: bool = true,
-    /// A member after `.`, an `@import` string's file as it opens and after each `/`.
-    completionProvider: struct { triggerCharacters: []const []const u8 = &.{ ".", "\"", "/" } } = .{},
+    /// A member after `.`, a builtin after `@`, an `@import` string's file as it opens and after each `/`.
+    completionProvider: struct { triggerCharacters: []const []const u8 = &.{ ".", "\"", "/", "@" } } = .{},
     /// Rename, asked first whether the name may be renamed (`textDocument/prepareRename`).
     renameProvider: struct { prepareProvider: bool = true } = .{},
     /// The document as `zig fmt` writes it.
@@ -417,13 +418,17 @@ pub const CompletionList = struct {
 /// (`documentation`, markdown), where it has them.
 pub const CompletionItem = struct {
     label: []const u8,
-    /// LSP's CompletionItemKind: 3 function, 5 field, 6 variable, 9 module, 17 file, 20 enum
-    /// member, 21 constant, 22 struct (any type).
+    /// LSP's CompletionItemKind: 3 function, 5 field, 6 variable, 9 module, 14 keyword, 15 snippet,
+    /// 17 file, 20 enum member, 21 constant, 22 struct (any type).
     kind: u8,
     detail: ?[]const u8 = null,
     documentation: ?struct { kind: []const u8 = "markdown", value: []const u8 } = null,
+    /// What it is ordered by where a label would not do.
+    sortText: ?[]const u8 = null,
+    /// 2: the edit's text is a snippet (`${1:name}`); none: it is text.
+    insertTextFormat: ?u8 = null,
     textEdit: TextEdit,
-    pub const strand = .{ .fields = .{ .detail = .{ .omit = .null_value }, .documentation = .{ .omit = .null_value } } };
+    pub const strand = .{ .fields = .{ .detail = .{ .omit = .null_value }, .documentation = .{ .omit = .null_value }, .sortText = .{ .omit = .null_value }, .insertTextFormat = .{ .omit = .null_value } } };
 };
 
 pub const Diagnostic = struct {
