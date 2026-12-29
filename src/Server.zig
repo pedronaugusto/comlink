@@ -532,6 +532,7 @@ fn startFolder(self: *Server, a: std.mem.Allocator, folder: *Folder) !void {
             break :no false;
         },
     };
+    for (try self.openIn(a, folder)) |id| try self.queueLint(id, .last);
     const script = try std.Io.Dir.path.join(a, &.{ folder.open.root, "build.zig" });
     std.Io.Dir.cwd().access(self.io, script, .{}) catch |err| switch (err) {
         error.FileNotFound => return, // No build: no modules.
@@ -543,19 +544,44 @@ fn startFolder(self: *Server, a: std.mem.Allocator, folder: *Folder) !void {
 }
 
 /// Closes the folder `folder_uri` names, while no query runs: its tasks end, its modules are no longer
-/// imported from, and what its compile said of its files is taken back.
+/// imported from, and what its compile and its lint said of its files is taken back. A document of it
+/// that another folder holds is that one's from here on.
 fn shutFolder(self: *Server, a: std.mem.Allocator, folder_uri: []const u8) !void {
     const root = try Workspace.canonical(a, try uri.toPath(a, folder_uri) orelse return);
     const index = for (self.folders.items, 0..) |folder, index| {
         if (std.mem.eql(u8, folder.open.root, root)) break index;
     } else return;
+    const documents = try self.openIn(a, self.folders.items[index]);
     const folder = self.folders.orderedRemove(index);
     defer self.gpa.destroy(folder);
     defer folder.deinit(self.gpa);
     folder.halt(self.io);
     self.workspace.closeFolder(&folder.open);
     if (folder.modules != null) try self.setModules(a);
-    if (folder.errors) |errors| try self.publishErrors(a, errors.files, &.{});
+    if (folder.errors) |errors| for (errors.files) |file| {
+        const id = try self.workspace.find(file.path);
+        for (documents) |each| {
+            if (std.meta.eql(id, each)) break;
+        } else try self.publishCompiled(a, file.path, try uri.fromPath(a, file.path));
+    };
+    for (documents) |id| try self.publish(a, id, try uri.fromPath(a, self.workspace.path(id)));
+    if (folder.package) for ([_][]const u8{ Policy.document_path, Policy.manifest_path }) |each| {
+        const path = try std.Io.Dir.path.join(a, &.{ root, each });
+        try self.publishCompiled(a, path, try uri.fromPath(a, path));
+    };
+    if (folder.modules != null or folder.compilation != null) try self.askAgain(a);
+}
+
+/// The open documents whose folder `folder` is.
+fn openIn(self: *Server, a: std.mem.Allocator, folder: *Folder) std.mem.Allocator.Error![]const Workspace.FileId {
+    var out: std.ArrayList(Workspace.FileId) = .empty;
+    var files = self.workspace.paths.valueIterator();
+    while (files.next()) |id| {
+        if (self.workspace.record(id.*).version == null) continue;
+        const holder = self.folderOf(self.workspace.path(id.*)) orelse continue;
+        if (holder == folder) try out.append(a, id.*);
+    }
+    return out.items;
 }
 
 /// Ends every task and frees every query and configuration still held: the session is over.
@@ -3017,6 +3043,30 @@ test "the package's documents are linted however the editor spells its root" {
     try harness.server.next(harness.arena.allocator());
     while (harness.server.running != null) try harness.take();
     try std.testing.expect(std.mem.find(u8, harness.out.written(), "\"code\":\"Z034\"") != null);
+}
+
+test "a document open in a folder is linted as the folder opens, and what was said of it goes with the folder" {
+    var package: Packaged = undefined;
+    try package.init(false, &.{});
+    defer package.deinit();
+    const a = package.arena.allocator();
+    try package.open("src/a.zig", "pub const mask = 6 & 2 | 1;\n");
+    try package.settled();
+    try std.testing.expect(std.mem.find(u8, package.harness.out.written(), "\"code\":\"Z034\"") != null);
+    package.harness.out.clearRetainingCapacity();
+    const folders = "{{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{{\"event\":{{\"added\":[{s}],\"removed\":[{s}]}}}}}}";
+    const folder = try a.print("{{\"uri\":\"{s}\",\"name\":\"pkg\"}}", .{package.root_uri});
+    try package.harness.send(try a.print(folders, .{ "", folder }));
+    const said_nothing = "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}/{s}\",{s}\"diagnostics\":[]}}}}";
+    try package.harness.expect(&.{
+        try a.print(said_nothing, .{ package.root_uri, "src/a.zig", "\"version\":1," }),
+        try a.print(said_nothing, .{ package.root_uri, "glint.json", "" }),
+        try a.print(said_nothing, .{ package.root_uri, "build.zig.zon", "" }),
+    });
+    try std.testing.expectEqual(null, package.harness.server.running);
+    try package.harness.send(try a.print(folders, .{ folder, "" }));
+    try package.settled();
+    try std.testing.expect(std.mem.find(u8, package.harness.out.written(), "\"code\":\"Z034\"") != null);
 }
 
 test "a document whose text cannot be taken is not linted, however it came" {
