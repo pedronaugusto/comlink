@@ -203,6 +203,8 @@ pub const everywhere = all: {
         count += 1;
     }
     for (primitives) |each| {
+        // `anyframe` is a keyword too.
+        if (std.zig.Token.keywords.has(each)) continue;
         const value = for ([_][]const u8{ "true", "false", "null", "undefined" }) |one| {
             if (std.mem.eql(u8, one, each)) break true;
         } else false;
@@ -213,7 +215,7 @@ pub const everywhere = all: {
         out[count] = .{ .label = each, .kind = .type };
         count += 1;
     }
-    const made = out;
+    const made = out[0..count].*;
     break :all made;
 };
 
@@ -265,6 +267,14 @@ test "the reference's builtins are read with their signatures and what is said o
     try t.expectEqualStrings("@min(...) T", min.signature);
     try t.expectEqualStrings("The smaller of `a < b` & more.", min.summary);
     try t.expectEqualStrings("The smaller of `a < b` & more.\n\nSee also:\n- @max", min.text);
+}
+
+test "each word is offered once" {
+    var seen: std.array_hash_map.String(void) = .empty;
+    defer seen.deinit(t.allocator);
+    for (everywhere) |word| try seen.put(t.allocator, word.label, {});
+    try t.expectEqual(everywhere.len, seen.count());
+    try t.expect(seen.contains("anyframe") and seen.contains("anyerror") and seen.contains("u8"));
 }
 
 test "with no reference the builtins are the compiler's own names" {
