@@ -14,7 +14,7 @@ own.
 | `textDocument/definition` | The declaration a name or a member access names | glint's binder (`glint.binding.definition`), with no compile; a member of a value by `glint.Typed` (`.types = .compiled_or_written`): the compilation's type first, else the container type the source writes, marked `writtenType` |
 | `textDocument/references` | Every name, member access, enum literal and struct literal's field that names that declaration, in the whole package (below); then, marked `unsure`, each place that spells the name where nothing says what it names | the reference index (below), checked by the binder, and a literal's member by its place's type (`glint.Typed.placeType`) |
 | `textDocument/documentSymbol` | Each container's members and the tests, as a tree (as a list to an editor that takes no tree) | the document's `std.zig.Ast` alone (`src/outline.zig`) |
-| `workspace/symbol` | The same for every file of the open documents' packages and the session root's, by a part of the name: equal names first, then those it starts, then the rest; `Container.name` asks for the container too | the same, file by file |
+| `workspace/symbol` | The same for every file of the open documents' packages and of the folders open, by a part of the name: equal names first, then those it starts, then the rest; `Container.name` asks for the container too | the same, file by file |
 | `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls` | A function's calls, by the function or test they are written in, and the calls it makes, by what they name; a call no type establishes is given apart, marked `unsure` | `references`' places that are calls, and the binder over the function's own calls |
 | `textDocument/rename` | The declaration and every place `references` finds, or a refusal saying why | the same, refused where a file spelling the name does not parse, the new name would collide with or shadow a declaration, or `references` marks a place `unsure` (below) |
 | `textDocument/publishDiagnostics` | Parse and AstGen errors as you type, the errors of the package's last compile, and glint's findings | `std.zig.Ast` and `std.zig.AstGen` in-process, the compile the types come from (`src/faults.zig`), and `glint.run` |
@@ -30,6 +30,7 @@ own.
 | `textDocument/foldingRange`, `textDocument/selectionRange` | What may be hidden: brackets, comments, imports, string lines; and what a selection grows to | the document's tokens and tree alone (`src/folding.zig`, `src/selection.zig`) |
 | builtins, keywords, primitive types and snippets in completion; hover and signature help of a builtin | The language's own words | the tokenizer's keywords, the compiler's primitive names, and the builtins of the `doc/langref.html` beside the library of the Zig the project uses (`src/words.zig`) |
 | `textDocument/codeAction`, quick fixes and sorted imports | A name never used or never changed, a discard of a used one, a name declared nowhere; the imports in order | AstGen's errors of the document's own text and its tree (`src/fixes.zig`, `src/importing.zig`); for a missing import the build's modules and the package's files, listed when such a name is asked about |
+| `workspace/didChangeWorkspaceFolders` | A folder opened is read and compiled, one closed takes back what its compile said | each folder's own build (`Server.Folder`) |
 | `$/cancelRequest` | The request's task is cancelled | `std.Io` cancellation |
 
 ## Data layout
@@ -121,7 +122,7 @@ An `@import` spelling resolves in one of three ways:
 
 The module table comes from the build itself, through the build protocol: `zig build
 --listen=-` and its `std.Build.Configuration`, read at startup and again after each save of the
-root's `build.zig` or `build.zig.zon`. For a package bay develops it is `bay dev --listen=-`:
+folder's `build.zig` or `build.zig.zon`. For a package bay develops it is `bay dev --listen=-`:
 the development build names what only the tests import. Where that doesn't configure (no bay on
 the machine), the modules are the ones `zig build` names. A file that is the root of several
 modules, a library's and its tests', resolves names by the one that names the most.
@@ -322,6 +323,14 @@ under its own directory. A name that something else in the file already has is o
 The imports are sorted run by run (`std`, modules, files), a run ending at an empty line or a comment of its
 own, so what was grouped stays so.
 
+**Several folders** (`Server.Folder`, `Workspace.Folder`). There is one workspace: a file has one text and
+one place in the index, whichever folders reach it. What a folder has of its own is its build's modules,
+its compile with the types and errors that gives, and the files saved since. A question about a file is
+answered with the types of the innermost folder it is in, so two folders that compile one file never mix
+theirs; a use is looked for in all of them, and a declaration in any of them may be renamed. A save
+builds the folder the file is in, and another that depends on it once a question there finds the
+file changed. A folder's tasks name it by a number, so word from one closed since is dropped.
+
 ## Whole packages
 
 `references`, `rename`, `workspace/symbol` and the incoming calls say something of every file, so
@@ -330,11 +339,11 @@ answered over whole packages, read before the answer (`Workspace.readPackage`):
 
 - **Which files.** The package is the directory above the document with a `build.zig.zon`, or,
   where there is none, the outermost with a `build.zig` (a source file may be named that); a
-  package inside another, up to the session's root, is read with it. Every `.zig` file under it
+  package inside another, up to the folder open that holds it, is read with it. Every `.zig` file under it
   is read, whether or not a module or a test reaches it, except in Zig's caches and packages
   (`zig-pkg`), the build's output and dot directories, and with them what they import by path,
   `.zon` files too. The declaration's own package is read as well, and so is each package under
-  the session's root whose `build.zig.zon` depends on that one by `.path`, and on those in turn.
+  the folders open whose `build.zig.zon` depends on that one by `.path`, and on those in turn.
   A link to a file is read as a file; one to a directory is not followed.
 - **As they are now.** Each question looks once at every file it holds from disk (time, size,
   inode) and reads again those that changed, so a file Bash or git wrote is never answered from
@@ -356,7 +365,7 @@ answered over whole packages, read before the answer (`Workspace.readPackage`):
   whose declaration nothing says: an empty answer would say that it has no uses.
 
 What this does not see: a name built while compiling (`"co" ++ "unt"`), or given to a function as
-a string and to a builtin there; and a user of the package outside the session's root.
+a string and to a builtin there; and a user of the package outside the folders open.
 
 ## Rename
 
@@ -365,7 +374,7 @@ only right when no place that names the declaration goes unfound, so a rename th
 that is refused, saying where and why, instead of leaving a use behind:
 
 - **Outside the project.** Zig's library and a dependency are not the project's to edit. In a
-  session with no root the project is the document's package.
+  session with no folder the project is the document's package.
 - **A file that does not parse.** Its names bind to nothing for certain. Any file the reference
   index has spelling the name must parse.
 - **A collision.** A declaration of the new name in the same scope, or, where neither is a field,

@@ -178,6 +178,9 @@ test "a member only a type function's instance types is found from the compiled 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    var folder: Workspace.Folder = undefined;
+    try workspace.openFolder(&folder, root);
+    defer workspace.closeFolder(&folder);
     const id = try workspace.file(source);
     try workspace.update(id, root_text);
     const use = std.mem.find(u8, root_text, "inner.sum").? + "inner.".len;
@@ -188,7 +191,7 @@ test "a member only a type function's instance types is found from the compiled 
     try std.testing.expect(std.mem.find(u8, (try workspace.hover(a, id, inner)).?.text, "Point") == null);
 
     // With it: `Point.sum`, the compilation's, not a written type.
-    workspace.compiled = first.compilation.?.roots;
+    folder.compiled = first.compilation.?.roots;
     const found = (try workspace.definition(a, id, use)).?;
     try std.testing.expectEqual(std.mem.find(u8, root_text, "sum(").?, found.start);
     try std.testing.expect(!found.written);
@@ -212,9 +215,9 @@ test "a member only a type function's instance types is found from the compiled 
     } else return error.ElementNotFound;
 
     // A file whose text the compilation does not hold reads no compiled type.
-    try workspace.stale.put(gpa, id, {});
+    try folder.stale.put(gpa, id, {});
     try std.testing.expect(try workspace.definition(a, id, use) == null);
-    _ = workspace.stale.remove(id);
+    _ = folder.stale.remove(id);
 
     // Nor does a document opened with a text its file does not hold.
     try workspace.opened(id, root_text ++ "// Not saved.\n", 1);
@@ -222,11 +225,11 @@ test "a member only a type function's instance types is found from the compiled 
 
     // Nor does one read from disk that changed there since the build began, which asks for another.
     workspace.close(id);
-    workspace.compiled_began = .zero;
+    folder.compiled_began = .zero;
     try std.testing.expect(try workspace.definition(a, id, use) == null);
-    try std.testing.expect(workspace.behind != null);
+    try std.testing.expect(folder.behind != null);
     // One older than the build does.
-    workspace.compiled_began = .now(io, .real);
+    folder.compiled_began = .now(io, .real);
     try std.testing.expectEqual(found.start, (try workspace.definition(a, id, use)).?.start);
 
     // A save: the session builds again, and the new roots hold the moved lines.
@@ -235,7 +238,7 @@ test "a member only a type function's instance types is found from the compiled 
     try saves.putOne(io, .saved);
     const second = try nextBuilt(&queue, io);
     defer second.discard();
-    workspace.compiled = second.compilation.?.roots;
+    folder.compiled = second.compilation.?.roots;
     try workspace.update(id, moved);
     const again = (try workspace.definition(a, id, std.mem.find(u8, moved, "inner.sum").? + "inner.".len)).?;
     try std.testing.expectEqual(std.mem.find(u8, moved, "sum(").?, again.start);
@@ -317,7 +320,10 @@ test "a package whose build declares nothing for it is compiled for its types, i
     defer arena.deinit();
     const id = try workspace.file(try std.Io.Dir.path.join(arena.allocator(), &.{ building.root, "src", "main.zig" }));
     try workspace.update(id, plain_text);
-    workspace.compiled = compilation.roots;
+    var folder: Workspace.Folder = undefined;
+    try workspace.openFolder(&folder, building.root);
+    defer workspace.closeFolder(&folder);
+    folder.compiled = compilation.roots;
     const use = std.mem.find(u8, plain_text, "inner.sum").? + "inner.".len;
     const found = (try workspace.definition(arena.allocator(), id, use)).?;
     try std.testing.expectEqual(std.mem.find(u8, plain_text, "sum(").?, found.start);

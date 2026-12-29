@@ -18,12 +18,15 @@ const counter =
 /// A package on disk, and a workspace whose editor has opened its `src/counter.zig` alone.
 const Package = struct {
     workspace: Workspace,
+    /// The folder open, once `openAt` opened one.
+    folder: ?Workspace.Folder,
     arena: std.heap.ArenaAllocator,
     tmp: t.TmpDir,
     root: []const u8,
     opened: Workspace.FileId,
 
     fn init(self: *Package, files: []const [2][]const u8) !void {
+        self.folder = null;
         self.tmp = t.tmpDir(.{});
         errdefer self.tmp.cleanup();
         self.arena = .init(t.allocator);
@@ -42,9 +45,19 @@ const Package = struct {
     }
 
     fn deinit(self: *Package) void {
+        if (self.folder) |*folder| self.workspace.closeFolder(folder);
         self.workspace.deinit();
         self.arena.deinit();
         self.tmp.cleanup();
+    }
+
+    /// The session's one folder at `root`, or none.
+    fn openAt(self: *Package, root: ?[]const u8) !void {
+        if (self.folder) |*folder| self.workspace.closeFolder(folder);
+        self.folder = null;
+        const given = root orelse return;
+        self.folder = .{ .root = "" };
+        try self.workspace.openFolder(&self.folder.?, given);
     }
 
     fn write(self: *Package, path: []const u8, text: []const u8) !void {
@@ -92,7 +105,7 @@ const Package = struct {
     fn refused(self: *Package, path: []const u8, spelling: []const u8) !?[]const u8 {
         try self.workspace.begin();
         const from, const at = try self.place(path, spelling);
-        return switch ((try self.workspace.rename(self.arena.allocator(), from, at, "another", self.workspace.root orelse "")).?) {
+        return switch ((try self.workspace.rename(self.arena.allocator(), from, at, "another")).?) {
             .refused => |why| why,
             .edits => null,
         };
@@ -102,7 +115,7 @@ const Package = struct {
     fn named(self: *Package, query: []const u8, root: ?[]const u8) ![]const u8 {
         const a = self.arena.allocator();
         try self.workspace.begin();
-        self.workspace.root = root;
+        try self.openAt(root);
         const found = try self.workspace.symbols(a, query) orelse return "nowhere";
         const out = try a.alloc([]const u8, found.len);
         for (out, found) |*text, each| text.* = if (each.container) |container| try std.mem.concat(a, u8, &.{ container, ".", each.name }) else each.name;
@@ -162,11 +175,12 @@ test "a rename reaches every file of the package, and is refused where a use cou
     const a = package.arena.allocator();
     const at = std.mem.find(u8, counter, "bump").?;
     try package.workspace.begin();
-    const renamed = (try package.workspace.rename(a, package.opened, at, "raise", package.root)).?;
+    try package.openAt(package.root);
+    const renamed = (try package.workspace.rename(a, package.opened, at, "raise")).?;
     try t.expectEqual(@as(usize, 2), renamed.edits.len);
     try package.write("src/loose.zig", "pub fn f(x: anytype) void {\n    x.bump();\n}\n");
     try package.workspace.begin();
-    const refused = (try package.workspace.rename(a, package.opened, at, "raise", package.root)).?.refused;
+    const refused = (try package.workspace.rename(a, package.opened, at, "raise")).?.refused;
     try t.expect(std.mem.find(u8, refused, "loose.zig:2:7") != null);
 }
 
@@ -384,7 +398,7 @@ test "a package under the session's root that depends on the declaration's by pa
     }
     // Asked with no root, the package is all there is.
     try t.expectEqualStrings("", try package.uses("bump"));
-    package.workspace.root = package.root;
+    try package.openAt(package.root);
     try t.expectEqualStrings("further.zig:2? user.zig:2?", try package.uses("bump"));
     try t.expect(try package.refused("src/counter.zig", "bump") != null);
 }

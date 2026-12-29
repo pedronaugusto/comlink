@@ -59,16 +59,20 @@ pub const Options = struct {
 /// running, and one cancelled and still ending.
 pub const answer_stacks = 2;
 
+/// The modules a build has, or why they were not read.
+pub const Configuration = anyerror!configured.Configured;
+
 /// What the dispatcher takes, in the order it arrived: the editor's messages from the reader
-/// task, and the build's modules from the configuring task.
+/// task, and from the tasks of each folder open its build's modules and its compiles, by the folder's
+/// number: one closed since takes none.
 pub const Event = union(enum) {
     /// A message's body, on the server's allocator.
     message: []u8,
     /// The stream ended, or its framing was lost (the error).
     ended: ?anyerror,
-    configured: anyerror!configured.Configured,
-    /// A compile of the package began or ended (`compiling`).
-    compile: compiling.Update,
+    configured: struct { folder: u32, result: Configuration },
+    /// A compile of the folder's package began or ended (`compiling`).
+    compile: struct { folder: u32, update: compiling.Update },
     /// The query task with this ticket has its answer.
     answered: u64,
 };
@@ -132,6 +136,8 @@ pub const Client = struct {
     } = null,
     /// Whether it takes a document's edits with the version they are counted in.
     versioned: bool = false,
+    /// Whether it may have several folders open, and says as they change.
+    folders: bool = false,
 
     pub const Colours = struct {
         range: bool = true,
@@ -153,9 +159,10 @@ pub const Client = struct {
 
     fn of(given: protocol.ClientCapabilities) Client {
         var client: Client = .{};
-        if (given.workspace) |all| if (all.workspaceEdit) |taken| {
-            client.versioned = taken.documentChanges;
-        };
+        if (given.workspace) |all| {
+            client.folders = all.workspaceFolders;
+            if (all.workspaceEdit) |taken| client.versioned = taken.documentChanges;
+        }
         const document_features = given.textDocument orelse return client;
         if (document_features.documentSymbol) |taken| client.symbol_tree = taken.hierarchicalDocumentSymbolSupport;
         if (document_features.signatureHelp) |taken| {
@@ -209,6 +216,7 @@ pub const Client = struct {
             .inlayHintProvider = if (client.hints == null) null else true,
             .typeDefinitionProvider = if (client.type_definition) true else null,
             .documentHighlightProvider = if (client.highlights) true else null,
+            .workspace = if (client.folders) .{} else null,
             .foldingRangeProvider = if (client.folds == null) null else true,
             .selectionRangeProvider = if (client.selections) true else null,
             .codeActionProvider = if (client.actions == null) .{} else .{ .codeActionKinds = &.{ "quickfix", "source.organizeImports" } },
@@ -219,6 +227,80 @@ pub const Client = struct {
 /// What a query task gives back: the whole reply's body on the server's allocator, or why there
 /// is none (`error.Canceled` for a cancelled task). A lint's: its notifications, each framed.
 pub const Answer = anyerror![]u8;
+
+/// A directory the editor has open: its build, whose modules are read, and its package, compiled for
+/// its types and errors as it is saved. Its tasks hold it, so it stays where it is on the server's
+/// allocator until they end (`shutFolder`).
+const Folder = struct {
+    /// Its number, which its tasks' events carry.
+    number: u32,
+    /// What the workspace knows of it: its root, and the compiled types a query reads.
+    open: Workspace.Folder,
+    /// Whether it has a build, whose modules are read and which is compiled for its types.
+    scripted: bool = false,
+    /// Whether it is a package (its `build.zig.zon`), whose documents are linted.
+    package: bool = false,
+    /// The build's configuration being read, while it is.
+    configuring: ?std.Io.Future(void) = null,
+    /// Whether a build file was saved while the configuration was being read: it is read once more.
+    configure_again: bool = false,
+    /// The build's modules, read while a query ran: taken once it ends, so no query sees them change.
+    held: ?Configuration = null,
+    /// The build's modules the workspace has, among the other folders' (`takeModules`).
+    modules: ?configured.Configured = null,
+    /// The task that compiles the package as it is saved, while it runs.
+    watching: ?std.Io.Future(void) = null,
+    /// The saves the package's compiles have yet to take (`compiling.run`), and its one slot.
+    saves: std.Io.Queue(compiling.Saved) = undefined,
+    saves_slot: [1]compiling.Saved = undefined,
+    /// The compiled types the workspace reads, and the newer ones a query was running when they came:
+    /// taken, as the build's modules are, once it ends.
+    compilation: ?*compiling.Compilation = null,
+    fresh: ?*compiling.Compilation = null,
+    /// The errors of the package's last compile, and those of a newer one that came while a query ran:
+    /// taken once it ends.
+    errors: ?compiling.Errors = null,
+    fresh_errors: ?compiling.Errors = null,
+    /// When the build that gave `fresh` began, and when the last one did, whatever came of it.
+    fresh_began: ?std.Io.Timestamp = null,
+    build_began: ?std.Io.Timestamp = null,
+    /// The files saved since the last build began, which no build has compiled yet.
+    uncompiled: std.AutoHashMapUnmanaged(Workspace.FileId, void) = .empty,
+    /// The files saved before the running build began, compiled once it ends well.
+    building: std.AutoHashMapUnmanaged(Workspace.FileId, void) = .empty,
+
+    /// Ends its tasks. What they put in the queue before then names a folder that may be gone.
+    fn halt(folder: *Folder, io: std.Io) void {
+        if (folder.configuring) |*task| task.cancel(io);
+        folder.configuring = null;
+        if (folder.watching) |*task| task.cancel(io);
+        folder.watching = null;
+        if (folder.held) |result| release(result);
+        folder.held = null;
+    }
+
+    /// Frees all it holds, its tasks ended.
+    fn deinit(folder: *Folder, gpa: std.mem.Allocator) void {
+        if (folder.modules) |*modules| modules.deinit();
+        if (folder.compilation) |compilation| compilation.destroy();
+        if (folder.fresh) |compilation| compilation.destroy();
+        if (folder.errors) |errors| errors.deinit();
+        if (folder.fresh_errors) |errors| errors.deinit();
+        folder.uncompiled.deinit(gpa);
+        folder.building.deinit(gpa);
+    }
+
+    /// Notes the file saved: the next build compiles it. It ends the one running, if one is, and
+    /// begins the next: one, however many come.
+    fn saved(folder: *Folder, gpa: std.mem.Allocator, io: std.Io, file: Workspace.FileId) std.mem.Allocator.Error!void {
+        try folder.uncompiled.put(gpa, file, {});
+        folder.build(io);
+    }
+
+    fn build(folder: *Folder, io: std.Io) void {
+        _ = folder.saves.putUncancelable(io, &.{.saved}, 0) catch 0;
+    }
+};
 
 /// The query whose task is running, and the ticket its `answered` event carries.
 pub const Running = struct { pending: Pending, ticket: u64, task: std.Io.Future(Answer) };
@@ -232,15 +314,13 @@ state: enum { waiting, running, shut_down } = .waiting,
 encoding: position.Encoding = .@"utf-16",
 /// What the editor takes (`initialize`).
 client: Client = .{},
-/// The project's root directory, from `initialize`, on `gpa`.
-root: ?[]const u8 = null,
+/// The directories the editor has open, in the order they were.
+folders: std.ArrayList(*Folder) = .empty,
+/// The folders opened so far: the number of the last.
+folders_opened: u32 = 0,
+/// Whether the editor said `initialized`: a folder is started as it is opened from then on.
+initialized: bool = false,
 events: std.Io.Queue(Event) = undefined,
-/// Whether the root has a build, whose modules are read and which is compiled for its types.
-scripted: bool = false,
-/// The build's configuration being read, while it is.
-configuring: ?std.Io.Future(void) = null,
-/// Whether a build file was saved while the configuration was being read: it is read once more.
-configure_again: bool = false,
 /// The query running, if one is. One runs at a time, and never beside an edit: a query reads
 /// files from disk and grows the index as it goes, so it holds the workspace alone.
 running: ?Running = null,
@@ -249,40 +329,15 @@ waiting: std.ArrayList(Pending) = .empty,
 /// Open documents waiting for their lint, each once, in the order they changed: one runs when
 /// no query waits.
 linting: std.ArrayList(Workspace.FileId) = .empty,
-/// Whether the root is a package (its `build.zig.zon`), whose documents are linted.
-package: bool = false,
 /// Tickets given so far: an `answered` event for a query already cancelled names an old one.
 tickets: u64 = 0,
 /// The requests comlink sent the editor (`ask`).
 asked: u32 = 0,
-/// The build's modules, read while a query ran: taken once it ends, so no query sees them change.
-held: ?(anyerror!configured.Configured) = null,
-/// The task that compiles the package as it is saved, while it runs.
-watching: ?std.Io.Future(void) = null,
-/// The saves the package's compiles have yet to take (`compiling.run`), and its one slot.
-saves: std.Io.Queue(compiling.Saved) = undefined,
-saves_slot: [1]compiling.Saved = undefined,
-/// The compiled types the workspace reads, and the newer ones a query was running when they came:
-/// taken, as the build's modules are, once it ends.
-compilation: ?*compiling.Compilation = null,
-fresh: ?*compiling.Compilation = null,
-/// The errors of the package's last compile, and those of a newer one that came while a query ran:
-/// taken once it ends.
-errors: ?compiling.Errors = null,
-fresh_errors: ?compiling.Errors = null,
-/// When the build that gave `fresh` began, and when the last one did, whatever came of it.
-fresh_began: ?std.Io.Timestamp = null,
-build_began: ?std.Io.Timestamp = null,
-/// The files saved since the last build began, which no build has compiled yet.
-uncompiled: std.AutoHashMapUnmanaged(Workspace.FileId, void) = .empty,
-/// The files saved before the running build began, compiled once it ends well.
-building: std.AutoHashMapUnmanaged(Workspace.FileId, void) = .empty,
 /// For tests: a query task waits on it before it answers, so a test finds it still running.
 gate: ?*aegis.Signal(void) = null,
 
 pub fn init(self: *Server, gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writer, options: Options) (Workspace.InitError || @import("Names.zig").InternError)!void {
     self.* = .{ .gpa = gpa, .io = io, .out = out, .options = options, .workspace = undefined };
-    self.saves = .init(&self.saves_slot);
     try self.workspace.init(gpa, io);
     if (options.zig_lib) |lib| {
         const root = try std.Io.Dir.path.join(gpa, &.{ lib, "std", "std.zig" });
@@ -296,14 +351,13 @@ pub fn init(self: *Server, gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writ
 }
 
 pub fn deinit(self: *Server) void {
-    if (self.compilation) |compilation| compilation.destroy();
-    if (self.fresh) |compilation| compilation.destroy();
-    if (self.errors) |errors| errors.deinit();
-    if (self.fresh_errors) |errors| errors.deinit();
-    self.uncompiled.deinit(self.gpa);
-    self.building.deinit(self.gpa);
+    for (self.folders.items) |folder| {
+        self.workspace.closeFolder(&folder.open);
+        folder.deinit(self.gpa);
+        self.gpa.destroy(folder);
+    }
+    self.folders.deinit(self.gpa);
     self.workspace.deinit();
-    if (self.root) |root| self.gpa.free(root);
     self.* = undefined;
 }
 
@@ -321,7 +375,6 @@ pub fn run(self: *Server, input: *std.Io.Reader) !u8 {
 /// The dispatcher's loop: each event from `events` in order until the session ends, and the
 /// status the process ends with. `run` feeds it from stdin; a test may feed it itself.
 pub fn serve(self: *Server) !u8 {
-    defer if (self.configuring) |*task| task.cancel(self.io);
     defer self.abandon();
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
@@ -344,20 +397,28 @@ pub fn step(self: *Server, a: std.mem.Allocator, event: Event) !?u8 {
             if (why) |err| try self.fail(a, .null, .parse_error, @errorName(err));
             return self.exitStatus();
         },
-        .configured => |result| {
-            self.configuring.?.await(self.io);
-            self.configuring = null;
+        .configured => |read| {
+            const folder = self.numbered(read.folder) orelse {
+                release(read.result);
+                return null;
+            };
+            if (folder.configuring) |*task| task.await(self.io);
+            folder.configuring = null;
             if (self.running != null) {
-                if (self.held) |older| release(older);
-                self.held = result;
-            } else try self.takeConfiguration(a, result);
-            if (self.configure_again) {
-                self.configure_again = false;
-                try self.readModules(self.root.?);
+                if (folder.held) |older| release(older);
+                folder.held = read.result;
+            } else try self.takeConfiguration(a, folder, read.result);
+            if (folder.configure_again) {
+                folder.configure_again = false;
+                try self.readModules(folder);
             }
         },
-        .compile => |update| {
-            try self.compiled(update);
+        .compile => |given| {
+            const folder = self.numbered(given.folder) orelse {
+                given.update.discard();
+                return null;
+            };
+            try self.compiled(folder, given.update);
             try self.next(a);
         },
         .answered => |ticket| {
@@ -374,10 +435,76 @@ pub fn step(self: *Server, a: std.mem.Allocator, event: Event) !?u8 {
     return null;
 }
 
-/// Ends the running query and frees every query and configuration still held: the session is over.
+/// The folder with this number; null for one closed.
+fn numbered(self: *Server, number: u32) ?*Folder {
+    for (self.folders.items) |folder| if (folder.number == number) return folder;
+    return null;
+}
+
+/// The innermost folder that holds the file at `path`; null for one in none.
+fn folderOf(self: *Server, path: []const u8) ?*Folder {
+    const open = self.workspace.folderOf(path) orelse return null;
+    const folder: *Folder = @alignCast(@fieldParentPtr("open", open));
+    return folder;
+}
+
+/// Opens the folder `folder_uri` names, once: a build there is read and compiled as soon as the
+/// editor has said `initialized`. A URI of no file is no folder.
+fn openFolder(self: *Server, a: std.mem.Allocator, folder_uri: []const u8) !void {
+    const path = try uri.toPath(a, folder_uri) orelse return;
+    const root = try Workspace.canonical(a, path);
+    for (self.folders.items) |folder| if (std.mem.eql(u8, folder.open.root, root)) return;
+    const folder = try self.gpa.create(Folder);
+    errdefer self.gpa.destroy(folder);
+    try self.folders.ensureUnusedCapacity(self.gpa, 1);
+    folder.* = .{ .number = self.folders_opened + 1, .open = undefined };
+    folder.saves = .init(&folder.saves_slot);
+    try self.workspace.openFolder(&folder.open, root);
+    self.folders.appendAssumeCapacity(folder);
+    self.folders_opened = folder.number;
+    if (self.initialized) try self.startFolder(a, folder);
+}
+
+/// Reads the folder's build and has it compiled, where it has one.
+fn startFolder(self: *Server, a: std.mem.Allocator, folder: *Folder) !void {
+    if (folder.scripted) return;
+    const manifest = try std.Io.Dir.path.join(a, &.{ folder.open.root, Policy.manifest_path });
+    folder.package = if (std.Io.Dir.cwd().access(self.io, manifest, .{})) true else |err| switch (err) {
+        error.FileNotFound => false,
+        else => no: {
+            log.warn("{s} cannot be read ({s}): its documents are not linted", .{ manifest, @errorName(err) });
+            break :no false;
+        },
+    };
+    const script = try std.Io.Dir.path.join(a, &.{ folder.open.root, "build.zig" });
+    std.Io.Dir.cwd().access(self.io, script, .{}) catch |err| switch (err) {
+        error.FileNotFound => return, // No build: no modules.
+        else => return log.warn("{s} cannot be read ({s}): no modules", .{ script, @errorName(err) }),
+    };
+    folder.scripted = true;
+    try self.readModules(folder);
+    folder.watching = try self.io.concurrent(watchBuild, .{ self, folder });
+}
+
+/// Closes the folder `folder_uri` names, while no query runs: its tasks end, its modules are no longer
+/// imported from, and what its compile said of its files is taken back.
+fn shutFolder(self: *Server, a: std.mem.Allocator, folder_uri: []const u8) !void {
+    const root = try Workspace.canonical(a, try uri.toPath(a, folder_uri) orelse return);
+    const index = for (self.folders.items, 0..) |folder, index| {
+        if (std.mem.eql(u8, folder.open.root, root)) break index;
+    } else return;
+    const folder = self.folders.orderedRemove(index);
+    defer self.gpa.destroy(folder);
+    defer folder.deinit(self.gpa);
+    folder.halt(self.io);
+    self.workspace.closeFolder(&folder.open);
+    if (folder.modules != null) try self.setModules(a);
+    if (folder.errors) |errors| try self.publishErrors(a, errors.files, &.{});
+}
+
+/// Ends every task and frees every query and configuration still held: the session is over.
 fn abandon(self: *Server) void {
-    if (self.watching) |*task| task.cancel(self.io);
-    self.watching = null;
+    for (self.folders.items) |folder| folder.halt(self.io);
     if (self.running) |*running| {
         if (running.task.cancel(self.io)) |body| self.gpa.free(body) else |err| log.debug("query {s} ended with the session: {s}", .{ running.pending.id, @errorName(err) });
         running.pending.deinit(self.gpa);
@@ -386,8 +513,6 @@ fn abandon(self: *Server) void {
     for (self.waiting.items) |*pending| pending.deinit(self.gpa);
     self.waiting.deinit(self.gpa);
     self.linting.deinit(self.gpa);
-    if (self.held) |result| release(result);
-    self.held = null;
 }
 
 /// The reader task: each message from `input`, framed and bounded, to the dispatcher.
@@ -422,42 +547,41 @@ pub fn drain(self: *Server) void {
         for (batch[0..taken]) |event| switch (event) {
             .message => |body| self.gpa.free(body),
             .ended, .answered => {},
-            .configured => |result| release(result),
-            .compile => |update| update.discard(),
+            .configured => |read| release(read.result),
+            .compile => |given| given.update.discard(),
         };
     }
     self.events.close(self.io);
 }
 
 /// Frees a configuration no one will take.
-fn release(result: anyerror!configured.Configured) void {
+fn release(result: Configuration) void {
     var taken = result catch |err| return log.debug("the build's configuration, never taken, failed: {s}", .{@errorName(err)});
     taken.deinit();
 }
 
-/// Has the build at `root` configured and its modules read, or, where that is under way, once more
+/// Has the folder's build configured and its modules read, or, where that is under way, once more
 /// after it: it may have read a build file before its last save.
-fn readModules(self: *Server, root: []const u8) std.Io.ConcurrentError!void {
-    if (self.configuring != null) {
-        self.configure_again = true;
+fn readModules(self: *Server, folder: *Folder) std.Io.ConcurrentError!void {
+    if (folder.configuring != null) {
+        folder.configure_again = true;
         return;
     }
-    self.configuring = try self.io.concurrent(configure, .{ self, root });
+    folder.configuring = try self.io.concurrent(configure, .{ self, folder });
 }
 
-/// Whether `id` is one of the files the project's build is made of: `build.zig`, `build.zig.zon`.
-fn isBuildFile(self: *Server, a: std.mem.Allocator, id: Workspace.FileId) !bool {
-    if (!self.scripted) return false;
-    for ([_][]const u8{ "build.zig", Policy.manifest_path }) |each| {
-        if (std.mem.eql(u8, self.workspace.path(id), try std.Io.Dir.path.join(a, &.{ self.root.?, each }))) return true;
-    }
-    return false;
+/// The folder whose build the file `id` is part of: its `build.zig`, its `build.zig.zon`.
+fn builtBy(self: *Server, a: std.mem.Allocator, id: Workspace.FileId) !?*Folder {
+    for (self.folders.items) |folder| if (folder.scripted) for ([_][]const u8{ "build.zig", Policy.manifest_path }) |each| {
+        if (std.mem.eql(u8, self.workspace.path(id), try std.Io.Dir.path.join(a, &.{ folder.open.root, each }))) return folder;
+    };
+    return null;
 }
 
-/// The configuring task: the build at the project's root configured and its modules read.
-fn configure(self: *Server, root: []const u8) void {
-    const result: anyerror!configured.Configured = self.readConfiguration(root);
-    self.events.putOne(self.io, .{ .configured = result }) catch |err| {
+/// The configuring task: the folder's build configured and its modules read.
+fn configure(self: *Server, folder: *Folder) void {
+    const result: Configuration = self.readConfiguration(folder.open.root);
+    self.events.putOne(self.io, .{ .configured = .{ .folder = folder.number, .result = result } }) catch |err| {
         log.debug("the build's configuration came after the session ended: {s}", .{@errorName(err)});
         release(result);
     };
@@ -493,98 +617,106 @@ fn buildCommand(self: *Server, a: std.mem.Allocator, root: []const u8) ![]const 
 }
 
 /// The compiling task: the package's build, once and after each save, until the session ends.
-fn watchBuild(self: *Server, root: []const u8) void {
+fn watchBuild(self: *Server, folder: *Folder) void {
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
-    self.compilePackage(arena.allocator(), root) catch |err| switch (err) {
+    self.compilePackage(arena.allocator(), folder) catch |err| switch (err) {
         error.Canceled => {},
         else => log.warn("the package is compiled no more ({s}): types stay as they last were", .{@errorName(err)}),
     };
 }
 
-fn compilePackage(self: *Server, a: std.mem.Allocator, root: []const u8) !void {
+fn compilePackage(self: *Server, a: std.mem.Allocator, folder: *Folder) !void {
+    const root = folder.open.root;
     const argv = try self.buildCommand(a, root);
     const cache = try std.Io.Dir.path.join(a, &.{ root, ".zig-cache", "comlink", "cache" });
-    try compiling.run(self.gpa, self.io, .{ .argv = argv, .root = root, .cache = cache }, &self.saves, Sink{ .server = self });
+    try compiling.run(self.gpa, self.io, .{ .argv = argv, .root = root, .cache = cache }, &folder.saves, Sink{ .server = self, .folder = folder.number });
 }
 
 /// Where the compiling task reports: the dispatcher's queue.
 const Sink = struct {
     server: *Server,
+    folder: u32,
 
     pub fn update(sink: Sink, given: compiling.Update) void {
-        sink.server.events.putOne(sink.server.io, .{ .compile = given }) catch |err| {
+        sink.server.events.putOne(sink.server.io, .{ .compile = .{ .folder = sink.folder, .update = given } }) catch |err| {
             log.debug("a compile ended after the session did: {s}", .{@errorName(err)});
             given.discard();
         };
     }
 };
 
-/// Takes word of the package's compile: the files each compiles, and the types and errors it gave,
+/// Takes word of the compile of the folder's package: the files each compiles, and the types and errors it gave,
 /// held until no query runs (`refresh`). The sets describe the newest types; the workspace takes
 /// both together.
-fn compiled(self: *Server, update: compiling.Update) !void {
+fn compiled(self: *Server, folder: *Folder, update: compiling.Update) !void {
     switch (update) {
         .started => |began| {
-            self.build_began = began;
-            var saved = self.uncompiled.keyIterator();
-            while (saved.next()) |file| try self.building.put(self.gpa, file.*, {});
-            self.uncompiled.clearRetainingCapacity();
+            folder.build_began = began;
+            var saved = folder.uncompiled.keyIterator();
+            while (saved.next()) |file| try folder.building.put(self.gpa, file.*, {});
+            folder.uncompiled.clearRetainingCapacity();
         },
         .built => |built| {
-            if (self.fresh_errors) |older| older.deinit();
-            self.fresh_errors = built.errors;
+            if (folder.fresh_errors) |older| older.deinit();
+            folder.fresh_errors = built.errors;
             // Where nothing of it compiled as far as types, the ones before stay, for the files that
             // are as they were.
-            const compilation = built.compilation orelse return self.leaveUncompiled();
-            if (self.fresh) |older| older.destroy();
-            self.fresh = compilation;
-            self.fresh_began = self.build_began;
-            self.building.clearRetainingCapacity();
+            const compilation = built.compilation orelse return self.leaveUncompiled(folder);
+            if (folder.fresh) |older| older.destroy();
+            folder.fresh = compilation;
+            folder.fresh_began = folder.build_began;
+            folder.building.clearRetainingCapacity();
         },
-        .failed => try self.leaveUncompiled(),
+        .failed => try self.leaveUncompiled(folder),
     }
 }
 
 /// What the build that ended was to compile is not compiled: it waits for the next.
-fn leaveUncompiled(self: *Server) !void {
-    var saved = self.building.keyIterator();
-    while (saved.next()) |file| try self.uncompiled.put(self.gpa, file.*, {});
-    self.building.clearRetainingCapacity();
+fn leaveUncompiled(self: *Server, folder: *Folder) !void {
+    var saved = folder.building.keyIterator();
+    while (saved.next()) |file| try folder.uncompiled.put(self.gpa, file.*, {});
+    folder.building.clearRetainingCapacity();
 }
 
-/// Asks for a build where a query found a file changed on disk since the last one began, as a save
-/// does: once for a change, whatever becomes of its build.
+/// Asks for a build of each folder where a query found a file changed on disk since its last one
+/// began, as a save does: once for a change, whatever becomes of its build.
 fn buildChanged(self: *Server) void {
-    const changed = self.workspace.behind orelse return;
-    self.workspace.behind = null;
-    if (self.build_began) |began| if (changed.compare(.fromTimestamp(began, .exact)) == .lt) return;
-    _ = self.saves.putUncancelable(self.io, &.{.saved}, 0) catch 0;
+    for (self.folders.items) |folder| {
+        const changed = folder.open.behind orelse continue;
+        folder.open.behind = null;
+        if (folder.build_began) |began| if (changed.compare(.fromTimestamp(began, .exact)) == .lt) continue;
+        folder.build(self.io);
+    }
 }
 
-/// Gives the workspace the newest compiled types and the files they do not hold as they are:
-/// only while no query runs, so none sees them change. A newer compile's errors are published then.
+/// Gives the workspace the newest compiled types of each folder and the files they do not hold as
+/// they are: only while no query runs, so none sees them change. A newer compile's errors are
+/// published then.
 fn refresh(self: *Server, a: std.mem.Allocator) !void {
-    const typed = self.fresh != null;
-    if (self.fresh) |compilation| {
-        if (self.compilation) |older| older.destroy();
-        self.compilation = compilation;
-        self.fresh = null;
-        self.workspace.compiled = compilation.roots;
-        self.workspace.compiled_began = self.fresh_began;
-    }
-    const stale = &self.workspace.stale;
-    stale.clearRetainingCapacity();
-    inline for (.{ &self.uncompiled, &self.building }) |set| {
-        var each = set.keyIterator();
-        while (each.next()) |file| try stale.put(self.gpa, file.*, {});
-    }
-    if (self.fresh_errors) |errors| {
-        const before = self.errors;
-        self.errors = errors;
-        self.fresh_errors = null;
-        defer if (before) |older| older.deinit();
-        try self.publishErrors(a, if (before) |older| older.files else &.{}, errors.files);
+    var typed = false;
+    for (self.folders.items) |folder| {
+        if (folder.fresh) |compilation| {
+            typed = true;
+            if (folder.compilation) |older| older.destroy();
+            folder.compilation = compilation;
+            folder.fresh = null;
+            folder.open.compiled = compilation.roots;
+            folder.open.compiled_began = folder.fresh_began;
+        }
+        const stale = &folder.open.stale;
+        stale.clearRetainingCapacity();
+        inline for (.{ &folder.uncompiled, &folder.building }) |set| {
+            var each = set.keyIterator();
+            while (each.next()) |file| try stale.put(self.gpa, file.*, {});
+        }
+        if (folder.fresh_errors) |errors| {
+            const before = folder.errors;
+            folder.errors = errors;
+            folder.fresh_errors = null;
+            defer if (before) |older| older.deinit();
+            try self.publishErrors(a, if (before) |older| older.files else &.{}, errors.files);
+        }
     }
     if (typed) try self.askAgain(a);
 }
@@ -607,24 +739,31 @@ fn publishCompiled(self: *Server, a: std.mem.Allocator, path: []const u8, docume
     try self.notify(a, "textDocument/publishDiagnostics", protocol.PublishDiagnosticsParams{ .uri = document_uri, .diagnostics = try self.compileErrors(a, path, null) });
 }
 
-/// The last compile's errors in the file at `path`, in `now`, the text its editor holds, or in the
-/// one compiled where that is null: each where its lines are, and none whose lines were edited.
+/// The errors the last compile of each folder gave in the file at `path`, in `now`, the text its editor
+/// holds, or in the one compiled where that is null: each where its lines are, and none whose lines
+/// were edited. One several give, of a file more than one of them compiles, is given once.
 fn compileErrors(self: *Server, a: std.mem.Allocator, path: []const u8, now: ?[]const u8) ![]const protocol.Diagnostic {
-    const errors = self.errors orelse return &.{};
-    const file = for (errors.files) |each| {
-        if (std.mem.eql(u8, each.path, path)) break each;
-    } else return &.{};
-    const text = now orelse file.text;
-    const shown = try faults.moved(a, file.shown, file.text, text);
-    const lines: position.Lines = try .init(a, text, self.encoding);
-    const out = try a.alloc(protocol.Diagnostic, shown.len);
-    for (out, shown) |*diagnostic, fault| diagnostic.* = .{
-        .range = lines.range(fault.start, fault.end),
-        .source = errors.source,
-        .message = fault.message,
-        .relatedInformation = try self.notesOf(a, fault.notes),
-    };
-    return out;
+    var out: std.ArrayList(protocol.Diagnostic) = .empty;
+    for (self.folders.items) |folder| {
+        const errors = folder.errors orelse continue;
+        const file = for (errors.files) |each| {
+            if (std.mem.eql(u8, each.path, path)) break each;
+        } else continue;
+        const text = now orelse file.text;
+        const lines: position.Lines = try .init(a, text, self.encoding);
+        for (try faults.moved(a, file.shown, file.text, text)) |fault| {
+            const range = lines.range(fault.start, fault.end);
+            if (repeats(out.items, range, fault.message)) continue;
+            try out.append(a, .{ .range = range, .source = errors.source, .message = fault.message, .relatedInformation = try self.notesOf(a, fault.notes) });
+        }
+    }
+    return out.items;
+}
+
+/// Whether one of `given` says the same on the same line.
+fn repeats(given: []const protocol.Diagnostic, range: protocol.Range, message: []const u8) bool {
+    for (given) |each| if (each.range.start.line == range.start.line and std.mem.eql(u8, each.message, message)) return true;
+    return false;
 }
 
 /// What the compiler says beside an error, each where it says it: a place in another file is the
@@ -641,14 +780,15 @@ fn notesOf(self: *Server, a: std.mem.Allocator, given: []const faults.Note) !?[]
     return if (out.items.len == 0) null else out.items;
 }
 
-/// Takes the build's modules: each import name resolves through them from here on, and the
-/// project's own files are read so each knows its module. A build that gave none to take is said in
-/// the log and is no failure of the caller's, which may be in the middle of a document's edit.
-fn takeConfiguration(self: *Server, a: std.mem.Allocator, result: anyerror!configured.Configured) (std.mem.Allocator.Error || std.Io.Cancelable)!void {
-    var taken = result catch |err|
+/// Takes the modules of the folder's build: each import name resolves through them from here on, and
+/// the project's own files are read so each knows its module. A build that gave none to take is said
+/// in the log and is no failure of the caller's, which may be in the middle of a document's edit.
+fn takeConfiguration(self: *Server, a: std.mem.Allocator, folder: *Folder, result: Configuration) (std.mem.Allocator.Error || std.Io.Cancelable)!void {
+    const taken = result catch |err|
         return log.warn("the build did not configure ({s}): imports of its modules stay as they last resolved", .{@errorName(err)});
-    defer taken.deinit();
-    self.takeModules(a, &taken) catch |err| switch (err) {
+    if (folder.modules) |*older| older.deinit();
+    folder.modules = taken;
+    self.takeModules(a, taken.modules) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |halt| return halt,
         else => log.warn("the build's modules could not all be taken ({s}): some imports of them resolve to nothing", .{@errorName(err)}),
     };
@@ -658,20 +798,30 @@ fn takeConfiguration(self: *Server, a: std.mem.Allocator, result: anyerror!confi
     };
 }
 
-fn takeModules(self: *Server, a: std.mem.Allocator, taken: *const configured.Configured) !void {
-    const modules = try a.alloc(Workspace.Module, taken.modules.len);
-    for (modules, taken.modules) |*module, given| {
-        const bindings = try a.alloc(Workspace.Module.Binding, given.imports.len);
-        for (bindings, given.imports) |*binding, import| binding.* = .{ .name = import.name, .module = @intCast(import.module) };
-        module.* = .{ .root = if (given.root) |root| try self.workspace.names.intern(root) else null, .imports = bindings };
-    }
-    try self.workspace.configure(modules);
+fn takeModules(self: *Server, a: std.mem.Allocator, fresh: @FieldType(configured.Configured, "modules")) !void {
     // A generated root (an options step's file) is its text, never read from disk.
-    for (taken.modules) |given| if (given.contents) |contents| {
+    for (fresh) |given| if (given.contents) |contents| {
         if (try self.workspace.replace(try self.workspace.file(given.root.?), contents)) continue;
         log.warn("{s}, which the build generates, is past what comlink parses: nothing in it is answered about", .{given.root.?});
     };
-    try self.workspace.indexProject(self.root orelse return);
+    try self.setModules(a);
+}
+
+/// Gives the workspace the modules of every folder's build as one table, each folder's after the
+/// one's before, and reads the folders' own files again for theirs.
+fn setModules(self: *Server, a: std.mem.Allocator) !void {
+    var modules: std.ArrayList(Workspace.Module) = .empty;
+    for (self.folders.items) |folder| {
+        const taken = folder.modules orelse continue;
+        const first = modules.items.len;
+        for (taken.modules) |given| {
+            const bindings = try a.alloc(Workspace.Module.Binding, given.imports.len);
+            for (bindings, given.imports) |*binding, import| binding.* = .{ .name = import.name, .module = @intCast(first + import.module) }; // safe: builds' modules are counted in u32
+            try modules.append(a, .{ .root = if (given.root) |root| try self.workspace.names.intern(root) else null, .imports = bindings });
+        }
+    }
+    try self.workspace.configure(modules.items);
+    for (self.folders.items) |folder| if (folder.modules != null) try self.workspace.indexProject(folder.open.root);
 }
 
 fn exitStatus(self: *const Server) u8 {
@@ -715,14 +865,13 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         self.encoding = .chosen(offered);
         self.client = .of(given.capabilities);
         self.state = .running;
-        const root_uri = given.rootUri orelse if (given.workspaceFolders) |folders| (if (folders.len > 0) folders[0].uri else null) else null;
-        // In the one spelling a document's path has, so a document of the package is known as one.
-        if (root_uri) |given_uri| if (try uri.toPath(a, given_uri)) |path| {
-            const root = try Workspace.canonical(self.gpa, path);
-            self.root = root;
-            self.workspace.root = self.workspace.names.get(try self.workspace.names.intern(root));
-        };
-        log.info("initialize: root {s}, positions in {t}", .{ self.root orelse "none", self.encoding });
+        // Every folder open, to an editor that names them; else the one root it names.
+        const named: []const protocol.WorkspaceFolder = given.workspaceFolders orelse &.{};
+        if (named.len != 0) {
+            for (named) |folder| try self.openFolder(a, folder.uri);
+        } else if (given.rootUri) |root| try self.openFolder(a, root);
+        for (self.folders.items) |folder| log.info("initialize: folder {s}", .{folder.open.root});
+        log.info("initialize: positions in {t}", .{self.encoding});
         return self.reply(a, id, protocol.InitializeResult{
             .capabilities = self.client.offered(self.encoding),
             .serverInfo = .{ .name = name, .version = self.options.version },
@@ -798,10 +947,10 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
 /// came while one ran.
 fn next(self: *Server, a: std.mem.Allocator) !void {
     if (self.running != null) return;
-    if (self.held) |result| {
-        self.held = null;
-        try self.takeConfiguration(a, result);
-    }
+    for (self.folders.items) |folder| if (folder.held) |result| {
+        folder.held = null;
+        try self.takeConfiguration(a, folder, result);
+    };
     try self.refresh(a);
     if (self.waiting.items.len == 0) return self.nextLint();
     var pending = self.waiting.orderedRemove(0);
@@ -838,7 +987,8 @@ fn nextLint(self: *Server) !void {
 /// Puts an open document's lint in line, once: at the end after an edit, first again when a
 /// lint of it gave way.
 fn queueLint(self: *Server, file: Workspace.FileId, where: enum { last, first }) !void {
-    if (!self.package) return;
+    const folder = self.folderOf(self.workspace.path(file)) orelse return;
+    if (!folder.package) return;
     for (self.linting.items) |queued| if (std.meta.eql(queued, file)) return;
     switch (where) {
         .last => try self.linting.append(self.gpa, file),
@@ -1032,10 +1182,10 @@ const unfound = "nothing comlink can read says which declaration this names, so 
 fn unanswered(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, err: anyerror) std.mem.Allocator.Error!protocol.Failure {
     return switch (err) {
         error.PackageTooLarge => failure(id, .request_failed, std.fmt.comptimePrint("the package holds more than {d} .zig files, so they cannot all be read, and an answer could be missing some", .{Workspace.max_package_files})),
-        error.RootTooLarge => failure(id, .request_failed, std.fmt.comptimePrint("the session's root holds more than {d} files and directories, so the packages that use this one cannot all be found", .{Workspace.max_root_entries})),
+        error.RootTooLarge => failure(id, .request_failed, std.fmt.comptimePrint("the folders open hold more than {d} files and directories, so the packages that use this one cannot all be found", .{Workspace.max_root_entries})),
         error.DocumentNotRead => failure(id, .request_failed, "the document cannot be read, so nothing in it can be answered about"),
         error.DeclarationNotFound => failure(id, .request_failed, unfound),
-        error.NoPackage => failure(id, .request_failed, "no document is open and the session's root is in no package, so there is nothing to search: open a file of the package first"),
+        error.NoPackage => failure(id, .request_failed, "no document is open and no folder is in a package, so there is nothing to search: open a file of the package first"),
         error.DocumentApart => failure(id, .content_modified, "the file changed on disk since the editor read it, so an edit made from it would not fit the editor's text: load the file again, then ask again"),
         error.DocumentNotParsed => failure(id, .content_modified, "the document does not parse as it is written now: what was answered of it before stands until it does"),
         error.ItemMoved => failure(id, .content_modified, "the file changed since the item was prepared: ask textDocument/prepareCallHierarchy again"),
@@ -1083,10 +1233,10 @@ fn settle(self: *Server, a: std.mem.Allocator, why: protocol.Code) !void {
         defer gone.deinit(self.gpa);
         try self.deliver(a, gone.id, error.Canceled, why);
     }
-    if (self.held) |result| {
-        self.held = null;
-        try self.takeConfiguration(a, result);
-    }
+    for (self.folders.items) |folder| if (folder.held) |result| {
+        folder.held = null;
+        try self.takeConfiguration(a, folder, result);
+    };
 }
 
 /// Cancels the running query, if one is, and writes what it gave: its answer, or `why`.
@@ -1114,7 +1264,8 @@ fn lint(self: *Server, a: std.mem.Allocator, file: Workspace.FileId) Answer {
     try self.io.sleep(self.options.pause.toIoDuration(), .awake);
     var framed: std.Io.Writer.Allocating = .init(self.gpa);
     errdefer framed.deinit();
-    const root = self.root orelse return framed.toOwnedSlice();
+    const folder = self.folderOf(self.workspace.path(file)) orelse return framed.toOwnedSlice();
+    const root = folder.open.root;
     const version = self.workspace.record(file).version orelse return framed.toOwnedSlice();
     if (self.workspace.current(file) == null) return framed.toOwnedSlice();
     const relative = try packagePath(a, root, self.workspace.path(file)) orelse return framed.toOwnedSlice();
@@ -1497,30 +1648,20 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         const given = try protocol.read(protocol.CancelParams, a, params.bytes);
         return self.cancel(a, given.id.bytes);
     }
-    // Each of these writes the workspace: a document's text, or what is known of its file.
-    const writes = for ([_][]const u8{ "textDocument/didOpen", "textDocument/didChange", "textDocument/didSave", "textDocument/didClose" }) |each| {
+    // Each of these writes the workspace: a document's text, what is known of its file, or its folders.
+    const writes = for ([_][]const u8{ "textDocument/didOpen", "textDocument/didChange", "textDocument/didSave", "textDocument/didClose", "workspace/didChangeWorkspaceFolders" }) |each| {
         if (std.mem.eql(u8, method, each)) break true;
     } else false;
     if (writes) try self.settle(a, .content_modified);
     if (std.mem.eql(u8, method, "initialized")) {
-        if (self.scripted) return; // Its build is read and built already: said once.
-        const root = self.root orelse return;
-        const manifest = try std.Io.Dir.path.join(a, &.{ root, Policy.manifest_path });
-        self.package = if (std.Io.Dir.cwd().access(self.io, manifest, .{})) true else |err| switch (err) {
-            error.FileNotFound => false,
-            else => no: {
-                log.warn("{s} cannot be read ({s}): its documents are not linted", .{ manifest, @errorName(err) });
-                break :no false;
-            },
-        };
-        const script = try std.Io.Dir.path.join(a, &.{ root, "build.zig" });
-        std.Io.Dir.cwd().access(self.io, script, .{}) catch |err| switch (err) {
-            error.FileNotFound => return, // No build: no modules.
-            else => return log.warn("{s} cannot be read ({s}): no modules", .{ script, @errorName(err) }),
-        };
-        self.scripted = true;
-        try self.readModules(root);
-        self.watching = try self.io.concurrent(watchBuild, .{ self, root });
+        self.initialized = true;
+        for (self.folders.items) |folder| try self.startFolder(a, folder);
+        return;
+    }
+    if (std.mem.eql(u8, method, "workspace/didChangeWorkspaceFolders")) {
+        const given = try protocol.read(protocol.DidChangeWorkspaceFoldersParams, a, params.bytes);
+        for (given.event.removed) |folder| try self.shutFolder(a, folder.uri);
+        for (given.event.added) |folder| try self.openFolder(a, folder.uri);
         return;
     }
     if (std.mem.eql(u8, method, "textDocument/didOpen")) {
@@ -1548,10 +1689,10 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         const given = try protocol.read(protocol.DidSaveParams, a, params.bytes);
         const id = try self.document(a, given.textDocument.uri) orelse return;
         if (self.workspace.record(id).version != null) try self.workspace.savedAs(id);
-        try self.uncompiled.put(self.gpa, id, {});
-        // It ends the build running, if one is, and begins the next: one, however many come.
-        _ = self.saves.putUncancelable(self.io, &.{.saved}, 0) catch 0;
-        if (try self.isBuildFile(a, id)) try self.readModules(self.root.?);
+        // Another folder that compiles it as a dependency builds again once a query finds it changed
+        // (`Workspace.Folder.behind`); a file in no folder may be any's.
+        if (self.folderOf(self.workspace.path(id))) |folder| try folder.saved(self.gpa, self.io, id) else for (self.folders.items) |folder| try folder.saved(self.gpa, self.io, id);
+        if (try self.builtBy(a, id)) |folder| try self.readModules(folder);
         return;
     }
     if (std.mem.eql(u8, method, "textDocument/didClose")) {
@@ -2001,7 +2142,7 @@ fn prepareRename(self: *Server, a: std.mem.Allocator, given: protocol.TextDocume
     const id, const text = try self.textOf(a, given.textDocument.uri) orelse return .{ .answer = null };
     if (self.workspace.apart(id)) return error.DocumentApart;
     const at = position.offset(text, given.position, self.encoding);
-    const found = try self.workspace.renaming(a, id, at, self.root orelse "") orelse
+    const found = try self.workspace.renaming(a, id, at) orelse
         return if (self.workspace.nameAt(id, at) == null) .{ .answer = null } else .{ .refused = unfound };
     return switch (found) {
         .refused => |why| .{ .refused = why },
@@ -2016,7 +2157,7 @@ fn rename(self: *Server, a: std.mem.Allocator, given: protocol.RenameParams) !Re
     const id, const text = try self.textOf(a, given.textDocument.uri) orelse return .{ .answer = null };
     if (self.workspace.apart(id)) return error.DocumentApart;
     const at = position.offset(text, given.position, self.encoding);
-    const found = try self.workspace.rename(a, id, at, given.newName, self.root orelse "") orelse
+    const found = try self.workspace.rename(a, id, at, given.newName) orelse
         return if (self.workspace.nameAt(id, at) == null) .{ .answer = null } else .{ .refused = unfound };
     const edits = switch (found) {
         .refused => |why| return .{ .refused = why },
@@ -2072,9 +2213,8 @@ fn refusals(self: *Server, a: std.mem.Allocator, id: Workspace.FileId, parse: *c
     var out: std.ArrayList(protocol.Diagnostic) = .empty;
     try out.appendSlice(a, try diagnose(a, parse, self.workspace.path(id), document_uri, self.encoding));
     const own = out.items.len;
-    each: for (try self.compileErrors(a, self.workspace.path(id), parse.source)) |given| {
-        for (out.items[0..own]) |said| if (said.range.start.line == given.range.start.line and std.mem.eql(u8, said.message, given.message)) continue :each;
-        try out.append(a, given);
+    for (try self.compileErrors(a, self.workspace.path(id), parse.source)) |given| {
+        if (!repeats(out.items[0..own], given.range, given.message)) try out.append(a, given);
     }
     return out.items;
 }
@@ -2258,6 +2398,17 @@ const Harness = struct {
 
     fn send(self: *Harness, body: []const u8) !void {
         _ = try self.server.step(self.arena.allocator(), .{ .message = try gpa.dupe(u8, body) });
+    }
+
+    /// The folder at `/w` opened, its build never started, as a test tells what its tasks would.
+    fn folder(self: *Harness) !*Folder {
+        try self.server.openFolder(self.arena.allocator(), "file:///w");
+        return self.server.folders.items[0];
+    }
+
+    /// Word of a compile of the first folder opened.
+    fn compile(self: *Harness, update: compiling.Update) !void {
+        _ = try self.server.step(self.arena.allocator(), .{ .compile = .{ .folder = 1, .update = update } });
     }
 
     /// `y`'s use of `x`: line 1, character 10.
@@ -2466,11 +2617,9 @@ test "a generated module past glint's limits is left unread, and the session goe
     var harness: Harness = undefined;
     try harness.init(false);
     defer harness.deinit();
-    harness.server.configuring = try Harness.io.concurrent(struct {
-        fn done() void {}
-    }.done, .{});
+    const folder = try harness.folder();
     const a = harness.arena.allocator();
-    _ = try harness.server.step(a, .{ .configured = try generatedModule(try pastLimits(a)) });
+    _ = try harness.server.step(a, .{ .configured = .{ .folder = folder.number, .result = try generatedModule(try pastLimits(a)) } });
     const generated = (try harness.server.workspace.find("/w/generated/table.zig")).?;
     try std.testing.expect(harness.server.workspace.current(generated) == null);
     try harness.define("1");
@@ -2483,9 +2632,10 @@ test "an edit applies whatever becomes of the build's modules taken before it" {
     try harness.init(true);
     defer harness.deinit();
     try harness.define("1");
-    harness.server.held = try generatedModule(try pastLimits(harness.arena.allocator()));
+    const folder = try harness.folder();
+    folder.held = try generatedModule(try pastLimits(harness.arena.allocator()));
     try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\",\"version\":2},\"contentChanges\":[{\"text\":\"const z = 1;\\n\"}]}}");
-    try std.testing.expect(harness.server.held == null);
+    try std.testing.expect(folder.held == null);
     const file = (try harness.server.workspace.find("/w/a.zig")).?;
     try std.testing.expectEqualStrings("const z = 1;\n", harness.server.workspace.current(file).?.parse.source);
 }
@@ -2603,20 +2753,20 @@ test "the build's modules are read again once a build file is saved, and once fo
     var package: Packaged = undefined;
     try package.init(false, &.{.{ "build.zig", "" }});
     defer package.deinit();
-    const server = &package.harness.server;
-    while (server.configuring != null) try package.harness.take();
+    const folder = package.harness.server.folders.items[0];
+    while (folder.configuring != null) try package.harness.take();
     try package.harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}");
-    try std.testing.expect(server.configuring == null);
+    try std.testing.expect(folder.configuring == null);
     try package.tell("", "textDocument/didSave", "src/a.zig");
-    try std.testing.expect(server.configuring == null);
+    try std.testing.expect(folder.configuring == null);
     for ([_][]const u8{ "build.zig", "build.zig.zon" }) |path| {
         try package.tell("", "textDocument/didSave", path);
-        try std.testing.expect(server.configuring != null);
+        try std.testing.expect(folder.configuring != null);
         // Saved while it is read: it is read again after.
         try package.tell("", "textDocument/didSave", path);
-        while (server.configure_again) try package.harness.take();
-        try std.testing.expect(server.configuring != null);
-        while (server.configuring != null) try package.harness.take();
+        while (folder.configure_again) try package.harness.take();
+        try std.testing.expect(folder.configuring != null);
+        while (folder.configuring != null) try package.harness.take();
     }
 }
 
@@ -2951,32 +3101,32 @@ test "the compiled types reach the workspace with the files they do not hold as 
     try harness.init(false);
     defer harness.deinit();
     const a_file = (try harness.server.workspace.find("/w/a.zig")).?;
-    const stale = &harness.server.workspace.stale;
-    const a = harness.arena.allocator();
+    const folder = try harness.folder();
+    const stale = &folder.open.stale;
     const save = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"}}}";
     // An edit, then its save: not compiled yet.
     try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\",\"version\":2},\"contentChanges\":[{\"text\":\"const z = 1;\\n\"}]}}");
     try harness.send(save);
-    _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
+    try harness.compile(.{ .started = .zero });
     try std.testing.expect(stale.contains(a_file));
     // The build that began after the save ends: its types hold the file as it is.
     const first = try madeBuild(1, "", "", &.{});
     const roots = first.built.compilation.?.roots.ptr;
-    _ = try harness.server.step(a, .{ .compile = first });
+    try harness.compile(first);
     try std.testing.expect(!stale.contains(a_file));
-    try std.testing.expectEqual(roots, harness.server.workspace.compiled.ptr);
+    try std.testing.expectEqual(roots, folder.open.compiled.ptr);
     // Saved again, and that build is stopped, or nothing of it compiles: the last types stay,
     // without the file.
     for ([_]compiling.Update{ .failed, try madeBuild(0, "", "", &.{}) }) |ended| {
         try harness.send(save);
-        _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
-        _ = try harness.server.step(a, .{ .compile = ended });
+        try harness.compile(.{ .started = .zero });
+        try harness.compile(ended);
         try std.testing.expect(stale.contains(a_file));
-        try std.testing.expectEqual(roots, harness.server.workspace.compiled.ptr);
+        try std.testing.expectEqual(roots, folder.open.compiled.ptr);
     }
     // The next build holds it.
-    _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
-    _ = try harness.server.step(a, .{ .compile = try madeBuild(1, "", "", &.{}) });
+    try harness.compile(.{ .started = .zero });
+    try harness.compile(try madeBuild(1, "", "", &.{}));
     try std.testing.expect(!stale.contains(a_file));
     harness.out.clearRetainingCapacity();
 }
@@ -2986,10 +3136,10 @@ test "the compile's errors are shown in the document, move with its lines and le
     try harness.init(false);
     defer harness.deinit();
     harness.out.clearRetainingCapacity();
-    const a = harness.arena.allocator();
+    _ = try harness.folder();
     const note: faults.Note = .{ .place = .{ .path = "/w/b.zig", .line = 4, .column = 2, .span_start = 0, .span_main = 0, .span_end = 0, .source_line = null }, .message = "declared here" };
     const shown = [_]faults.Shown{.{ .start = 0, .end = 5, .message = "expected type 'u8'", .notes = &.{note} }};
-    _ = try harness.server.step(a, .{ .compile = try madeBuild(0, "/w/a.zig", Harness.text, &shown) });
+    try harness.compile(try madeBuild(0, "/w/a.zig", Harness.text, &shown));
     const head = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///w/a.zig\",\"version\":";
     const tail = ",\"end\":*";
     try harness.expect(&.{head ++ "1,\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0}" ++ tail});
@@ -3001,9 +3151,9 @@ test "the compile's errors are shown in the document, move with its lines and le
     try harness.expect(&.{head ++ "3,\"diagnostics\":[]}}"});
     // An error in a file no editor has open is published for it, and cleared by the next compile.
     const other = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///w/c.zig\",\"diagnostics\":[";
-    _ = try harness.server.step(a, .{ .compile = try madeBuild(0, "/w/c.zig", "const c = 1;\n", &.{.{ .start = 0, .end = 5, .message = "no", .notes = &.{} }}) });
+    try harness.compile(try madeBuild(0, "/w/c.zig", "const c = 1;\n", &.{.{ .start = 0, .end = 5, .message = "no", .notes = &.{} }}));
     try harness.expect(&.{ head ++ "3,\"diagnostics\":[]}}", other ++ "{\"range\":*" });
-    _ = try harness.server.step(a, .{ .compile = try madeBuild(0, "", "", &.{}) });
+    try harness.compile(try madeBuild(0, "", "", &.{}));
     try harness.expect(&.{other ++ "]}}"});
 }
 
@@ -3036,6 +3186,7 @@ test "semantic tokens are written by the legend announced, relative to the token
     defer harness.deinit();
     const server = &harness.server;
     const a = harness.arena.allocator();
+    _ = try harness.folder();
     server.client = .of(try protocol.read(protocol.ClientCapabilities, a, "{\"textDocument\":{\"semanticTokens\":{\"requests\":{\"range\":false,\"full\":{\"delta\":true}},\"tokenTypes\":[\"variable\",\"type\"],\"tokenModifiers\":[],\"formats\":[\"relative\"],\"augmentsSyntaxTokens\":true}},\"workspace\":{\"semanticTokens\":{\"refreshSupport\":true}}}"));
     const offered = server.client.offered(.@"utf-16").semanticTokensProvider.?;
     try std.testing.expect(offered.full and !offered.range);
@@ -3049,7 +3200,7 @@ test "semantic tokens are written by the legend announced, relative to the token
     try std.testing.expectEqualSlices(u32, &.{ 0, 7, 4, 1, 4 }, (try server.semanticTokens(a, .{ .textDocument = .{ .uri = "file:///w/f.zig" } })).?.data);
     try server.workspace.update(id, "fn f( void {}\n");
     try std.testing.expectError(error.DocumentNotParsed, server.semanticTokens(a, .{ .textDocument = .{ .uri = "file:///w/f.zig" } }));
-    _ = try server.step(a, .{ .compile = try madeBuild(1, "", "", &.{}) });
+    try harness.compile(try madeBuild(1, "", "", &.{}));
     try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":\"comlink/1\",\"method\":\"workspace/semanticTokens/refresh\"}"});
 }
 
@@ -3142,4 +3293,54 @@ test "a compile error's fix carries its diagnostic back, versioned to an editor 
     try std.testing.expectEqual(1, source.len);
     try std.testing.expectEqualStrings("source.organizeImports", source[0].kind);
     try std.testing.expectEqual(null, source[0].diagnostics);
+}
+
+test "each folder open has its own build and types, and one closed takes back what its compile said" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const server = &harness.server;
+    const a = harness.arena.allocator();
+    server.client = .of(try protocol.read(protocol.ClientCapabilities, a, "{\"workspace\":{\"workspaceFolders\":true}}"));
+    try std.testing.expect(server.client.offered(.@"utf-8").workspace != null);
+    try std.testing.expectEqual(null, (Client{}).offered(.@"utf-8").workspace);
+    const outer = try harness.folder();
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{\"event\":{\"added\":[{\"uri\":\"file:///w/in\",\"name\":\"in\"},{\"uri\":\"file:///w/\",\"name\":\"w\"}],\"removed\":[]}}}");
+    try std.testing.expectEqual(2, server.folders.items.len);
+    const inner = server.folders.items[1];
+    try std.testing.expectEqual(outer, server.folderOf("/w/a.zig").?);
+    try std.testing.expectEqual(inner, server.folderOf("/w/in/a.zig").?);
+    try std.testing.expectEqual(null, server.folderOf("/v/a.zig"));
+
+    // Both builds have modules: a name leads where its own folder's build says.
+    for ([_]*Folder{ outer, inner }, [_][]const u8{ "/w/root.zig", "/w/in/root.zig" }, [_][]const u8{ "/w/dep.zig", "/w/in/dep.zig" }) |folder, root, dep| {
+        try server.workspace.update(try server.workspace.file(dep), "pub const d = 1;\n");
+        try server.workspace.update(try server.workspace.file(root), "const dep = @import(\"dep\");\n");
+        var made: configured.Configured = .{ .arena = .init(Harness.gpa), .modules = undefined };
+        const modules = try made.arena.allocator().alloc(std.meta.Elem(@TypeOf(made.modules)), 2);
+        const imports = try made.arena.allocator().alloc(std.meta.Elem(@TypeOf(modules[0].imports)), 1);
+        imports[0] = .{ .name = "dep", .module = 1 };
+        modules[0] = .{ .root = root, .imports = imports };
+        modules[1] = .{ .root = dep, .imports = &.{} };
+        made.modules = modules;
+        _ = try server.step(a, .{ .configured = .{ .folder = folder.number, .result = made } });
+    }
+    for ([_][]const u8{ "/w/root.zig", "/w/in/root.zig" }, [_][]const u8{ "/w/dep.zig", "/w/in/dep.zig" }) |root, dep| {
+        const imports = server.workspace.current(try server.workspace.file(root)).?.imports;
+        try std.testing.expectEqualStrings(dep, server.workspace.path(imports[0].target.?));
+    }
+
+    // An error of the inner's compile, gone with it; what its tasks still say after changes nothing.
+    const update = try madeBuild(1, "/w/in/a.zig", "const a = 1;\n", &.{.{ .start = 0, .end = 5, .message = "no", .notes = &.{} }});
+    harness.out.clearRetainingCapacity();
+    _ = try server.step(a, .{ .compile = .{ .folder = inner.number, .update = update } });
+    const published_of = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///w/in/a.zig\",\"diagnostics\":[";
+    try harness.expect(&.{published_of ++ "{*"});
+    try std.testing.expectEqual(0, outer.open.compiled.len);
+    const number = inner.number;
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{\"event\":{\"added\":[],\"removed\":[{\"uri\":\"file:///w/in\",\"name\":\"in\"},{\"uri\":\"file:///never\",\"name\":\"never\"}]}}}");
+    try harness.expect(&.{published_of ++ "]}}"});
+    _ = try server.step(a, .{ .compile = .{ .folder = number, .update = try madeBuild(1, "", "", &.{}) } });
+    try harness.expect(&.{});
+    try std.testing.expectEqual(outer, server.folderOf("/w/in/a.zig").?);
 }

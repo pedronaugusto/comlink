@@ -39,6 +39,8 @@ const a_text =
 
 const Fixture = struct {
     workspace: Workspace,
+    /// The project, at `/w`.
+    folder: Workspace.Folder,
     arena: std.heap.ArenaAllocator,
     a: Workspace.FileId,
     b: Workspace.FileId,
@@ -46,6 +48,7 @@ const Fixture = struct {
     fn init(self: *Fixture) !void {
         try self.workspace.init(t.allocator, t.io);
         errdefer self.workspace.deinit();
+        try self.workspace.openFolder(&self.folder, "/w");
         self.arena = .init(t.allocator);
         self.b = try self.workspace.file("/w/b.zig");
         self.a = try self.workspace.file("/w/a.zig");
@@ -58,12 +61,18 @@ const Fixture = struct {
         self.workspace.deinit();
     }
 
+    /// The project at `root` in place of the one there was.
+    fn movedTo(self: *Fixture, root: []const u8) !void {
+        self.workspace.closeFolder(&self.folder);
+        try self.workspace.openFolder(&self.folder, root);
+    }
+
     /// Renames the name at the first `needle` of `id`'s text (at `skip` bytes into it) to
     /// `new_name`, in a project at `/w`.
     fn rename(self: *Fixture, id: Workspace.FileId, needle: []const u8, skip: usize, new_name: []const u8) !Workspace.Renamed {
         const text = self.workspace.current(id).?.parse.source;
         const at = std.mem.find(u8, text, needle).? + skip;
-        return (try self.workspace.rename(self.arena.allocator(), id, at, new_name, "/w")).?;
+        return (try self.workspace.rename(self.arena.allocator(), id, at, new_name)).?;
     }
 
     /// `id`'s text with the edits that fall in it made.
@@ -203,11 +212,13 @@ test "a declaration outside the project is refused" {
     defer fixture.deinit();
     const a = fixture.arena.allocator();
     const at = std.mem.find(u8, b_text, "count").?;
-    const renamed = (try fixture.workspace.rename(a, fixture.b, at, "tally", "/elsewhere")).?;
+    try fixture.movedTo("/elsewhere");
+    const renamed = (try fixture.workspace.rename(a, fixture.b, at, "tally")).?;
     try t.expect(std.mem.find(u8, renamed.refused, "outside the project") != null);
-    const asked = (try fixture.workspace.renaming(a, fixture.b, at, "/elsewhere")).?;
+    const asked = (try fixture.workspace.renaming(a, fixture.b, at)).?;
     try t.expect(asked == .refused);
-    const allowed = (try fixture.workspace.renaming(a, fixture.a, std.mem.find(u8, a_text, "counter.count").? + 9, "/w")).?;
+    try fixture.movedTo("/w");
+    const allowed = (try fixture.workspace.renaming(a, fixture.a, std.mem.find(u8, a_text, "counter.count").? + 9)).?;
     try t.expectEqual([2]u32{ @intCast(std.mem.find(u8, a_text, "counter.count").? + 8), @intCast(std.mem.find(u8, a_text, "counter.count").? + 13) }, allowed.name);
 }
 
@@ -218,14 +229,15 @@ test "a project's root spelled otherwise than its files' paths holds them: a ren
     const a = fixture.arena.allocator();
     const at = std.mem.find(u8, b_text, "count").?;
     for ([_][]const u8{ "/w/", "/w/.", "/w/./", "/x/../w" }) |root| {
-        switch ((try fixture.workspace.rename(a, fixture.b, at, "tally", root)).?) {
+        try fixture.movedTo(root);
+        switch ((try fixture.workspace.rename(a, fixture.b, at, "tally")).?) {
             .edits => |edits| try t.expectEqual(@as(usize, 5), edits.len),
             .refused => |why| {
                 std.debug.print("{s}: refused for \"{s}\"\n", .{ root, why });
                 return error.TestUnexpectedResult;
             },
         }
-        try t.expect((try fixture.workspace.renaming(a, fixture.b, at, root)).? == .name);
+        try t.expect((try fixture.workspace.renaming(a, fixture.b, at)).? == .name);
     }
 }
 

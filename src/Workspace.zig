@@ -107,6 +107,26 @@ pub const Import = struct { spelling: []const u8, target: ?FileId };
 /// A place a name is spelled: a file, by its path, and the token.
 pub const Spot = struct { path: Name, token: u32 };
 
+/// A directory the session has open, and the compiled types of the package there.
+pub const Folder = struct {
+    /// Canonical, in `names`: a package below it may be used by the ones around it, up to here.
+    root: []const u8,
+    /// The binaries of the package's last compile (`compiling`), the caller's: a query about a file
+    /// of the folder's reads its types from them first. Empty: the types are the ones the source
+    /// writes.
+    compiled: []const *const glint.Compiled = &.{},
+    /// When the build that gave `compiled` began: it does not hold a file changed on disk since.
+    /// Null where no build of the server's gave them.
+    compiled_began: ?std.Io.Timestamp = null,
+    /// The newest change on disk that kept a query from the compiled types: what a new build is for.
+    behind: ?Moment = null,
+    /// The files whose text on disk the compiled types do not hold: a save no completed build has
+    /// compiled yet. A query whose project holds one, or a document with edits not saved
+    /// (`File.edited`), reads no compiled type, as the compilation's lines and names are not that
+    /// text's.
+    stale: std.AutoHashMapUnmanaged(FileId, void) = .empty,
+};
+
 const Files = aegis.handle.SlotPool(File, File, .{ .generation = u32 });
 const Spots = aegis.handle.RunPool(Spot, Spot);
 const Generations = aegis.handle.SlotPool(Generation, Generation, .{ .generation = u32 });
@@ -160,22 +180,8 @@ modules_arena: std.heap.ArenaAllocator,
 /// The files read before anything of a module imported them, now in one: their imports are resolved
 /// again before the workspace is asked anything (`resolveJoined`).
 joined: std.ArrayList(FileId) = .empty,
-/// The binaries of the package's last compile (`compiling`), the caller's: a query reads its types from them
-/// first. Empty: the types are the ones the source writes.
-compiled: []const *const glint.Compiled = &.{},
-/// When the build that gave `compiled` began: it does not hold a file changed on disk since.
-/// Null where no build of the server's gave them.
-compiled_began: ?std.Io.Timestamp = null,
-/// The newest change on disk that kept a query from the compiled types: what a new build is for.
-behind: ?Moment = null,
-/// The directory the session started in, canonical: a package below it may be used by the ones
-/// around it, up to here. The server's; null for a session with none.
-root: ?[]const u8 = null,
-/// The files whose text on disk the compiled types do not hold: a save no completed build has
-/// compiled yet. A query whose project holds one, or a document with edits not saved
-/// (`File.edited`), reads no compiled type, as the compilation's lines and names are not that
-/// text's.
-stale: std.AutoHashMapUnmanaged(FileId, void) = .empty,
+/// The directories the session has open, the server's (`openFolder`); none for a session with none.
+folders: std.ArrayList(*Folder) = .empty,
 
 pub const InitError = Names.InitError || error{ OutOfMemory, InvalidInstance, InstanceExhausted };
 
@@ -229,7 +235,7 @@ pub fn deinit(self: *Workspace) void {
     self.names_region.deinit();
     self.modules_arena.deinit();
     self.language_arena.deinit();
-    self.stale.deinit(self.gpa);
+    self.folders.deinit(self.gpa);
     self.joined.deinit(self.gpa);
     self.whole.deinit(self.gpa);
     self.* = undefined;
@@ -270,9 +276,38 @@ fn canonicalIn(style: Style, a: std.mem.Allocator, file_path: []const u8) std.me
     };
 }
 
-/// The project's root in the spelling its files are kept in (`canonical`), so a root from
-/// initialize's URI (`D:/w`) holds the files an import names (`D:\w\b.zig`). No root ("")
-/// stays none.
+/// Opens the directory at `given`, an absolute path, as `folder`, which stays the caller's and where it
+/// is until `closeFolder`.
+pub fn openFolder(self: *Workspace, folder: *Folder, given: []const u8) (std.mem.Allocator.Error || Names.InternError)!void {
+    const root = try canonical(self.gpa, given);
+    defer self.gpa.free(root);
+    try self.folders.ensureUnusedCapacity(self.gpa, 1);
+    folder.* = .{ .root = self.names.get(try self.names.intern(root)) };
+    self.folders.appendAssumeCapacity(folder);
+}
+
+/// Closes a folder opened, the files of it staying known.
+pub fn closeFolder(self: *Workspace, folder: *Folder) void {
+    for (self.folders.items, 0..) |each, index| if (each == folder) {
+        _ = self.folders.orderedRemove(index);
+        break;
+    };
+    folder.stale.deinit(self.gpa);
+    folder.* = undefined;
+}
+
+/// The innermost folder open that holds the file at `file_path`; null for one in none.
+pub fn folderOf(self: *const Workspace, file_path: []const u8) ?*Folder {
+    var found: ?*Folder = null;
+    for (self.folders.items) |each| {
+        if (!under(host, each.root, file_path)) continue;
+        if (found == null or found.?.root.len < each.root.len) found = each;
+    }
+    return found;
+}
+
+/// The project's root in the spelling its files are kept in (`canonical`), so a root given as `D:/w`
+/// holds the files an import names (`D:\w\b.zig`). No root ("") stays none.
 fn projectRoot(a: std.mem.Allocator, given: []const u8) std.mem.Allocator.Error![]const u8 {
     return if (given.len == 0) given else canonical(a, given);
 }
@@ -730,7 +765,7 @@ fn holdsSource(directory: []const u8) bool {
 pub const PackageError = ReadError || std.Io.Dir.OpenError || std.Io.Dir.Iterator.Error || error{ PackageTooLarge, RootTooLarge, PackageFileNotRead };
 
 /// Reads every `.zig` file of the package `id` is in, and of the packages that one is inside of up
-/// to the session's root, once a question: what a question about every use of a name is answered
+/// to the folder open that holds it, once a question: what a question about every use of a name is answered
 /// over, whatever the editor opened and whatever the build names. With them, the files they
 /// import by path wherever those are, `.zon` files among them. A file in no package has the files
 /// beside it. Fails where a file cannot be read (`missed` names it), as an answer without it would
@@ -820,20 +855,21 @@ fn miss(self: *Workspace, file_path: []const u8) PackageError {
 /// The directory whose files a question about the file at `file_path` is answered over; null in no
 /// package. A package is a directory with a `build.zig.zon`, or, where none above the file has
 /// one, the outermost with a `build.zig`: a source file may be named that. One inside another up to
-/// the session's root is read with it, as the outer may use the inner; not across a directory that
+/// the folder open that holds it is read with it, as the outer may use the inner; not across a directory that
 /// holds no source (`.wt/clone` is no part of what is around it).
 pub fn packageOf(self: *Workspace, a: std.mem.Allocator, file_path: []const u8) (std.mem.Allocator.Error || std.Io.Cancelable)!?[]const u8 {
     var package: ?[]const u8 = null;
     var scripted: ?[]const u8 = null;
+    const session: ?[]const u8 = if (self.folderOf(file_path)) |folder| folder.root else null;
     var directory = std.Io.Dir.path.dirname(file_path);
     while (directory) |at| : (directory = std.Io.Dir.path.dirname(at)) {
-        const in_session = if (self.root) |root| std.mem.eql(u8, root, at) or within(root, at) else false;
+        const in_session = if (session) |root| std.mem.eql(u8, root, at) or within(root, at) else false;
         if (package != null and !in_session) break;
         if (try self.holdsFile(a, at, "build.zig.zon")) package = at;
         if (try self.holdsFile(a, at, "build.zig")) {
             if (package == null) scripted = at else package = at;
         }
-        if (self.root) |root| if (std.mem.eql(u8, root, at) and (package != null or scripted != null)) break;
+        if (session) |root| if (std.mem.eql(u8, root, at) and (package != null or scripted != null)) break;
         if (!holdsSource(std.Io.Dir.path.basename(at))) break;
     }
     return package orelse scripted;
@@ -997,16 +1033,25 @@ fn withinIn(style: Style, project_root: []const u8, file_path: []const u8) bool 
         .posix => "/",
         .windows => "\\/",
     };
-    if (!std.mem.startsWith(u8, file_path, project_root)) return false;
-    const rest = file_path[project_root.len..];
-    // A root that ends in its separator (`/`, `D:\`) holds what follows it whole.
-    const rooted = project_root.len > 0 and std.mem.findScalar(u8, separators, project_root[project_root.len - 1]) != null;
-    if (rest.len == 0 or (!rooted and std.mem.findScalar(u8, separators, rest[0]) == null)) return false;
-    var parts = std.mem.tokenizeAny(u8, rest, separators);
+    if (!under(style, project_root, file_path)) return false;
+    var parts = std.mem.tokenizeAny(u8, file_path[project_root.len..], separators);
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part, "zig-pkg") or std.mem.eql(u8, part, ".zig-cache")) return false;
     }
     return true;
+}
+
+/// Whether `file_path` is under `directory`, whatever holds it there.
+fn under(style: Style, directory: []const u8, file_path: []const u8) bool {
+    const separators = switch (style) {
+        .posix => "/",
+        .windows => "\\/",
+    };
+    if (!std.mem.startsWith(u8, file_path, directory)) return false;
+    const rest = file_path[directory.len..];
+    // A root that ends in its separator (`/`, `D:\`) holds what follows it whole.
+    const rooted = directory.len > 0 and std.mem.findScalar(u8, separators, directory[directory.len - 1]) != null;
+    return rest.len != 0 and (rooted or std.mem.findScalar(u8, separators, rest[0]) != null);
 }
 
 /// Each import of the file's current generation resolved as the modules now say.
@@ -1112,26 +1157,31 @@ pub fn viewWith(self: *Workspace, roots: []const FileId, describe: anytype) !Vie
 /// compilation gave none; an editor says so beside the answer.
 pub const Location = struct { file: FileId, start: u32, end: u32, written: bool = false };
 
-/// The view's reader of types for a query: the compilation's first, else the type a parameter,
+/// The view's reader of types for a query: those of the compile of the folder the first file is in
+/// first, else the type a parameter,
 /// field or variable writes (`Typed.Types.compiled_or_written`), so a member of `self` is found
 /// in code no compile has reached. A view holding a file the compilation does not hold as it
 /// is (`stale`, edited, or changed on disk since the build began) reads written types alone. Ended
 /// with `deinit`.
 fn reader(self: *Workspace, projected: *const View, a: std.mem.Allocator) glint.Typed {
-    const compiled: []const *const glint.Compiled = for (projected.files) |each| {
-        if (self.stale.contains(each) or self.record(each).edited or self.changedSinceBuilt(each)) break &.{};
-    } else self.compiled;
+    const compiled: []const *const glint.Compiled = compiled: {
+        // A file in no folder, one of Zig's library or a package kept elsewhere, is asked about from the
+        // first.
+        const folder = self.folderOf(self.path(projected.files[0])) orelse if (self.folders.items.len != 0) self.folders.items[0] else break :compiled &.{};
+        for (projected.files) |each| if (folder.stale.contains(each) or self.record(each).edited or self.changedSinceBuilt(folder, each)) break :compiled &.{};
+        break :compiled folder.compiled;
+    };
     return .{ .project = &projected.project, .gpa = a, .compiled = compiled, .types = .compiled_or_written };
 }
 
-/// Whether the file changed on disk since the build that gave the compiled types began, noted in
-/// `behind`.
-fn changedSinceBuilt(self: *Workspace, id: FileId) bool {
+/// Whether the file changed on disk since the build that gave the folder's compiled types began, noted
+/// in its `behind`.
+fn changedSinceBuilt(self: *Workspace, folder: *Folder, id: FileId) bool {
     const owner = self.record(id);
     const stamp = owner.stamp orelse owner.disk orelse return false;
-    if (self.compiled.len == 0 or !stamp.since(self.compiled_began orelse return false)) return false;
+    if (folder.compiled.len == 0 or !stamp.since(folder.compiled_began orelse return false)) return false;
     const changed = stamp.changed();
-    if (self.behind == null or self.behind.?.compare(changed) == .lt) self.behind = changed;
+    if (folder.behind == null or folder.behind.?.compare(changed) == .lt) folder.behind = changed;
     return true;
 }
 
@@ -1814,7 +1864,7 @@ fn readWhole(self: *Workspace, id: FileId) bool {
 }
 
 /// `definition`, the packages of `id` and of the declaration read whole first, and the packages
-/// under the session's root that depend on the declaration's by path. A declaration in no package
+/// under the folders open that depend on the declaration's by path. A declaration in no package
 /// is Zig's library's, or beside `id`: the library is not read whole for its uses.
 fn wholeDefinition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (PackageError || ViewError || glint.Typed.Error)!?Location {
     try self.readPackage(a, id);
@@ -1825,16 +1875,50 @@ fn wholeDefinition(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize
     return target;
 }
 
-/// The most entries the session's root is searched through for the packages that depend on one.
+/// The most entries of the folders open that are searched for the packages that depend on one.
 pub const max_root_entries = 200_000;
 
-/// Reads each package under the session's root, outside `package`, whose `build.zig.zon` names a
-/// package in `package` by path, and those that name these.
+/// A package's directory, and the packages it depends on by path.
+const Manifest = struct { directory: []const u8, paths: []const []const u8 };
+
+/// Reads each package under the folders open, outside `package`, whose `build.zig.zon` names a
+/// package in `package` by path, and those that name these. A `package` in no folder is a dependency's:
+/// what depends on it is not looked for.
 fn readDependents(self: *Workspace, a: std.mem.Allocator, package: []const u8) PackageError!void {
-    const root_path = self.root orelse return;
-    if (!within(root_path, package)) return; // The root is the package, or not above it.
-    const Manifest = struct { directory: []const u8, paths: []const []const u8 };
+    const searched = for (self.folders.items) |folder| {
+        if (std.mem.eql(u8, folder.root, package) or within(folder.root, package)) break true;
+    } else false;
+    if (!searched) return;
     var manifests: std.ArrayList(Manifest) = .empty;
+    var entries: usize = 0;
+    for (self.folders.items) |folder| {
+        // One the package holds is read with it.
+        if (std.mem.eql(u8, folder.root, package) or within(package, folder.root)) continue;
+        // One in another folder is searched with that.
+        const inner = for (self.folders.items) |other| {
+            if (within(other.root, folder.root)) break true;
+        } else false;
+        if (!inner) try self.manifestsUnder(a, folder.root, &entries, &manifests);
+    }
+    var used: std.ArrayList([]const u8) = .empty;
+    try used.append(a, package);
+    var next: usize = 0;
+    while (next < used.items.len) : (next += 1) for (manifests.items) |manifest| {
+        const known = for (used.items) |each| {
+            if (std.mem.eql(u8, each, manifest.directory) or within(each, manifest.directory)) break true;
+        } else false;
+        if (known) continue;
+        for (manifest.paths) |each| if (std.mem.eql(u8, each, used.items[next]) or within(used.items[next], each)) {
+            try self.readDirectory(a, manifest.directory, true);
+            try used.append(a, manifest.directory);
+            break;
+        };
+    };
+}
+
+/// Adds each package under `root_path` that depends on others by path, `entries` counting what is
+/// looked at.
+fn manifestsUnder(self: *Workspace, a: std.mem.Allocator, root_path: []const u8, entries: *usize, out: *std.ArrayList(Manifest)) PackageError!void {
     var dir = std.Io.Dir.cwd().openDir(self.io, root_path, .{ .iterate = true }) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return self.miss(root_path),
@@ -1842,10 +1926,9 @@ fn readDependents(self: *Workspace, a: std.mem.Allocator, package: []const u8) P
     defer dir.close(self.io);
     var walker = try dir.walkSelectively(self.gpa);
     defer walker.deinit();
-    var entries: usize = 0;
     while (try walker.next(self.io)) |listed| {
-        entries += 1;
-        if (entries > max_root_entries) return error.RootTooLarge;
+        entries.* += 1;
+        if (entries.* > max_root_entries) return error.RootTooLarge;
         var entry = listed;
         if (listed.kind == .unknown) entry.kind = seam.kindOf(self.io, entry.dir, entry.basename, listed.kind) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
@@ -1867,23 +1950,9 @@ fn readDependents(self: *Workspace, a: std.mem.Allocator, package: []const u8) P
             };
             const directory = std.Io.Dir.path.dirname(manifest).?;
             const paths = try pathDependencies(a, directory, text);
-            if (paths.len != 0) try manifests.append(a, .{ .directory = directory, .paths = paths });
+            if (paths.len != 0) try out.append(a, .{ .directory = directory, .paths = paths });
         }
     }
-    var used: std.ArrayList([]const u8) = .empty;
-    try used.append(a, package);
-    var next: usize = 0;
-    while (next < used.items.len) : (next += 1) for (manifests.items) |manifest| {
-        const known = for (used.items) |each| {
-            if (std.mem.eql(u8, each, manifest.directory) or within(each, manifest.directory)) break true;
-        } else false;
-        if (known) continue;
-        for (manifest.paths) |each| if (std.mem.eql(u8, each, used.items[next]) or within(used.items[next], each)) {
-            try self.readDirectory(a, manifest.directory, true);
-            try used.append(a, manifest.directory);
-            break;
-        };
-    };
 }
 
 /// Each `.path = "..."` of the manifest `text` in `directory`, as an absolute path; none of one
@@ -2203,7 +2272,7 @@ pub fn outlineOf(self: *Workspace, a: std.mem.Allocator, id: FileId) std.mem.All
     return outline.of(a, &generation.parse.tree);
 }
 
-/// Reads the packages of the open documents and the one the session's root is in, and names their
+/// Reads the packages of the open documents and the ones the folders open are in, and names their
 /// directories.
 fn readOpen(self: *Workspace, a: std.mem.Allocator) PackageError![]const []const u8 {
     var directories: std.array_hash_map.String(void) = .empty;
@@ -2215,7 +2284,7 @@ fn readOpen(self: *Workspace, a: std.mem.Allocator) PackageError![]const []const
         const own = self.path(id);
         try directories.put(a, try self.packageOf(a, own) orelse std.Io.Dir.path.dirname(own) orelse own, {});
     }
-    if (self.root) |given| if (try self.packageOf(a, try std.Io.Dir.path.join(a, &.{ given, "build.zig" }))) |directory| {
+    for (self.folders.items) |folder| if (try self.packageOf(a, try std.Io.Dir.path.join(a, &.{ folder.root, "build.zig" }))) |directory| {
         try self.readDirectory(a, directory, true);
         try directories.put(a, directory, {});
     };
@@ -2223,12 +2292,12 @@ fn readOpen(self: *Workspace, a: std.mem.Allocator) PackageError![]const []const
 }
 
 /// Every declaration whose name `query` is part of, whatever the case, in the packages of the
-/// open documents and in the package at the session's root, where it is one: the names equal to
+/// open documents and in the package at each folder open, where it is one: the names equal to
 /// `query` first, then those it starts, then the rest, each in the order of their files and lines.
 /// With a dot, what stands before the last one is what the name is written in, from the inside out:
 /// containers, functions, then the file without its extension (`Workspace.rename`,
 /// `Workspace.Module.Binding`). An empty `query` is part of every name. Null where no document is
-/// open and the root is in no package: there is nothing to search.
+/// open and no folder is in a package: there is nothing to search.
 pub fn symbols(self: *Workspace, a: std.mem.Allocator, query: []const u8) PackageError!?[]const Item {
     const directories = try self.readOpen(a);
     if (directories.len == 0) return null;
@@ -2425,13 +2494,13 @@ pub const Renamed = union(enum) { edits: []const Location, refused: []const u8 }
 /// Renames the declaration the name at byte `at` of `id` names to `new_name`: the declaration's
 /// own name and every place `references` finds. Refused, with why, where the result could be
 /// wrong or is not the project's to change: a `new_name` Zig takes as no declaration's name, a
-/// declaration outside `project_root` (Zig's library, a dependency), a file spelling the name
+/// declaration outside the folders open (Zig's library, a dependency), a file spelling the name
 /// that does not parse, a declaration `new_name` would collide with or shadow, and, for a
 /// container's member, a place spelling the name as a member where no type says what it names.
 /// Null where the name is no declaration's.
-pub fn rename(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, new_name: []const u8, project_root: []const u8) (PackageError || ViewError || glint.Typed.Error)!?Renamed {
+pub fn rename(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, new_name: []const u8) (PackageError || ViewError || glint.Typed.Error)!?Renamed {
     const target = try self.wholeDefinition(a, id, at) orelse return null;
-    if (try self.refusal(a, id, target, project_root)) |why| return .{ .refused = why };
+    if (try self.refusal(a, id, target)) |why| return .{ .refused = why };
     if (!std.zig.isValidId(new_name) or std.zig.primitives.isPrimitive(new_name) or std.mem.eql(u8, new_name, "_"))
         return .{ .refused = try a.print("`{s}` is no name Zig takes for a declaration", .{new_name}) };
     const spelling = self.current(target.file).?.parse.source[target.start..target.end];
@@ -2468,20 +2537,24 @@ pub fn nameAt(self: *Workspace, id: FileId, at: usize) ?[]const u8 {
 /// no declaration's.
 pub const Renaming = union(enum) { name: [2]u32, refused: []const u8 };
 
-pub fn renaming(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize, project_root: []const u8) (PackageError || ViewError || glint.Typed.Error)!?Renaming {
+pub fn renaming(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (PackageError || ViewError || glint.Typed.Error)!?Renaming {
     const target = try self.wholeDefinition(a, id, at) orelse return null;
-    if (try self.refusal(a, id, target, project_root)) |why| return .{ .refused = why };
+    if (try self.refusal(a, id, target)) |why| return .{ .refused = why };
     const tree = &self.current(id).?.parse.tree;
     return .{ .name = tokenSpan(tree, tokenAt(tree, at) orelse return null) };
 }
 
 /// Why the declaration at `target` may not be renamed whatever the new name, if it may not.
-fn refusal(self: *Workspace, a: std.mem.Allocator, id: FileId, target: Location, project_root: []const u8) (std.mem.Allocator.Error || std.Io.Cancelable)!?[]const u8 {
+fn refusal(self: *Workspace, a: std.mem.Allocator, id: FileId, target: Location) (std.mem.Allocator.Error || std.Io.Cancelable)!?[]const u8 {
     if (target.start == target.end) return "an @import's file is renamed by moving the file";
-    // A session with no root changes the package the file asked from is in, or its directory.
-    const own = self.path(id);
-    const allowed = if (project_root.len != 0) try projectRoot(a, project_root) else try self.packageOf(a, own) orelse std.Io.Dir.path.dirname(own) orelse own;
-    if (!within(allowed, self.path(target.file)))
+    const allowed = if (self.folders.items.len != 0) for (self.folders.items) |folder| {
+        if (within(folder.root, self.path(target.file))) break true;
+    } else false else alone: {
+        // A session with no folder changes the package the file asked from is in, or its directory.
+        const own = self.path(id);
+        break :alone within(try self.packageOf(a, own) orelse std.Io.Dir.path.dirname(own) orelse own, self.path(target.file));
+    };
+    if (!allowed)
         return try a.print("it is declared in {s}, outside the project", .{self.path(target.file)});
     const spelling = identifierText(a, self.current(target.file).?.parse.source[target.start..target.end]) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

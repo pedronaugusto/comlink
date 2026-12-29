@@ -87,6 +87,7 @@ pub const ClientCapabilities = struct {
         semanticTokens: ?struct { refreshSupport: bool = false } = null,
         inlayHint: ?struct { refreshSupport: bool = false } = null,
         workspaceEdit: ?struct { documentChanges: bool = false } = null,
+        workspaceFolders: bool = false,
     } = null,
 
     /// Whether a member that is a bool or an object says the editor takes what it names.
@@ -97,6 +98,11 @@ pub const ClientCapabilities = struct {
 };
 
 pub const WorkspaceFolder = struct { uri: []const u8 };
+
+/// `workspace/didChangeWorkspaceFolders`' params: the folders opened and those closed.
+pub const DidChangeWorkspaceFoldersParams = struct {
+    event: struct { added: []const WorkspaceFolder = &.{}, removed: []const WorkspaceFolder = &.{} },
+};
 
 pub const InitializeResult = struct {
     capabilities: ServerCapabilities,
@@ -129,6 +135,7 @@ pub const ServerCapabilities = struct {
     inlayHintProvider: ?bool = null,
     typeDefinitionProvider: ?bool = null,
     documentHighlightProvider: ?bool = null,
+    workspace: ?WorkspaceOptions = null,
     foldingRangeProvider: ?bool = null,
     selectionRangeProvider: ?bool = null,
     pub const strand = .{ .fields = .{
@@ -137,9 +144,15 @@ pub const ServerCapabilities = struct {
         .inlayHintProvider = .{ .omit = .null_value },
         .typeDefinitionProvider = .{ .omit = .null_value },
         .documentHighlightProvider = .{ .omit = .null_value },
+        .workspace = .{ .omit = .null_value },
         .foldingRangeProvider = .{ .omit = .null_value },
         .selectionRangeProvider = .{ .omit = .null_value },
     } };
+};
+
+/// That several folders may be open, and that comlink is to be told as they change.
+pub const WorkspaceOptions = struct {
+    workspaceFolders: struct { supported: bool = true, changeNotifications: bool = true } = .{},
 };
 
 /// What `textDocument/semanticTokens` answers, and the names its numbers stand for.
