@@ -704,7 +704,7 @@ test "a question names the .zig files a command changed, at once, and a drain ta
     try std.testing.expectEqual(@as(usize, 1), w.held.aegis_data.files.count());
 }
 
-test "a new .zig file is named though no event tells of it any more" {
+test "a new .zig file is named though the poll that would tell of it has failed" {
     if (!supported) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -714,9 +714,16 @@ test "a new .zig file is named though no event tells of it any more" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
-    var w: Watch = try .init(gpa, io, root, .poll);
+    const fio = try @import("shakedown").FaultIo.init(gpa, io, .{});
+    defer fio.deinit();
+    var w: Watch = try .init(try fio.allocator(gpa), io, root, .poll);
     defer w.deinit(io);
-    w.held.aegis_data.unheard = true;
+    // A call to the file system that fails is an event of lookout's: a poll goes on past it, and ends
+    // where its memory is refused.
+    try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .alloc, .n = 1 } }, .fault = .{ .fail = error.OutOfMemory }, .times = 0 }});
+    const state: aegis.Atomic(Polling) = .init(.running);
+    w.keepPolling(io, &state);
+    try fio.setPlan(&.{});
     for ([_][]const u8{ "a.zig", "b.zig" }) |new| {
         try tmp.dir.writeFile(io, .{ .sub_path = new, .data = "const x = 1;\n" });
         const named = (try w.answer(io, a, .{ .changes = root })).changed;
