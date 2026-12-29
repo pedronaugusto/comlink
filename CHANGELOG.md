@@ -36,6 +36,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A save made while the package compiles ends that compile and begins the next, where it waited
   for it to end.
+- A document's address whose `%` is not followed by two hex digits names no document: `%+1` as well.
 
 ## [0.4.0] - 2026-12-27
 

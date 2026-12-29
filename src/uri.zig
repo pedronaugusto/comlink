@@ -40,11 +40,13 @@ fn toPathIn(style: Style, a: std.mem.Allocator, uri: []const u8) std.mem.Allocat
             out.deinit(a);
             return null;
         }
-        const value = std.fmt.parseInt(u8, rest[index + 1 .. index + 3], 16) catch {
+        // Two digits, never a sign and one: `parseInt` would take `%+1`.
+        var value: [1]u8 = undefined;
+        _ = std.fmt.hexToBytes(&value, rest[index + 1 .. index + 3]) catch {
             out.deinit(a);
             return null;
         };
-        out.appendAssumeCapacity(value);
+        out.appendAssumeCapacity(value[0]);
         index += 2;
     }
     return try out.toOwnedSlice(a);
@@ -89,6 +91,8 @@ test "a file URI names its path, escapes read" {
     try std.testing.expect(try toPath(a, "untitled:Untitled-1") == null);
     try std.testing.expect(try toPath(a, "file://other/x.zig") == null);
     try std.testing.expect(try toPath(a, "file:///a%2") == null);
+    try std.testing.expect(try toPath(a, "file:///a%+1b") == null);
+    try std.testing.expect(try toPath(a, "file:///a%-0b") == null);
 }
 
 test "a path's URI reads back as the path" {
