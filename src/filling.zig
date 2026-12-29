@@ -209,8 +209,10 @@ fn listed(a: std.mem.Allocator, tree: *const Ast, braces: Braces, parts: []const
         const before = if (comma) ", " else " ";
         return a.dupe(action.Edit, &.{.{ .start = start, .end = close, .text = try std.mem.concat(a, u8, &.{ before, joined, " " }) }});
     }
-    if (comma) try edits.append(a, .{ .start = last_end, .end = last_end, .text = "," });
     const indent = action.indentation(source, if (own_line) close else tree.tokenStart(braces.open));
+    // A line of a multiline string ends with its line: a comma there would be the string's.
+    const string = tree.tokenTag(braces.close - 1) == .multiline_string_literal_line;
+    if (comma) try edits.append(a, .{ .start = last_end, .end = last_end, .text = if (string) try a.print("\n{s}    ,", .{indent}) else "," });
     var text: std.ArrayList(u8) = .empty;
     // Before the line the brace is on, or in place of what is before it on its line.
     const start: u32 = if (own_line) @intCast(action.lineStart(source, close)) else last_end; // safe: a source is under 4 GiB
@@ -266,6 +268,7 @@ test "a literal's fields without a default are filled in" {
     try expectFilled("const p: Point = .{ .x = 1| };\n", "const p: Point = .{ .x = 1, .@\"a b\" = undefined };\n");
     try expectFilled("const p: Point = .{\n    .x = 1, // One.|\n};\n", "const p: Point = .{\n    .x = 1, // One.\n    .@\"a b\" = undefined,\n};\n");
     try expectFilled("const p: Point = .{\n    .x = 1|\n};\n", "const p: Point = .{\n    .x = 1,\n    .@\"a b\" = undefined,\n};\n");
+    try expectFilled("const p: Point = .{\n    .x =\n    \\\\one|\n};\n", "const p: Point = .{\n    .x =\n    \\\\one\n    ,\n    .@\"a b\" = undefined,\n};\n");
 }
 
 test "a switch's missing tags are given cases" {
