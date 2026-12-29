@@ -18,6 +18,7 @@ const configured = @import("configured.zig");
 const compiling = @import("compiling.zig");
 const faults = @import("faults.zig");
 const signature = @import("signature.zig");
+const tokens = @import("tokens.zig");
 const seam = @import("input.zig");
 const Policy = glint.Policy;
 const Server = @This();
@@ -65,7 +66,7 @@ pub const Event = union(enum) {
 
 /// A request answered from the workspace by a task, or an open document's lint, which no one
 /// asked and which runs only when no request waits.
-pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, lint };
+pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, semantic_tokens, lint };
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
 /// lint's id and params empty, its document `file`.
@@ -90,6 +91,20 @@ pub const Client = struct {
     /// Signature help; null where it takes none.
     signatures: ?Signatures = null,
 
+    /// Semantic tokens; null where it takes none.
+    colours: ?Colours = null,
+
+    pub const Colours = struct {
+        range: bool = true,
+        full: bool = true,
+        /// The kinds it knows: a token of another is not sent.
+        kinds: std.EnumSet(tokens.Kind) = .initFull(),
+        /// Whether it has no colours of its own beneath these, so the syntax's are sent as well.
+        syntax: bool = false,
+        /// Whether it asks for them again when told to (`workspace/semanticTokens/refresh`).
+        refresh: bool = false,
+    };
+
     pub const Signatures = struct {
         /// A parameter as its place in the signature's label, else as its text.
         offsets: bool = false,
@@ -108,6 +123,17 @@ pub const Client = struct {
                 .documentation = markup(information.documentationFormat),
             };
         }
+        if (document_features.semanticTokens) |taken| {
+            var colours: Colours = .{
+                .range = protocol.ClientCapabilities.takes(taken.requests.range),
+                .full = protocol.ClientCapabilities.takes(taken.requests.full),
+                .kinds = .initEmpty(),
+                .syntax = !taken.augmentsSyntaxTokens,
+                .refresh = if (given.workspace) |all| (if (all.semanticTokens) |each| each.refreshSupport else false) else false,
+            };
+            for (taken.tokenTypes) |each| if (std.meta.stringToEnum(tokens.Kind, each)) |kind| colours.kinds.insert(kind);
+            if (colours.range or colours.full) client.colours = colours;
+        }
         return client;
     }
 
@@ -122,6 +148,11 @@ pub const Client = struct {
         return .{
             .positionEncoding = @tagName(encoding),
             .signatureHelpProvider = if (client.signatures == null) null else .{},
+            .semanticTokensProvider = if (client.colours) |colours| .{
+                .legend = .{ .tokenTypes = &tokens.kind_names, .tokenModifiers = &tokens.modifier_names },
+                .range = colours.range,
+                .full = colours.full,
+            } else null,
         };
     }
 };
@@ -163,6 +194,8 @@ linting: std.ArrayList(Workspace.FileId) = .empty,
 package: bool = false,
 /// Tickets given so far: an `answered` event for a query already cancelled names an old one.
 tickets: u64 = 0,
+/// The requests comlink sent the editor (`ask`).
+asked: u32 = 0,
 /// The build's modules, read while a query ran: taken once it ends, so no query sees them change.
 held: ?(anyerror!configured.Configured) = null,
 /// The task that compiles the package as it is saved, while it runs.
@@ -469,6 +502,7 @@ fn buildChanged(self: *Server) void {
 /// Gives the workspace the newest compiled types and the files they do not hold as they are:
 /// only while no query runs, so none sees them change. A newer compile's errors are published then.
 fn refresh(self: *Server, a: std.mem.Allocator) !void {
+    const typed = self.fresh != null;
     if (self.fresh) |compilation| {
         if (self.compilation) |older| older.destroy();
         self.compilation = compilation;
@@ -489,6 +523,7 @@ fn refresh(self: *Server, a: std.mem.Allocator) !void {
         defer if (before) |older| older.deinit();
         try self.publishErrors(a, if (before) |older| older.files else &.{}, errors.files);
     }
+    if (typed) try self.askAgain(a);
 }
 
 /// Publishes the diagnostics of each file a compile found errors in, and of each the one before
@@ -553,6 +588,10 @@ fn takeConfiguration(self: *Server, a: std.mem.Allocator, result: anyerror!confi
     self.takeModules(a, &taken) catch |err| switch (err) {
         error.OutOfMemory, error.Canceled => |halt| return halt,
         else => log.warn("the build's modules could not all be taken ({s}): some imports of them resolve to nothing", .{@errorName(err)}),
+    };
+    self.askAgain(a) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => log.debug("the editor was not asked to ask again: {t}", .{err}),
     };
 }
 
@@ -666,6 +705,8 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .outgoing_calls
     else if (std.mem.eql(u8, method, "textDocument/signatureHelp"))
         .signature_help
+    else if (std.mem.eql(u8, method, "textDocument/semanticTokens/full") or std.mem.eql(u8, method, "textDocument/semanticTokens/range"))
+        .semantic_tokens
     else
         return self.fail(a, id, .method_not_found, method);
     {
@@ -767,7 +808,7 @@ fn compose(self: *Server, pending: Pending) Answer {
     const id: strand.json.Raw = .{ .bytes = pending.id };
     switch (pending.query) {
         // Asked at every key, of one document.
-        .signature_help => try self.workspace.beginDocument(),
+        .signature_help, .semantic_tokens => try self.workspace.beginDocument(),
         else => try self.workspace.begin(),
     }
     switch (pending.query) {
@@ -870,6 +911,11 @@ fn compose(self: *Server, pending: Pending) Answer {
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
             return self.answered(a, id, self.signatureHelp(a, given));
         },
+        .semantic_tokens => {
+            const given = protocol.read(protocol.SemanticTokensParams, a, pending.params) catch
+                return self.encode(failure(id, .invalid_params, "the params are no semantic tokens params"));
+            return self.answered(a, id, self.semanticTokens(a, given));
+        },
     }
 }
 
@@ -894,6 +940,7 @@ fn unanswered(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, err: any
         error.DeclarationNotFound => failure(id, .request_failed, unfound),
         error.NoPackage => failure(id, .request_failed, "no document is open and the session's root is in no package, so there is nothing to search: open a file of the package first"),
         error.DocumentApart => failure(id, .content_modified, "the file changed on disk since the editor read it, so an edit made from it would not fit the editor's text: load the file again, then ask again"),
+        error.DocumentNotParsed => failure(id, .content_modified, "the document does not parse as it is written now: what was answered of it before stands until it does"),
         error.ItemMoved => failure(id, .content_modified, "the file changed since the item was prepared: ask textDocument/prepareCallHierarchy again"),
         error.PackageFileNotRead => failure(id, .request_failed, try a.print("{s} cannot be read, and an answer could be missing what it holds", .{self.workspace.names.get(self.workspace.missed.?)})),
         else => failure(id, .internal_error, @errorName(err)),
@@ -1534,6 +1581,32 @@ fn parametersOf(a: std.mem.Allocator, given: signature.Signature, offsets: bool)
     return out;
 }
 
+/// The document's names by what they name, or those the range asked for meets. A text that does not
+/// parse is answered ContentModified, which leaves an editor the colours it has.
+fn semanticTokens(self: *Server, a: std.mem.Allocator, given: protocol.SemanticTokensParams) !?protocol.SemanticTokens {
+    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return null;
+    const from = if (given.range) |range| position.offset(text, range.start, self.encoding) else 0;
+    const to = if (given.range) |range| position.offset(text, range.end, self.encoding) else text.len;
+    const style = self.client.colours orelse Client.Colours{};
+    const found = try tokens.of(&self.workspace, a, id, from, to, style.syntax) orelse return error.DocumentNotParsed;
+    const lines = try self.workspace.linesOf(id, self.encoding);
+    var data: std.ArrayList(u32) = try .initCapacity(a, found.len * 5);
+    var before: position.Position = .{ .line = 0, .character = 0 };
+    for (found) |token| {
+        if (!style.kinds.contains(token.kind)) continue;
+        const range = lines.range(token.start, token.end);
+        data.appendSliceAssumeCapacity(&.{
+            range.start.line - before.line,
+            if (range.start.line == before.line) range.start.character - before.character else range.start.character,
+            range.end.character - range.start.character,
+            @backingInt(token.kind),
+            @bitCast(token.modifiers),
+        });
+        before = range.start;
+    }
+    return .{ .data = data.items };
+}
+
 /// What may be written at the position, each an edit of the text the editor holds.
 fn completion(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !?protocol.CompletionList {
     const id = try self.document(a, given.textDocument.uri) orelse return null;
@@ -1794,6 +1867,19 @@ fn encode(self: *Server, message: anytype) ![]u8 {
 
 fn notify(self: *Server, a: std.mem.Allocator, method: []const u8, params: anytype) !void {
     try self.send(a, protocol.Notification(@TypeOf(params)){ .method = method, .params = params });
+}
+
+/// Asks the editor to ask again for what the newest types and modules may have changed, where it
+/// takes that and was answered before them.
+fn askAgain(self: *Server, a: std.mem.Allocator) !void {
+    if (self.state != .running) return;
+    if (self.client.colours) |colours| if (colours.refresh) try self.ask(a, "workspace/semanticTokens/refresh");
+}
+
+/// Sends a request of comlink's own, under an id no editor's is taken for.
+fn ask(self: *Server, a: std.mem.Allocator, method: []const u8) !void {
+    self.asked +%= 1;
+    try self.send(a, protocol.Request{ .id = try a.print("comlink/{d}", .{self.asked}), .method = method });
 }
 
 fn send(self: *Server, a: std.mem.Allocator, message: anytype) !void {
@@ -2630,4 +2716,27 @@ test "a feature is announced to an editor that takes it, and written as it takes
     out.clearRetainingCapacity();
     try protocol.write(&out.writer, a, try server.signatureHelp(a, given));
     try std.testing.expect(std.mem.find(u8, out.written(), "\"parameters\":[{\"label\":\"a: [") != null);
+}
+
+test "semantic tokens are written by the legend announced, relative to the token before, and an editor is told to ask again" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const server = &harness.server;
+    const a = harness.arena.allocator();
+    server.client = .of(try protocol.read(protocol.ClientCapabilities, a, "{\"textDocument\":{\"semanticTokens\":{\"requests\":{\"range\":false,\"full\":{\"delta\":true}},\"tokenTypes\":[\"variable\",\"type\"],\"tokenModifiers\":[],\"formats\":[\"relative\"],\"augmentsSyntaxTokens\":true}},\"workspace\":{\"semanticTokens\":{\"refreshSupport\":true}}}"));
+    const offered = server.client.offered(.@"utf-16").semanticTokensProvider.?;
+    try std.testing.expect(offered.full and !offered.range);
+    // `const x = 1;` and `const y = x;`: three constants, `x` and `y` declared (1) and read only (2).
+    const given: protocol.SemanticTokensParams = .{ .textDocument = .{ .uri = "file:///w/a.zig" } };
+    try std.testing.expectEqualStrings("variable", offered.legend.tokenTypes[6]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 6, 1, 6, 3, 1, 6, 1, 6, 3, 0, 4, 1, 6, 2 }, (try server.semanticTokens(a, given)).?.data);
+    // A kind the editor does not know is not sent: `f`, a function.
+    const id = try server.workspace.file("/w/f.zig");
+    try server.workspace.update(id, "fn f() void {}\n");
+    try std.testing.expectEqualSlices(u32, &.{ 0, 7, 4, 1, 4 }, (try server.semanticTokens(a, .{ .textDocument = .{ .uri = "file:///w/f.zig" } })).?.data);
+    try server.workspace.update(id, "fn f( void {}\n");
+    try std.testing.expectError(error.DocumentNotParsed, server.semanticTokens(a, .{ .textDocument = .{ .uri = "file:///w/f.zig" } }));
+    _ = try server.step(a, .{ .compile = try madeBuild(1, "", "", &.{}) });
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":\"comlink/1\",\"method\":\"workspace/semanticTokens/refresh\"}"});
 }

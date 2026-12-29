@@ -47,6 +47,9 @@ pub fn Notification(comptime Params: type) type {
     return struct { jsonrpc: []const u8 = "2.0", method: []const u8, params: Params };
 }
 
+/// A request of comlink's own to the editor; its reply says nothing comlink reads.
+pub const Request = struct { jsonrpc: []const u8 = "2.0", id: []const u8, method: []const u8 };
+
 pub const InitializeParams = struct {
     rootUri: ?[]const u8 = null,
     workspaceFolders: ?[]const WorkspaceFolder = null,
@@ -65,7 +68,22 @@ pub const ClientCapabilities = struct {
                 parameterInformation: ?struct { labelOffsetSupport: bool = false } = null,
             } = null,
         } = null,
+        semanticTokens: ?struct {
+            /// Each a bool, or an object that says more: `false` alone is none.
+            requests: struct { range: ?strand.json.Raw = null, full: ?strand.json.Raw = null } = .{},
+            tokenTypes: []const []const u8 = &.{},
+            augmentsSyntaxTokens: bool = false,
+        } = null,
     } = null,
+    workspace: ?struct {
+        semanticTokens: ?struct { refreshSupport: bool = false } = null,
+    } = null,
+
+    /// Whether a member that is a bool or an object says the editor takes what it names.
+    pub fn takes(member: ?strand.json.Raw) bool {
+        const raw = member orelse return false;
+        return !std.mem.eql(u8, raw.bytes, "false") and !std.mem.eql(u8, raw.bytes, "null");
+    }
 };
 
 pub const WorkspaceFolder = struct { uri: []const u8 };
@@ -96,7 +114,18 @@ pub const ServerCapabilities = struct {
     workspaceSymbolProvider: bool = true,
     callHierarchyProvider: bool = true,
     signatureHelpProvider: ?SignatureHelpOptions = null,
-    pub const strand = .{ .fields = .{ .signatureHelpProvider = .{ .omit = .null_value } } };
+    semanticTokensProvider: ?SemanticTokensOptions = null,
+    pub const strand = .{ .fields = .{
+        .signatureHelpProvider = .{ .omit = .null_value },
+        .semanticTokensProvider = .{ .omit = .null_value },
+    } };
+};
+
+/// What `textDocument/semanticTokens` answers, and the names its numbers stand for.
+pub const SemanticTokensOptions = struct {
+    legend: struct { tokenTypes: []const []const u8, tokenModifiers: []const []const u8 },
+    range: bool,
+    full: bool,
 };
 
 /// The characters that ask for a call's signature, and those that ask again while one is shown.
@@ -256,6 +285,14 @@ pub const ParameterInformation = struct {
     };
 };
 
+/// `textDocument/semanticTokens/full`'s params, and `/range`'s, which gives a range.
+pub const SemanticTokensParams = struct { textDocument: TextDocumentIdentifier, range: ?Range = null };
+
+/// `textDocument/semanticTokens`' answer: five numbers a token. Lines after the token before,
+/// characters after it on one line (else from the line's start), length, both in the session's
+/// units, then the type and modifiers by the legend announced.
+pub const SemanticTokens = struct { data: []const u32 };
+
 /// `textDocument/formatting`'s params: the editor's options are not read, as `zig fmt` has none.
 pub const DocumentFormattingParams = struct { textDocument: TextDocumentIdentifier };
 
@@ -367,7 +404,7 @@ pub const PublishDiagnosticsParams = struct {
 };
 
 /// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
-const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, ServerCapabilities, SignatureHelp, SignatureInformation, Failure };
+const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, ServerCapabilities, SignatureHelp, SignatureInformation, SemanticTokens, Failure };
 
 /// `bytes`, a message's body or a value in one, as a `T`, its strings in `bytes` or on `a`. A member
 /// comlink does not read is passed over. A byte or an escape that is no Unicode is read as U+FFFD:

@@ -25,6 +25,8 @@ pub const compiling = @import("compiling.zig");
 pub const faults = @import("faults.zig");
 /// What a call takes, at the cursor.
 pub const signature = @import("signature.zig");
+/// A document's names by what they name.
+pub const tokens = @import("tokens.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");
 /// The Zig comlink reads `std` from.

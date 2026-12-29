@@ -23,6 +23,7 @@ own.
 | `textDocument/formatting` | The document as `zig fmt` writes it | `std.zig.Ast.render` in-process |
 | `textDocument/codeAction` | Each glint finding's fix as a quick fix | glint's fixes (`Report.Edit`, `glint.Fix`) |
 | `textDocument/signatureHelp` | What the call at the cursor calls, on one line, and which parameter the argument there is | `glint.Typed.calls` for the callee and its receiver, the declaration's own text for the label (`src/signature.zig`) |
+| `textDocument/semanticTokens/full`, `/range` | Each name by what it names: a type, a parameter, a field, a tag, a function; the syntax's tokens too, to an editor with no colours beneath | glint's binder, `glint.Typed` for a member of a value (`src/tokens.zig`) |
 | `$/cancelRequest` | The request's task is cancelled | `std.Io` cancellation |
 
 ## Data layout
@@ -259,6 +260,15 @@ value a method is called on is its first parameter, so the argument's place coun
 function a field holds is given by the pointer type the field writes. An argument past the last
 parameter gives the signature with no parameter to mark. A callee no type names has no answer.
 It reads the text now, and the compile only for the receiver's type.
+
+**Semantic tokens** (`src/tokens.zig`). A name is coloured by the declaration it names, each read
+once a question, through every constant that is another name of it: `const Allocator =
+std.mem.Allocator;` is a type at each use. A file is a namespace, or a type where it has fields. A
+name nothing is known of is left out: the editor's own colours stand there. The legend is LSP's
+standard names; a kind the editor does not list is not sent. A text that does not parse is
+answered ContentModified, which leaves an editor the colours it has. After a compile, or once the
+build's modules are read, an editor that takes it is told to ask again
+(`workspace/semanticTokens/refresh`). No delta: a reply is written whole.
 
 ## Whole packages
 

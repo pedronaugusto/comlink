@@ -42,6 +42,7 @@ It answers today:
   declaration's first line and doc comment (`"writtenType": true` as above);
 - `textDocument/signatureHelp`: what the call at the cursor takes, and which parameter you are at,
   by the callee's name, its receiver's type, or the type a `.init(` is written for;
+- `textDocument/semanticTokens/full` and `/range`: names coloured by what they name;
 - compiled types, in any package with a `build.zig`, which declares nothing for it: comlink has
   the package's own build (`zig build`, or `bay dev`) compile its programs, libraries and tests as
   the session starts and after each save, installing and running none of them, and reads the types

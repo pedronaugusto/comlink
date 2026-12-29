@@ -15,6 +15,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of theirs is edited, and shown for files no editor has open. One reported in a dependency or in
   Zig's library is shown at the package's line that led to it.
 - Signature help: what the call at the cursor takes, and which parameter the argument there is.
+- Semantic tokens: each name by what the declaration it names is.
 
 ### Changed
 

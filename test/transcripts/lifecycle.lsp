@@ -7,8 +7,8 @@
 < {"jsonrpc":"2.0","id":3,"error":{"code":-32600,"message":"initialize was already received"}}
 > {"jsonrpc":"2.0","method":"initialized","params":{}}
 # A method comlink does not answer, and a notification it does not know.
-> {"jsonrpc":"2.0","id":4,"method":"textDocument/semanticTokens/full","params":{}}
-< {"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"textDocument/semanticTokens/full"}}
+> {"jsonrpc":"2.0","id":4,"method":"textDocument/noSuchRequest","params":{}}
+< {"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"textDocument/noSuchRequest"}}
 > {"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":{}}}
 # Not JSON-RPC at all.
 > {"jsonrpc":
