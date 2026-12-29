@@ -708,6 +708,8 @@ const Sink = struct {
         sink.server.events.putOne(sink.server.io, .{ .compile = .{ .folder = sink.folder, .update = given } }) catch |err| {
             log.debug("a compile ended after the session did: {s}", .{@errorName(err)});
             given.discard();
+            // The task that asked is the one to end by it.
+            if (err == error.Canceled) sink.server.io.recancel();
         };
     }
 };
