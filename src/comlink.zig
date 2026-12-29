@@ -21,6 +21,8 @@ pub const configured = @import("configured.zig");
 pub const building = @import("building.zig");
 /// The package compiled as it is saved, for its types.
 pub const compiling = @import("compiling.zig");
+/// What the compiler refused, by the file it is shown in.
+pub const faults = @import("faults.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");
 /// The Zig comlink reads `std` from.

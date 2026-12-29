@@ -115,8 +115,8 @@ const Deadline = struct {
     }
 };
 
-/// The next build's roots, past its start, within `build_deadline`.
-fn nextBuilt(queue: *std.Io.Queue(compiling.Update), io: std.Io) !*compiling.Compilation {
+/// What the next build gives, past its start, within `build_deadline`.
+fn nextBuilt(queue: *std.Io.Queue(compiling.Update), io: std.Io) !compiling.Built {
     var deadline: Deadline = .{ .queue = queue };
     var timing = try io.concurrent(Deadline.run, .{ &deadline, io });
     defer timing.cancel(io) catch {};
@@ -125,8 +125,8 @@ fn nextBuilt(queue: *std.Io.Queue(compiling.Update), io: std.Io) !*compiling.Com
         error.Canceled => return error.Canceled,
     }) {
         .started => {},
-        .built => |compilation| return compilation,
-        .failed => return error.CompiledRootsFailed,
+        .built => |built| return built,
+        .failed => return error.BuildSaidNothing,
     };
 }
 
@@ -164,7 +164,7 @@ test "a member only a type function's instance types is found from the compiled 
         for (rest[0..taken]) |update| update.discard();
     }
     const first = try nextBuilt(&queue, io);
-    defer first.destroy();
+    defer first.discard();
     // The build configured into the session's own cache, whatever `ZIG_LOCAL_CACHE_DIR` names.
     var configurations = try tmp.dir.openDir(io, "cache/c", .{ .iterate = true });
     defer configurations.close(io);
@@ -187,7 +187,7 @@ test "a member only a type function's instance types is found from the compiled 
     try std.testing.expect(std.mem.find(u8, (try workspace.hover(a, id, inner)).?.text, "Point") == null);
 
     // With it: `Point.sum`, the compilation's, not a written type.
-    workspace.compiled = first.roots;
+    workspace.compiled = first.compilation.?.roots;
     const found = (try workspace.definition(a, id, use)).?;
     try std.testing.expectEqual(std.mem.find(u8, root_text, "sum(").?, found.start);
     try std.testing.expect(!found.written);
@@ -233,8 +233,8 @@ test "a member only a type function's instance types is found from the compiled 
     try tmp.dir.writeFile(io, .{ .sub_path = "src/root.zig", .data = moved });
     try saves.putOne(io, .saved);
     const second = try nextBuilt(&queue, io);
-    defer second.destroy();
-    workspace.compiled = second.roots;
+    defer second.discard();
+    workspace.compiled = second.compilation.?.roots;
     try workspace.update(id, moved);
     const again = (try workspace.definition(a, id, std.mem.find(u8, moved, "inner.sum").? + "inner.".len)).?;
     try std.testing.expectEqual(std.mem.find(u8, moved, "sum(").?, again.start);
@@ -303,8 +303,10 @@ test "a package whose build declares nothing for it is compiled for its types, i
     var building: Building = undefined;
     try building.start(gpa, io, tmp.dir);
     defer building.end();
-    const compilation = try nextBuilt(&building.queue, io);
-    defer compilation.destroy();
+    const built = try nextBuilt(&building.queue, io);
+    defer built.discard();
+    try std.testing.expectEqual(0, built.errors.files.len);
+    const compilation = built.compilation.?;
     try std.testing.expectEqual(2, compilation.roots.len);
 
     var workspace: Workspace = undefined;
@@ -337,12 +339,85 @@ test "a build that takes no target, and one with nothing of the package's to com
         try building.start(gpa, io, tmp.dir);
         defer building.end();
         for (0..2) |_| {
-            const compilation = try nextBuilt(&building.queue, io);
-            defer compilation.destroy();
-            try std.testing.expectEqual(0, compilation.roots.len);
+            const built = try nextBuilt(&building.queue, io);
+            defer built.discard();
+            try std.testing.expectEqual(null, built.compilation);
+            try std.testing.expectEqual(0, built.errors.files.len);
             try building.saves.putOne(io, .saved);
         }
     }
+}
+
+// An error of its own line, and one Zig's library reports of a format string the fourth line writes.
+const wrong_text =
+    \\const std = @import("std");
+    \\pub fn main() void {
+    \\    const count: u8 = 300;
+    \\    std.debug.print("{d}", .{"text"});
+    \\    _ = count;
+    \\}
+    \\
+;
+
+test "the compile's errors come with its types: on the line that is wrong, and gone once a save mends it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = plain_build });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = wrong_text });
+    var building: Building = undefined;
+    try building.start(gpa, io, tmp.dir);
+    defer building.end();
+    {
+        const built = try nextBuilt(&building.queue, io);
+        defer built.discard();
+        try std.testing.expectEqual(null, built.compilation);
+        try std.testing.expectEqual(1, built.errors.files.len);
+        const file = built.errors.files[0];
+        try std.testing.expectStringEndsWith(file.path, "main.zig");
+        try std.testing.expectEqualStrings(wrong_text, file.text);
+        const own = for (file.shown) |each| {
+            if (std.mem.find(u8, each.message, "300") != null) break each;
+        } else return error.ErrorNotFound;
+        try std.testing.expectEqualStrings("300", wrong_text[own.start..own.end]);
+    }
+    // The first refusal keeps the compiler from the second: mended, the library's is shown at the
+    // line that led to it.
+    const mended = try std.mem.replaceOwned(u8, gpa, wrong_text, "300", "30");
+    defer gpa.free(mended);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = mended });
+    try building.saves.putOne(io, .saved);
+    {
+        const built = try nextBuilt(&building.queue, io);
+        defer built.discard();
+        const shown = built.errors.files[0].shown[0];
+        const line = std.mem.find(u8, built.errors.files[0].text, "    std.debug.print").?;
+        try std.testing.expect(shown.start >= line and shown.end <= line + std.mem.findScalar(u8, built.errors.files[0].text[line..], '\n').?);
+        try std.testing.expect(shown.notes.len != 0);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = plain_text });
+    try building.saves.putOne(io, .saved);
+    const built = try nextBuilt(&building.queue, io);
+    defer built.discard();
+    try std.testing.expectEqual(0, built.errors.files.len);
+    try std.testing.expect(built.compilation != null);
+}
+
+test "a build script the compiler refuses has its errors shown in it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = "pub fn build(b: *@import(\"std\").Build) void {\n    b.noSuchThing();\n}\n" });
+    var building: Building = undefined;
+    try building.start(gpa, io, tmp.dir);
+    defer building.end();
+    const built = try nextBuilt(&building.queue, io);
+    defer built.discard();
+    try std.testing.expectEqual(1, built.errors.files.len);
+    try std.testing.expectStringEndsWith(built.errors.files[0].path, "build.zig");
 }
 
 /// A session of the package in a directory, for a test.

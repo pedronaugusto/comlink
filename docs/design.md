@@ -17,7 +17,7 @@ own.
 | `workspace/symbol` | The same for every file of the open documents' packages and the session root's, by a part of the name: equal names first, then those it starts, then the rest; `Container.name` asks for the container too | the same, file by file |
 | `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls` | A function's calls, by the function or test they are written in, and the calls it makes, by what they name; a call no type establishes is given apart, marked `unsure` | `references`' places that are calls, and the binder over the function's own calls |
 | `textDocument/rename` | The declaration and every place `references` finds, or a refusal saying why | the same, refused where a file spelling the name does not parse, the new name would collide with or shadow a declaration, or `references` marks a place `unsure` (below) |
-| `textDocument/publishDiagnostics` | Parse and AstGen errors as you type, then glint's findings | `std.zig.Ast` and `std.zig.AstGen` in-process, then `glint.run` |
+| `textDocument/publishDiagnostics` | Parse and AstGen errors as you type, the errors of the package's last compile, and glint's findings | `std.zig.Ast` and `std.zig.AstGen` in-process, the compile the types come from (`src/faults.zig`), and `glint.run` |
 | `textDocument/hover` | The declaration's first line, the type the compile gives a value, its doc comment | `glint.Typed` over the binaries of the package's compile (`glint.Compiled`, their DWARF), read again after each |
 | `textDocument/completion` | A holder's members after `.`, an enum literal's tags, the declarations in scope, an `@import` string's files and modules | `glint.Typed` for a holder's type, glint's scopes for the rest, over the text completed at the cursor until it parses |
 | `textDocument/formatting` | The document as `zig fmt` writes it | `std.zig.Ast.render` in-process |
@@ -128,6 +128,19 @@ gantry also gives comlink the imports a text spells (`gantry.imports`).
   `std.zig.AstGen`, through glint's `File`. Its parse errors and its ZIR's compile errors
   are the diagnostics `zig ast-check` would print. They are made in-process, with no child
   process per keystroke, and published for that version.
+- **As the package compiles:** the errors of the compile that gives the types (below), never of a
+  second one. A step that fails sends an error bundle, which is read as the input it is
+  (`src/faults.zig`), and each error is shown in the file of the package it is in. One the
+  compiler reports in a dependency or in Zig's library (a format string that fits no argument) is
+  shown at the nearest line of the package that led there (`-freference-trace`), with the place the
+  compiler names beside it. One with neither, a library the linker does not find, is logged. A
+  `build.zig` the compiler refuses has its errors the same way. Compiled for another machine than
+  this one, they are said to be: the diagnostic's source is `zig (x86_64-linux)`.
+  An error is of the text the compiler read. As the document is edited it moves with its lines (the
+  line diff formatting uses), and once a line it is on is edited it goes, as the compiler said
+  nothing of the line there now. One mended by an edit elsewhere stays until the save's compile
+  says so. A file no editor has open has its errors published too, without a version, and each
+  compile's errors replace the last's whole. What AstGen says already is not said twice.
 - **When typing pauses:** glint's rules run on the file's project (`glint.run`), held to the
   package's policy, and their findings join the diagnostics. Any change cancels that pass.
   The policy is glint's own reading of `glint.json` and `build.zig.zon` (`glint.Policy`), the

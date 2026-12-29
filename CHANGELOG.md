@@ -11,6 +11,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Compiled types in every package with a `build.zig`: its programs, libraries and tests are compiled
   by its own build as the session starts and after each save, with nothing declared for it and
   nothing installed or run. A build with the step `compiled-roots` is read as before.
+- The compiler's errors in the file, from the same compile: moved with their lines, gone once a line
+  of theirs is edited, and shown for files no editor has open. One reported in a dependency or in
+  Zig's library is shown at the package's line that led to it.
 
 ### Changed
 

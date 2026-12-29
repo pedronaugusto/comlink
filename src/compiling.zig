@@ -1,5 +1,5 @@
-//! The package compiled as its files are saved, for what the compiler says of it: the types its
-//! binaries state. Any package with a `build.zig` is, and none declares anything for it. The build
+//! The package compiled as its files are saved, for what the compiler says of it: the errors it
+//! gives and the types its binaries state, both of one build. Any package with a `build.zig` is, and none declares anything for it. The build
 //! (`bay dev` for a package bay develops, `zig build` for another) is asked over its protocol
 //! (`building`) for the compiles of the package's own source among its steps, once as the session
 //! starts and again after each save, one build at a time: a save made while one runs stops it, as
@@ -14,15 +14,18 @@ const builtin = @import("builtin");
 const aegis = @import("aegis");
 const glint = @import("glint");
 const building = @import("building.zig");
-const Parse = @import("Workspace.zig").Parse;
+const faults = @import("faults.zig");
+const seam = @import("input.zig");
+const Workspace = @import("Workspace.zig");
+const Parse = Workspace.Parse;
 const C = building.Configuration;
 const log = std.log.scoped(.comlink);
 /// A build's time and its binaries' reading, as logged.
 const Elapsed = aegis.units.Duration(.nanosecond, i96);
 
-/// What one completed build gave, on `gpa`: each binary it made that glint reads, with its files
-/// named under the package's directory; `roots` is what `glint.Typed.compiled` takes, empty where
-/// no compile made one.
+/// The types one completed build gave, on `gpa`: each binary it made that glint reads, with its
+/// files named under the package's directory; `roots` is what `glint.Typed.compiled` takes, and
+/// holds one at least.
 pub const Compilation = struct {
     gpa: std.mem.Allocator,
     loaded: []glint.Compiled,
@@ -37,19 +40,44 @@ pub const Compilation = struct {
     }
 };
 
+/// What one completed build gave: its types, where a compile made a binary glint reads, and the
+/// errors of the ones that failed, by the file each is shown in, on `arena`.
+pub const Built = struct {
+    compilation: ?*Compilation,
+    errors: Errors,
+
+    pub fn discard(built: Built) void {
+        if (built.compilation) |compilation| compilation.destroy();
+        built.errors.deinit();
+    }
+};
+
+/// The errors of one build, all on `arena`.
+pub const Errors = struct {
+    arena: std.heap.ArenaAllocator,
+    files: []const faults.File = &.{},
+    /// Who says them, as a diagnostic names it: the compiler, and the machine it compiled for where
+    /// that is not this one, as an error may be that machine's alone.
+    source: []const u8 = "zig",
+
+    pub fn deinit(errors: Errors) void {
+        errors.arena.deinit();
+    }
+};
+
 /// What the session reports, in the order its builds run.
 pub const Update = union(enum) {
     /// A build began, at this time of the real clock: it compiles each file as it was before then.
     started: std.Io.Timestamp,
-    /// The build that began last ran to its end: what it gave, the receiver's to `destroy`.
-    built: *Compilation,
+    /// The build that began last ran to its end: what it gave is the receiver's.
+    built: Built,
     /// The build that began last said nothing of the package: a save stopped it, or it did not run.
     failed,
 
     /// Lets go of an update no one takes.
     pub fn discard(update: Update) void {
         switch (update) {
-            .built => |compilation| compilation.destroy(),
+            .built => |built| built.discard(),
             .started, .failed => {},
         }
     }
@@ -115,7 +143,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options, saves: *std.Io.
             error.Closed => return,
             else => |other| return other,
         };
-        sink.update(if (ended.compilation) |compilation| .{ .built = compilation } else .failed);
+        sink.update(if (ended.built) |built| .{ .built = built } else .failed);
         if (ended.saved) continue;
         _ = saves.getOne(io) catch |err| switch (err) {
             error.Closed => return,
@@ -131,6 +159,9 @@ const typed_target = "x86_64-linux";
 /// system's libraries as the user's own build does.
 const on_typed_target = builtin.target.cpu.arch == .x86_64 and builtin.target.os.tag == .linux;
 
+/// How far an error in a dependency or in Zig's library is followed back to a line of the package's.
+const reference_trace = "-freference-trace=32";
+
 const Session = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -140,28 +171,28 @@ const Session = struct {
 
     /// The two ends a build has: its own, or a save that makes it needless.
     const End = union(enum) {
-        built: anyerror!?*Compilation,
+        built: anyerror!?Built,
         saved: (std.Io.QueueClosedError || std.Io.Cancelable)!Saved,
     };
 
     /// One build, ended by a save where one comes first: what it gave (null where it said nothing,
     /// logged), and whether a save came.
-    fn untilSaved(s: *Session, saves: *std.Io.Queue(Saved)) !struct { compilation: ?*Compilation, saved: bool } {
+    fn untilSaved(s: *Session, saves: *std.Io.Queue(Saved)) !struct { built: ?Built, saved: bool } {
         var storage: [2]End = undefined;
         var racing: std.Io.Select(End) = .init(s.io, &storage);
         errdefer while (racing.cancel()) |late| switch (late) {
-            .built => |result| if (result) |made| if (made) |compilation| compilation.destroy() else {} else |err| log.debug("the build ended with the session: {t}", .{err}),
+            .built => |result| letGo(result),
             .saved => {},
         };
         try racing.concurrent(.built, buildOnce, .{s});
         try racing.concurrent(.saved, std.Io.Queue(Saved).getOne, .{ saves, s.io });
-        var built: anyerror!?*Compilation = @as(?*Compilation, null);
+        var given: anyerror!?Built = @as(?Built, null);
         var saved = false;
         var closed = false;
         // The first to end ends the other, which may have ended by itself as well.
         var end: ?End = try racing.await();
         while (end) |each| : (end = racing.cancel()) switch (each) {
-            .built => |result| built = result,
+            .built => |result| given = result,
             .saved => |result| if (result) |_| {
                 saved = true;
             } else |err| {
@@ -169,30 +200,37 @@ const Session = struct {
             },
         };
         if (closed) {
-            if (built) |made| if (made) |compilation| compilation.destroy() else {} else |err| log.debug("the build ended with the session: {t}", .{err});
+            letGo(given);
             return error.Closed;
         }
-        const compilation = built catch |err| switch (err) {
+        const built = given catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Stopped by the save.
             error.Canceled => null,
             else => none: {
-                log.warn("the package's build did not run ({t}): types stay as the last one left them", .{err});
+                log.warn("the package's build did not run ({t}): what the last one said of it stays", .{err});
                 break :none null;
             },
         };
-        return .{ .compilation = compilation, .saved = saved };
+        return .{ .built = built, .saved = saved };
+    }
+
+    fn letGo(result: anyerror!?Built) void {
+        const given = result catch |err| return log.debug("a build ended with the session: {t}", .{err});
+        if (given) |built| built.discard();
     }
 
     /// One build: configured for the machine types are read of where the build takes a target, and
-    /// for its own where it does not. Null where the package does not configure, which is logged.
-    fn buildOnce(s: *Session) anyerror!?*Compilation {
+    /// for its own where it does not. Of a package that does not configure, `build.zig`'s errors; null
+    /// where there are none, which is logged.
+    fn buildOnce(s: *Session) anyerror!?Built {
         var arena: std.heap.ArenaAllocator = .init(s.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         const both = [_]bool{ true, false };
         // A build that takes no target refuses the option before it configures.
         const tries: []const bool = if (on_typed_target or !s.targeted) both[1..] else &both;
+        const directory: Directory = .{ .spelled = s.options.root, .real = try building.realPath(a, s.io, s.options.root) };
         for (tries, 1..) |targeted, count| {
             var asked: building.Build = undefined;
             try asked.start(s.gpa, s.io, .{ .argv = try s.command(a, targeted), .root = s.options.root, .cache = s.options.cache, .environ = s.options.environ });
@@ -200,17 +238,23 @@ const Session = struct {
             switch (try asked.configuration(a)) {
                 .configured => |configuration| {
                     s.targeted = targeted or takesTarget(&configuration);
-                    return s.compile(a, &asked, &configuration) catch |err| switch (err) {
+                    var built = s.compile(a, &asked, &configuration, directory) catch |err| switch (err) {
                         error.OutOfMemory, error.Canceled => |halt| return halt,
                         else => |other| {
                             log.warn("the package's build stopped; it wrote:\n{s}", .{try asked.said()});
                             return other;
                         },
                     };
+                    if (targeted) built.errors.source = "zig (" ++ typed_target ++ ")";
+                    return built;
                 },
-                .refused => {
+                .refused => |bundle| {
+                    const errors = try s.gather(directory, &.{bundle});
+                    // A build script the compiler refuses is refused for any machine.
+                    if (errors.files.len != 0) return .{ .compilation = null, .errors = errors };
+                    errors.deinit();
                     if (count < tries.len) continue;
-                    log.warn("the package's build did not configure: types stay as the last one left them; it wrote:\n{s}", .{try asked.said()});
+                    log.warn("the package's build did not configure: what the last one said of it stays; it wrote:\n{s}", .{try asked.said()});
                 },
             }
         }
@@ -218,15 +262,16 @@ const Session = struct {
     }
 
     fn command(s: *const Session, a: std.mem.Allocator, targeted: bool) std.mem.Allocator.Error![]const []const u8 {
-        const own: []const []const u8 = &.{ "--listen=-", "--cache-dir", s.options.cache };
+        const own: []const []const u8 = &.{ "--listen=-", "--cache-dir", s.options.cache, reference_trace };
         const target: []const []const u8 = if (targeted) &.{"-Dtarget=" ++ typed_target} else &.{};
         return std.mem.concat(a, []const u8, &.{ s.options.argv, own, target });
     }
 
-    /// Has the configured build make the compiles `chosen` picks, and reads the binaries they give.
-    fn compile(s: *Session, a: std.mem.Allocator, asked: *building.Build, c: *const C) !*Compilation {
+    /// Has the configured build make the compiles `chosen` picks, and reads the errors and the
+    /// binaries they give.
+    fn compile(s: *Session, a: std.mem.Allocator, asked: *building.Build, c: *const C, directory: Directory) !Built {
         const began: std.Io.Timestamp = .now(s.io, .awake);
-        const compiles = try chosen(a, c, .{ .spelled = s.options.root, .real = try building.realPath(a, s.io, s.options.root) });
+        const compiles = try chosen(a, c, directory);
         const steps = try a.alloc(building.StepIndex, compiles.len);
         for (steps, compiles) |*step, each| step.* = each.step;
         const ended: []const building.Step = if (steps.len == 0) &.{} else try asked.make(a, steps);
@@ -238,15 +283,40 @@ const Session = struct {
         };
         const built: Elapsed = .fromIoDuration(began.untilNow(s.io, .awake), .exact);
         const reading: std.Io.Timestamp = .now(s.io, .awake);
+        var bundles: std.ArrayList([]const u8) = .empty;
+        // A step made for another, a dependency's compile among them, fails that one with it.
+        for (ended) |step| if (step.errors.len != 0) try bundles.append(a, step.errors);
+        const errors = try s.gather(directory, bundles.items);
+        errdefer errors.deinit();
         const compilation = try s.load(try binaries(a, compiles, ended));
         const read: Elapsed = .fromIoDuration(reading.untilNow(s.io, .awake), .exact);
-        log.info("compiled: {d} of the package's compiles in {f}, {d} read for types in {f}", .{ compiles.len, built, compilation.roots.len, read });
-        return compilation;
+        log.info("compiled: {d} of the package's compiles in {f}, {d} read for types in {f}, errors in {d} files", .{ compiles.len, built, if (compilation) |made| made.roots.len else 0, read, errors.files.len });
+        return .{ .compilation = compilation, .errors = errors };
+    }
+
+    /// The errors in `bundles` by the file of the package each is shown in.
+    fn gather(s: *Session, directory: Directory, bundles: []const []const u8) !Errors {
+        var errors: Errors = .{ .arena = .init(s.gpa) };
+        errdefer errors.deinit();
+        const a = errors.arena.allocator();
+        var gathered: faults.Gathered = .{ .a = a };
+        for (bundles) |bundle| {
+            const found = faults.read(a, try a.dupe(u8, bundle)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.MalformedErrorBundle => {
+                    log.warn("a step's errors are no error bundle of this Zig's", .{});
+                    continue;
+                },
+            };
+            try gathered.add(found, Placing{ .io = s.io, .directory = directory });
+        }
+        errors.files = try gathered.result();
+        return errors;
     }
 
     /// Each binary at `paths` glint reads types from. One it does not read (another machine's, one
     /// LLVM wrote) gives none, which is no failure of the build's.
-    fn load(s: *Session, paths: []const []const u8) !*Compilation {
+    fn load(s: *Session, paths: []const []const u8) !?*Compilation {
         var loaded: std.ArrayList(glint.Compiled) = try .initCapacity(s.gpa, paths.len);
         errdefer {
             for (loaded.items) |*each| each.deinit();
@@ -262,6 +332,10 @@ const Session = struct {
             };
             loaded.appendAssumeCapacity(made);
         }
+        if (loaded.items.len == 0) {
+            loaded.deinit(s.gpa);
+            return null;
+        }
         const kept = try loaded.toOwnedSlice(s.gpa);
         errdefer {
             for (kept) |*each| each.deinit();
@@ -273,6 +347,35 @@ const Session = struct {
         const compilation = try s.gpa.create(Compilation);
         compilation.* = .{ .gpa = s.gpa, .loaded = kept, .roots = roots };
         return compilation;
+    }
+};
+
+/// The package's files as the errors of its compile are put in them (`faults.Gathered.add`).
+const Placing = struct {
+    io: std.Io,
+    directory: Directory,
+
+    /// The compiler names a file from the directory it runs in, or by its whole path.
+    pub fn path(placing: Placing, a: std.mem.Allocator, given: []const u8) std.mem.Allocator.Error![]const u8 {
+        return building.spelled(a, placing.directory.spelled, placing.directory.real, try std.Io.Dir.path.resolveAlloc(a, &.{ placing.directory.spelled, given }));
+    }
+
+    pub fn own(placing: Placing, file: []const u8) bool {
+        return packaged(placing.directory, file);
+    }
+
+    /// What the file holds now: the text the compiler read, but where another program wrote it
+    /// since, which its line then says (`faults.spanIn`).
+    pub fn text(placing: Placing, a: std.mem.Allocator, file: []const u8) (std.mem.Allocator.Error || std.Io.Cancelable)!?[]const u8 {
+        return seam.file(placing.io, file, a, .fromRaw(Workspace.max_file)) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Canceled => error.Canceled,
+            else => null,
+        };
+    }
+
+    pub fn unplaced(_: Placing, message: []const u8) void {
+        log.warn("the package's compile: {s}", .{message});
     }
 };
 

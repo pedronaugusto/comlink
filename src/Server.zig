@@ -16,6 +16,7 @@ const name = @import("name.zig").name;
 const Workspace = @import("Workspace.zig");
 const configured = @import("configured.zig");
 const compiling = @import("compiling.zig");
+const faults = @import("faults.zig");
 const seam = @import("input.zig");
 const Policy = glint.Policy;
 const Server = @This();
@@ -128,6 +129,10 @@ saves_slot: [1]compiling.Saved = undefined,
 /// taken, as the build's modules are, once it ends.
 compilation: ?*compiling.Compilation = null,
 fresh: ?*compiling.Compilation = null,
+/// The errors of the package's last compile, and those of a newer one that came while a query ran:
+/// taken once it ends.
+errors: ?compiling.Errors = null,
+fresh_errors: ?compiling.Errors = null,
 /// When the build that gave `fresh` began, and when the last one did, whatever came of it.
 fresh_began: ?std.Io.Timestamp = null,
 build_began: ?std.Io.Timestamp = null,
@@ -152,6 +157,8 @@ pub fn init(self: *Server, gpa: std.mem.Allocator, io: std.Io, out: *std.Io.Writ
 pub fn deinit(self: *Server) void {
     if (self.compilation) |compilation| compilation.destroy();
     if (self.fresh) |compilation| compilation.destroy();
+    if (self.errors) |errors| errors.deinit();
+    if (self.fresh_errors) |errors| errors.deinit();
     self.uncompiled.deinit(self.gpa);
     self.building.deinit(self.gpa);
     self.workspace.deinit();
@@ -210,7 +217,7 @@ pub fn step(self: *Server, a: std.mem.Allocator, event: Event) !?u8 {
         },
         .compile => |update| {
             try self.compiled(update);
-            if (self.running == null) try self.next(a);
+            try self.next(a);
         },
         .answered => |ticket| {
             const running = self.running orelse return null;
@@ -372,9 +379,9 @@ const Sink = struct {
     }
 };
 
-/// Takes word of the package's compile: the files each compiles, and the types it gave, held until
-/// no query runs (`refresh`). The sets describe the newest types; the workspace takes both
-/// together.
+/// Takes word of the package's compile: the files each compiles, and the types and errors it gave,
+/// held until no query runs (`refresh`). The sets describe the newest types; the workspace takes
+/// both together.
 fn compiled(self: *Server, update: compiling.Update) !void {
     switch (update) {
         .started => |began| {
@@ -383,13 +390,12 @@ fn compiled(self: *Server, update: compiling.Update) !void {
             while (saved.next()) |file| try self.building.put(self.gpa, file.*, {});
             self.uncompiled.clearRetainingCapacity();
         },
-        .built => |compilation| {
-            if (compilation.roots.len == 0) {
-                // Nothing of it compiled as far as types: the ones before stay, for the files that
-                // are as they were.
-                compilation.destroy();
-                return self.leaveUncompiled();
-            }
+        .built => |built| {
+            if (self.fresh_errors) |older| older.deinit();
+            self.fresh_errors = built.errors;
+            // Where nothing of it compiled as far as types, the ones before stay, for the files that
+            // are as they were.
+            const compilation = built.compilation orelse return self.leaveUncompiled();
             if (self.fresh) |older| older.destroy();
             self.fresh = compilation;
             self.fresh_began = self.build_began;
@@ -416,8 +422,8 @@ fn buildChanged(self: *Server) void {
 }
 
 /// Gives the workspace the newest compiled types and the files they do not hold as they are:
-/// only while no query runs, so none sees them change.
-fn refresh(self: *Server) !void {
+/// only while no query runs, so none sees them change. A newer compile's errors are published then.
+fn refresh(self: *Server, a: std.mem.Allocator) !void {
     if (self.fresh) |compilation| {
         if (self.compilation) |older| older.destroy();
         self.compilation = compilation;
@@ -431,6 +437,65 @@ fn refresh(self: *Server) !void {
         var each = set.keyIterator();
         while (each.next()) |file| try stale.put(self.gpa, file.*, {});
     }
+    if (self.fresh_errors) |errors| {
+        const before = self.errors;
+        self.errors = errors;
+        self.fresh_errors = null;
+        defer if (before) |older| older.deinit();
+        try self.publishErrors(a, if (before) |older| older.files else &.{}, errors.files);
+    }
+}
+
+/// Publishes the diagnostics of each file a compile found errors in, and of each the one before
+/// did: an open document's with what else is said of it, and another's alone, as it is on disk.
+fn publishErrors(self: *Server, a: std.mem.Allocator, before: []const faults.File, now: []const faults.File) !void {
+    for (before) |file| {
+        for (now) |each| {
+            if (std.mem.eql(u8, each.path, file.path)) break;
+        } else try self.publishCompiled(a, file.path, try uri.fromPath(a, file.path));
+    }
+    for (now) |file| try self.publishCompiled(a, file.path, try uri.fromPath(a, file.path));
+}
+
+/// Publishes what the last compile says of the file at `path`, its document's own diagnostics with
+/// it where that is open.
+fn publishCompiled(self: *Server, a: std.mem.Allocator, path: []const u8, document_uri: []const u8) !void {
+    if (try self.workspace.find(path)) |id| if (self.workspace.record(id).version != null) return self.publish(a, id, document_uri);
+    try self.notify(a, "textDocument/publishDiagnostics", protocol.PublishDiagnosticsParams{ .uri = document_uri, .diagnostics = try self.compileErrors(a, path, null) });
+}
+
+/// The last compile's errors in the file at `path`, in `now`, the text its editor holds, or in the
+/// one compiled where that is null: each where its lines are, and none whose lines were edited.
+fn compileErrors(self: *Server, a: std.mem.Allocator, path: []const u8, now: ?[]const u8) ![]const protocol.Diagnostic {
+    const errors = self.errors orelse return &.{};
+    const file = for (errors.files) |each| {
+        if (std.mem.eql(u8, each.path, path)) break each;
+    } else return &.{};
+    const text = now orelse file.text;
+    const shown = try faults.moved(a, file.shown, file.text, text);
+    const lines: position.Lines = try .init(a, text, self.encoding);
+    const out = try a.alloc(protocol.Diagnostic, shown.len);
+    for (out, shown) |*diagnostic, fault| diagnostic.* = .{
+        .range = lines.range(fault.start, fault.end),
+        .source = errors.source,
+        .message = fault.message,
+        .relatedInformation = try self.notesOf(a, fault.notes),
+    };
+    return out;
+}
+
+/// What the compiler says beside an error, each where it says it: a place in another file is the
+/// one compiled. One of no place is left to the message it is beside.
+fn notesOf(self: *Server, a: std.mem.Allocator, given: []const faults.Note) !?[]const protocol.Diagnostic.Related {
+    var out: std.ArrayList(protocol.Diagnostic.Related) = .empty;
+    for (given) |note| {
+        const place = note.place orelse continue;
+        // Counted in the line the compiler sent; one it did not send is counted as it is.
+        const character = if (place.source_line) |line| position.position(line, place.column, self.encoding).character else place.column;
+        const at: position.Position = .{ .line = place.line, .character = character };
+        try out.append(a, .{ .location = .{ .uri = try uri.fromPath(a, place.path), .range = .{ .start = at, .end = at } }, .message = note.message });
+    }
+    return if (out.items.len == 0) null else out.items;
 }
 
 /// Takes the build's modules: each import name resolves through them from here on, and the
@@ -578,7 +643,7 @@ fn next(self: *Server, a: std.mem.Allocator) !void {
         self.held = null;
         try self.takeConfiguration(a, result);
     }
-    try self.refresh();
+    try self.refresh(a);
     if (self.waiting.items.len == 0) return self.nextLint();
     var pending = self.waiting.orderedRemove(0);
     self.tickets += 1;
@@ -892,7 +957,7 @@ fn lint(self: *Server, a: std.mem.Allocator, file: Workspace.FileId) Answer {
     const generation = self.workspace.current(file).?;
     const document_uri = try uri.fromPath(a, self.workspace.path(file));
     var all: std.ArrayList(protocol.Diagnostic) = .empty;
-    try all.appendSlice(a, try diagnose(a, generation.parse, self.workspace.path(file), document_uri, self.encoding));
+    try all.appendSlice(a, try self.refusals(a, file, generation.parse, document_uri));
     try all.appendSlice(a, findings.items);
     try frame(a, &framed.writer, .{ .uri = document_uri, .version = if (self.workspace.apart(file)) null else version, .diagnostics = all.items });
     return framed.toOwnedSlice();
@@ -1297,8 +1362,8 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         // What is read of it from now on is the file on disk.
         self.workspace.close(id);
         self.dropLint(id);
-        // A closed document's diagnostics are cleared.
-        return self.notify(a, "textDocument/publishDiagnostics", protocol.PublishDiagnosticsParams{ .uri = given.textDocument.uri, .diagnostics = &.{} });
+        // Of a closed document, what the last compile said of its file on disk is left.
+        return self.publishCompiled(a, self.workspace.path(id), given.textDocument.uri);
     }
 }
 
@@ -1518,17 +1583,31 @@ fn location(self: *Server, a: std.mem.Allocator, found: Workspace.Location) !pro
     };
 }
 
-/// Publishes the parse and AstGen errors of the file's current generation, for the version the
-/// editor gave it: what `zig ast-check` prints.
+/// Publishes what the compiler refuses of the file's current generation (`refusals`), for the
+/// version the editor gave it.
 fn publish(self: *Server, a: std.mem.Allocator, id: Workspace.FileId, document_uri: []const u8) !void {
     const generation = self.workspace.current(id) orelse return;
-    const diagnostics = try diagnose(a, generation.parse, self.workspace.path(id), document_uri, self.encoding);
+    const diagnostics = try self.refusals(a, id, generation.parse, document_uri);
     try self.notify(a, "textDocument/publishDiagnostics", protocol.PublishDiagnosticsParams{
         .uri = document_uri,
         .version = self.workspace.record(id).version,
         .diagnostics = diagnostics,
     });
     return self.queueLint(id, .last);
+}
+
+/// What the compiler refuses of a document: the parse and AstGen errors of its text, what `zig
+/// ast-check` prints, and the errors its last compile gave on the lines that are as it read them. One
+/// both give, as a file saved with it does, is given once.
+fn refusals(self: *Server, a: std.mem.Allocator, id: Workspace.FileId, parse: *const Workspace.Parse, document_uri: []const u8) ![]const protocol.Diagnostic {
+    var out: std.ArrayList(protocol.Diagnostic) = .empty;
+    try out.appendSlice(a, try diagnose(a, parse, self.workspace.path(id), document_uri, self.encoding));
+    const own = out.items.len;
+    each: for (try self.compileErrors(a, self.workspace.path(id), parse.source)) |given| {
+        for (out.items[0..own]) |said| if (said.range.start.line == given.range.start.line and std.mem.eql(u8, said.message, given.message)) continue :each;
+        try out.append(a, given);
+    }
+    return out.items;
 }
 
 /// A parse's syntax error, else its lowering's compile errors, as `zig ast-check` prints them.
@@ -2369,11 +2448,19 @@ test "a document's findings have the severity the gate gives them: glint.json an
     }
 }
 
-/// A compilation of `types` binaries no query of the test reads.
-fn madeCompilation(types: usize) !*compiling.Compilation {
-    const made = try Harness.gpa.create(compiling.Compilation);
-    made.* = .{ .gpa = Harness.gpa, .loaded = try Harness.gpa.alloc(glint.Compiled, 0), .roots = try Harness.gpa.alloc(*const glint.Compiled, types) };
-    return made;
+/// What a build gives: `types` binaries no query of the test reads (none for no types), and `errors`
+/// in the one file at `path`, whose text was `text`.
+fn madeBuild(types: usize, path: []const u8, text: []const u8, errors: []const faults.Shown) !compiling.Update {
+    var made: compiling.Built = .{ .compilation = null, .errors = .{ .arena = .init(Harness.gpa) } };
+    errdefer made.discard();
+    const a = made.errors.arena.allocator();
+    if (errors.len != 0) made.errors.files = try a.dupe(faults.File, &.{.{ .path = path, .text = text, .shown = errors }});
+    if (types != 0) {
+        const compilation = try Harness.gpa.create(compiling.Compilation);
+        compilation.* = .{ .gpa = Harness.gpa, .loaded = try Harness.gpa.alloc(glint.Compiled, 0), .roots = try Harness.gpa.alloc(*const glint.Compiled, types) };
+        made.compilation = compilation;
+    }
+    return .{ .built = made };
 }
 
 test "the compiled types reach the workspace with the files they do not hold as they are: saved since a build began, or in a build that gave none" {
@@ -2390,22 +2477,49 @@ test "the compiled types reach the workspace with the files they do not hold as 
     _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
     try std.testing.expect(stale.contains(a_file));
     // The build that began after the save ends: its types hold the file as it is.
-    const first = try madeCompilation(1);
-    _ = try harness.server.step(a, .{ .compile = .{ .built = first } });
+    const first = try madeBuild(1, "", "", &.{});
+    const roots = first.built.compilation.?.roots.ptr;
+    _ = try harness.server.step(a, .{ .compile = first });
     try std.testing.expect(!stale.contains(a_file));
-    try std.testing.expectEqual(first.roots.ptr, harness.server.workspace.compiled.ptr);
+    try std.testing.expectEqual(roots, harness.server.workspace.compiled.ptr);
     // Saved again, and that build is stopped, or nothing of it compiles: the last types stay,
     // without the file.
-    for ([_]compiling.Update{ .failed, .{ .built = try madeCompilation(0) } }) |ended| {
+    for ([_]compiling.Update{ .failed, try madeBuild(0, "", "", &.{}) }) |ended| {
         try harness.send(save);
         _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
         _ = try harness.server.step(a, .{ .compile = ended });
         try std.testing.expect(stale.contains(a_file));
-        try std.testing.expectEqual(first.roots.ptr, harness.server.workspace.compiled.ptr);
+        try std.testing.expectEqual(roots, harness.server.workspace.compiled.ptr);
     }
     // The next build holds it.
     _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
-    _ = try harness.server.step(a, .{ .compile = .{ .built = try madeCompilation(1) } });
+    _ = try harness.server.step(a, .{ .compile = try madeBuild(1, "", "", &.{}) });
     try std.testing.expect(!stale.contains(a_file));
     harness.out.clearRetainingCapacity();
+}
+
+test "the compile's errors are shown in the document, move with its lines and leave with them, and a compile without them clears them" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    harness.out.clearRetainingCapacity();
+    const a = harness.arena.allocator();
+    const note: faults.Note = .{ .place = .{ .path = "/w/b.zig", .line = 4, .column = 2, .span_start = 0, .span_main = 0, .span_end = 0, .source_line = null }, .message = "declared here" };
+    const shown = [_]faults.Shown{.{ .start = 0, .end = 5, .message = "expected type 'u8'", .notes = &.{note} }};
+    _ = try harness.server.step(a, .{ .compile = try madeBuild(0, "/w/a.zig", Harness.text, &shown) });
+    const head = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///w/a.zig\",\"version\":";
+    const tail = ",\"end\":*";
+    try harness.expect(&.{head ++ "1,\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0}" ++ tail});
+    // A line above it: the error is on the next line now.
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\",\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"text\":\"\\n\"}]}}");
+    try harness.expect(&.{head ++ "2,\"diagnostics\":[{\"range\":{\"start\":{\"line\":1,\"character\":0}" ++ tail});
+    // Its own line edited: the compiler said nothing of this one.
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\",\"version\":3},\"contentChanges\":[{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":0}},\"text\":\" \"}]}}");
+    try harness.expect(&.{head ++ "3,\"diagnostics\":[]}}"});
+    // An error in a file no editor has open is published for it, and cleared by the next compile.
+    const other = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///w/c.zig\",\"diagnostics\":[";
+    _ = try harness.server.step(a, .{ .compile = try madeBuild(0, "/w/c.zig", "const c = 1;\n", &.{.{ .start = 0, .end = 5, .message = "no", .notes = &.{} }}) });
+    try harness.expect(&.{ head ++ "3,\"diagnostics\":[]}}", other ++ "{\"range\":*" });
+    _ = try harness.server.step(a, .{ .compile = try madeBuild(0, "", "", &.{}) });
+    try harness.expect(&.{other ++ "]}}"});
 }

@@ -48,6 +48,10 @@ It answers today:
   `compiled-roots`, which glint's `addCompiledRoots` declares, has the types of that step's objects.
   A file with unsaved edits reads the types its source writes until saved and built;
 - diagnostics as you type: parse and AstGen errors, as `zig ast-check` reports them;
+- the compiler's own errors in the file, of the compile that gives the types: each moves with its
+  line and goes as the line is edited, and one the compiler reports in a dependency or in `std` is
+  shown at the line of yours that led to it. On another machine than x86_64 Linux their source reads
+  `zig (x86_64-linux)`, the one they were compiled for;
 - glint's findings when typing pauses, held to the package's `glint.json` and what its
   `build.zig.zon` ships: an error where the gate fails, a warning where it reports. What is wrong
   in either file is shown on that file;
