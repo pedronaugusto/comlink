@@ -13,7 +13,7 @@ pub const Error = Workspace.ViewError || glint.Typed.Error;
 /// The filling of the struct literal or the `switch` byte `at` of `id` is in, the innermost; null where
 /// there is none, or nothing to fill in it.
 pub fn of(workspace: *Workspace, a: std.mem.Allocator, id: Workspace.FileId, at: usize) Error!?action.Action {
-    const parse = &workspace.current(id).?.parse;
+    const parse = workspace.current(id).?.parse;
     if (parse.tree.errors.len != 0) return null;
     const found = innermost(&parse.tree, at) orelse return null;
     var reading: Workspace.Reading = undefined;

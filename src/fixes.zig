@@ -80,7 +80,7 @@ fn alone(a: std.mem.Allocator, edit: ?action.Edit) std.mem.Allocator.Error!?[]co
 /// `const` for the `var` before the name; a `comptime var` has no such other form.
 fn constant(tree: *const Ast, token: Ast.TokenIndex) ?action.Edit {
     if (tree.tokenTag(token - 1) != .keyword_var or (token > 1 and tree.tokenTag(token - 2) == .keyword_comptime)) return null;
-    const start = tree.tokenStart(token - 1);
+    const start: usize = tree.tokenStart(token - 1);
     return .{ .start = start, .end = start + "var".len, .text = "const" };
 }
 

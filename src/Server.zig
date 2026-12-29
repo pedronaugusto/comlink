@@ -177,7 +177,7 @@ pub const Client = struct {
         range: bool = true,
         full: bool = true,
         /// The kinds it knows: a token of another is not sent.
-        kinds: std.EnumSet(tokens.Kind) = .initFull(),
+        kinds: std.EnumSet(tokens.Kind) = .full,
         /// Whether it has no colours of its own beneath these, so the syntax's are sent as well.
         syntax: bool = false,
         /// Whether it asks for them again when told to (`workspace/semanticTokens/refresh`).
@@ -210,7 +210,7 @@ pub const Client = struct {
             var colours: Colours = .{
                 .range = protocol.ClientCapabilities.takes(taken.requests.range),
                 .full = protocol.ClientCapabilities.takes(taken.requests.full),
-                .kinds = .initEmpty(),
+                .kinds = .empty,
                 .syntax = !taken.augmentsSyntaxTokens,
                 .refresh = if (given.workspace) |all| (if (all.semanticTokens) |each| each.refreshSupport else false) else false,
             };

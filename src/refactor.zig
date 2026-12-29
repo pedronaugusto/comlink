@@ -320,7 +320,7 @@ fn typedByPlace(tree: *const Ast, node: Node.Index) bool {
 /// Names the expression that is the whole of bytes `from` to `to` of `id`, spaces around it aside, in a
 /// constant before its statement. Null where they are no expression in a function's body.
 pub fn extract(workspace: *Workspace, a: std.mem.Allocator, id: Workspace.FileId, from: usize, to: usize) Error!?action.Action {
-    const parse = &workspace.current(id).?.parse;
+    const parse = workspace.current(id).?.parse;
     if (parse.tree.errors.len != 0) return null;
     const blank = " \t\r\n";
     const start = from + (to - from) - std.mem.trimStart(u8, parse.source[from..to], blank).len;
@@ -426,7 +426,7 @@ fn taken(code: Code, name: []const u8) bool {
 /// Writes the value of the local constant whose name is at byte `at` of `id`, or the one used there, where it
 /// is used, and takes its declaration out. Null where the name there is no such constant's.
 pub fn inlined(workspace: *Workspace, a: std.mem.Allocator, id: Workspace.FileId, at: usize) Error!?action.Action {
-    const parse = &workspace.current(id).?.parse;
+    const parse = workspace.current(id).?.parse;
     if (parse.tree.errors.len != 0) return null;
     const token = Workspace.tokenAt(&parse.tree, at) orelse return null;
     if (parse.tree.tokenTag(token) != .identifier) return null;
