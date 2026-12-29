@@ -1,10 +1,11 @@
 //! The package compiled as its files are saved, for what the compiler says of it: the errors it
-//! gives and the types its binaries state, both of one build. Any package with a `build.zig` is, and none declares anything for it. The build
-//! (`bay dev` for a package bay develops, `zig build` for another) is asked over its protocol
-//! (`building`) for the compiles of the package's own source among its steps, once as the session
-//! starts and again after each save, one build at a time: a save made while one runs stops it, as
-//! what it would say is of a text that is gone. Only compiles are made, and what they read
-//! (generated files, dependencies): nothing is installed, and no program of the package's is run.
+//! gives and the types its binaries state, both of one build. Any package with a `build.zig` is, and
+//! none declares anything for it. The build (`bay dev` for a package bay develops, `zig build` for
+//! another) is asked over its protocol (`building`) for the compiles of the package's own source among
+//! its steps, once as the session starts and again after each save, one build at a time: a save made
+//! while one runs stops it, as what it would say is of a text that is gone. Only compiles are made, and
+//! what they read (generated files, dependencies): nothing is installed, and no program of the
+//! package's is run.
 //! Which compiles, and which of them state types: `chosen`; why one build a save and not the
 //! protocol's watched session: `docs/design.md`, "The builds".
 //! The build is not incremental (`-fincremental`): Zig's incremental linker leaves the line of
