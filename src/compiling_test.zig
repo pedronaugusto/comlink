@@ -1,6 +1,6 @@
-//! The compiled roots' build against a real Zig: a package whose build declares the step as
-//! glint names it, built as the session starts and after a save, its roots read into the
-//! workspace's types.
+//! The package's compile against a real Zig: a package that declares the step glint names, and
+//! ones that never heard of it, compiled as the session starts and after a save, their binaries
+//! read into the workspace's types.
 const std = @import("std");
 const compiling = @import("compiling.zig");
 const Workspace = @import("Workspace.zig");
@@ -68,10 +68,7 @@ const Sink = struct {
     io: std.Io,
 
     pub fn update(sink: Sink, given: compiling.Update) void {
-        sink.queue.putOne(sink.io, given) catch switch (given) {
-            .built => |compilation| compilation.destroy(),
-            .started, .failed => {},
-        };
+        sink.queue.putOne(sink.io, given) catch given.discard();
     }
 };
 
@@ -143,8 +140,6 @@ test "a member only a type function's instance types is found from the compiled 
     try tmp.dir.writeFile(io, .{ .sub_path = "src/root.zig", .data = root_text });
     const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
     defer gpa.free(root);
-    const prefix = try std.Io.Dir.path.join(gpa, &.{ root, "prefix" });
-    defer gpa.free(prefix);
     const source = try std.Io.Dir.path.join(gpa, &.{ root, "src", "root.zig" });
     defer gpa.free(source);
     const cache = try std.Io.Dir.path.join(gpa, &.{ root, "cache" });
@@ -159,17 +154,14 @@ test "a member only a type function's instance types is found from the compiled 
     // `--verbose` names each command the build runs, so a build that fails names, in the
     // session's log, the last one it reached.
     const argv: []const []const u8 = &.{ test_paths.zig, "build", "--verbose" };
-    const options: compiling.Options = .{ .argv = argv, .root = root, .prefix = prefix, .cache = cache, .environ = &environ };
+    const options: compiling.Options = .{ .argv = argv, .root = root, .cache = cache, .environ = &environ };
     var task = try io.concurrent(session, .{ gpa, io, options, &saves, Sink{ .queue = &queue, .io = io } });
     var ended = false;
     defer {
         if (!ended) task.cancel(io) catch {};
         var rest: [8]compiling.Update = undefined;
         const taken = queue.getUncancelable(io, &rest, 0) catch 0;
-        for (rest[0..taken]) |update| switch (update) {
-            .built => |compilation| compilation.destroy(),
-            .started, .failed => {},
-        };
+        for (rest[0..taken]) |update| update.discard();
     }
     const first = try nextBuilt(&queue, io);
     defer first.destroy();
@@ -253,35 +245,142 @@ test "a member only a type function's instance types is found from the compiled 
     try std.testing.expectError(error.Canceled, task.cancel(io));
 }
 
-test "a build without the compiled roots' step ends its session, and the wait for its build with it" {
+// A program and its tests: the one says nothing of `Point.sum`, which only a test calls. Neither
+// declares anything for comlink, and `install` and `run` are steps of the user's.
+const plain_build =
+    \\const std = @import("std");
+    \\
+    \\pub fn build(b: *std.Build) void {
+    \\    const target = b.standardTargetOptions(.{});
+    \\    const module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = .Debug });
+    \\    const program = b.addExecutable(.{ .name = "plain", .root_module = module });
+    \\    b.installArtifact(program);
+    \\    b.step("run", "Run the program").dependOn(&b.addRunArtifact(program).step);
+    \\    const tests = b.addTest(.{ .root_module = module });
+    \\    b.step("test", "Run the tests").dependOn(&b.addRunArtifact(tests).step);
+    \\}
+    \\
+;
+
+const plain_text =
+    \\const Point = struct {
+    \\    x: i32,
+    \\    y: i32,
+    \\
+    \\    fn sum(p: Point) i32 {
+    \\        return p.x + p.y;
+    \\    }
+    \\};
+    \\
+    \\fn Box(comptime T: type) type {
+    \\    return struct {
+    \\        item: T,
+    \\
+    \\        fn get(self: @This()) T {
+    \\            return self.item;
+    \\        }
+    \\    };
+    \\}
+    \\
+    \\pub fn main() void {}
+    \\
+    \\test "a box gives what it holds" {
+    \\    const boxed: Box(Point) = .{ .item = .{ .x = 1, .y = 2 } };
+    \\    const inner = boxed.get();
+    \\    if (inner.sum() != 3) return error.Wrong;
+    \\}
+    \\
+;
+
+test "a package whose build declares nothing for it is compiled for its types, its tests among them, and nothing is installed" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = plain_build });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = plain_text });
+    var building: Building = undefined;
+    try building.start(gpa, io, tmp.dir);
+    defer building.end();
+    const compilation = try nextBuilt(&building.queue, io);
+    defer compilation.destroy();
+    try std.testing.expectEqual(2, compilation.roots.len);
+
+    var workspace: Workspace = undefined;
+    try workspace.init(gpa, io);
+    defer workspace.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const id = try workspace.file(try std.Io.Dir.path.join(arena.allocator(), &.{ building.root, "src", "main.zig" }));
+    try workspace.update(id, plain_text);
+    workspace.compiled = compilation.roots;
+    const use = std.mem.find(u8, plain_text, "inner.sum").? + "inner.".len;
+    const found = (try workspace.definition(arena.allocator(), id, use)).?;
+    try std.testing.expectEqual(std.mem.find(u8, plain_text, "sum(").?, found.start);
+    try std.testing.expect(!found.written);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "zig-out", .{}));
+}
+
+test "a build that takes no target, and one with nothing of the package's to compile, end with no types and stay open to a save" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
     // A build that takes a target, and one that refuses the option.
     for ([_][]const u8{
         "pub fn build(b: *@import(\"std\").Build) void {\n    _ = b.standardTargetOptions(.{});\n}\n",
         "pub fn build(_: *@import(\"std\").Build) void {}\n",
-    }) |script| try endsWithoutStep(gpa, io, script);
+    }) |script| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = script });
+        var building: Building = undefined;
+        try building.start(gpa, io, tmp.dir);
+        defer building.end();
+        for (0..2) |_| {
+            const compilation = try nextBuilt(&building.queue, io);
+            defer compilation.destroy();
+            try std.testing.expectEqual(0, compilation.roots.len);
+            try building.saves.putOne(io, .saved);
+        }
+    }
 }
 
-/// Runs the session of a package whose build is `script`, which declares no `compiled-roots` step.
-fn endsWithoutStep(gpa: std.mem.Allocator, io: std.Io, script: []const u8) !void {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "build.zig", .data = script });
-    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
-    defer gpa.free(root);
-    const prefix = try std.Io.Dir.path.join(gpa, &.{ root, "prefix" });
-    defer gpa.free(prefix);
-    const cache = try std.Io.Dir.path.join(gpa, &.{ root, "cache" });
-    defer gpa.free(cache);
-    var environ = try buildEnviron(gpa, io);
-    defer environ.deinit();
-    var storage: [8]compiling.Update = undefined;
-    var queue: std.Io.Queue(compiling.Update) = .init(&storage);
-    var slot: [1]compiling.Saved = undefined;
-    var saves: std.Io.Queue(compiling.Saved) = .init(&slot);
-    const options: compiling.Options = .{ .argv = &.{ test_paths.zig, "build" }, .root = root, .prefix = prefix, .cache = cache, .environ = &environ };
-    var task = try io.concurrent(session, .{ gpa, io, options, &saves, Sink{ .queue = &queue, .io = io } });
-    try std.testing.expectError(error.BuildSessionEnded, nextBuilt(&queue, io));
-    try std.testing.expectError(error.NoCompiledRootsStep, task.await(io));
-}
+/// A session of the package in a directory, for a test.
+const Building = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    root: []const u8,
+    cache: []const u8,
+    environ: std.process.Environ.Map,
+    storage: [16]compiling.Update,
+    queue: std.Io.Queue(compiling.Update),
+    slot: [1]compiling.Saved,
+    saves: std.Io.Queue(compiling.Saved),
+    task: std.Io.Future(anyerror!void),
+
+    fn start(b: *Building, gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !void {
+        b.gpa = gpa;
+        b.io = io;
+        b.environ = try buildEnviron(gpa, io);
+        errdefer b.environ.deinit();
+        b.root = try dir.realPathFileAlloc(io, ".", gpa);
+        errdefer gpa.free(b.root);
+        b.cache = try std.Io.Dir.path.join(gpa, &.{ b.root, "cache" });
+        errdefer gpa.free(b.cache);
+        b.queue = .init(&b.storage);
+        b.saves = .init(&b.slot);
+        const options: compiling.Options = .{ .argv = &.{ test_paths.zig, "build" }, .root = b.root, .cache = b.cache, .environ = &b.environ };
+        b.task = try io.concurrent(session, .{ gpa, io, options, &b.saves, Sink{ .queue = &b.queue, .io = io } });
+    }
+
+    fn end(b: *Building) void {
+        b.task.cancel(b.io) catch |err| std.debug.assert(err == error.Canceled);
+        var rest: [16]compiling.Update = undefined;
+        const taken = b.queue.getUncancelable(b.io, &rest, 0) catch 0;
+        for (rest[0..taken]) |update| update.discard();
+        b.environ.deinit();
+        b.gpa.free(b.root);
+        b.gpa.free(b.cache);
+        b.* = undefined;
+    }
+};

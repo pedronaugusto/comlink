@@ -36,10 +36,11 @@ pub fn watcher(reader: *std.Io.Reader, a: std.mem.Allocator, limit: usize) ![]u8
     return reader.allocRemaining(a, .limited(limit));
 }
 
-/// The build's protocol: the configuring build's standard output, read as a stream; each frame
-/// is bounded where it is read (`configured.read`).
-pub fn build(io: std.Io, stdout: std.Io.File, buffer: []u8) std.Io.File.Reader {
-    return stdout.readerStreaming(io, buffer);
+/// What a program comlink started writes to `stream`, its standard output or error, read as a
+/// stream: a build's protocol and its log, a test's; each frame is bounded where it is read
+/// (`building`, `testing`).
+pub fn child(io: std.Io, stream: std.Io.File, buffer: []u8) std.Io.File.Reader {
+    return stream.readerStreaming(io, buffer);
 }
 
 /// What the entry `name` of `dir` is, which its listing gave as `listed`: a link to a file is the
@@ -54,7 +55,7 @@ pub fn kindOf(io: std.Io, dir: std.Io.Dir, name: []const u8, listed: std.Io.File
 }
 
 /// The files of the directory at `path` whose names end in `suffix`, each joined to `path`, in
-/// name order: a build's installed outputs (`compiling`). A directory not there has none.
+/// name order. A directory not there has none.
 pub fn directoryFiles(io: std.Io, path: []const u8, a: std.mem.Allocator, suffix: []const u8) ![]const []const u8 {
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound => return &.{},

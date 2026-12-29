@@ -153,7 +153,7 @@ modules_arena: std.heap.ArenaAllocator,
 /// The files read before anything of a module imported them, now in one: their imports are resolved
 /// again before the workspace is asked anything (`resolveJoined`).
 joined: std.ArrayList(FileId) = .empty,
-/// The package's compiled roots (`compiling`), the caller's: a query reads its types from them
+/// The binaries of the package's last compile (`compiling`), the caller's: a query reads its types from them
 /// first. Empty: the types are the ones the source writes.
 compiled: []const *const glint.Compiled = &.{},
 /// When the build that gave `compiled` began: it does not hold a file changed on disk since.
@@ -164,7 +164,7 @@ behind: ?Moment = null,
 /// The directory the session started in, canonical: a package below it may be used by the ones
 /// around it, up to here. The server's; null for a session with none.
 root: ?[]const u8 = null,
-/// The files whose text on disk the compiled roots do not hold: a save no completed build has
+/// The files whose text on disk the compiled types do not hold: a save no completed build has
 /// compiled yet. A query whose project holds one, or a document with edits not saved
 /// (`File.edited`), reads no compiled type, as the compilation's lines and names are not that
 /// text's.
@@ -1105,7 +1105,7 @@ fn reader(self: *Workspace, projected: *const View, a: std.mem.Allocator) glint.
     return .{ .project = &projected.project, .gpa = a, .compiled = compiled, .types = .compiled_or_written };
 }
 
-/// Whether the file changed on disk since the build that gave the compiled roots began, noted in
+/// Whether the file changed on disk since the build that gave the compiled types began, noted in
 /// `behind`.
 fn changedSinceBuilt(self: *Workspace, id: FileId) bool {
     const owner = self.record(id);
@@ -1371,7 +1371,7 @@ const placeholder = "comlink_completion";
 const closers = [_][]const u8{ "", ";", ")", ");", ",", "}", "};", "))", "));" };
 
 /// The names that may be written at byte `at` of `id`: the members of the value or type before a
-/// `.` (by the type the compiled roots give it, else the one its source writes), an enum literal's
+/// `.` (by the type the compile gives it, else the one its source writes), an enum literal's
 /// tags by the type of its place, the declarations in scope, or the spellings an `@import` takes.
 /// The text is completed at the cursor until it parses; a text so completed has lines and columns
 /// no compilation holds, and reads written types alone.

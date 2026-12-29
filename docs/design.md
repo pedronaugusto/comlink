@@ -18,7 +18,7 @@ own.
 | `textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls` | A function's calls, by the function or test they are written in, and the calls it makes, by what they name; a call no type establishes is given apart, marked `unsure` | `references`' places that are calls, and the binder over the function's own calls |
 | `textDocument/rename` | The declaration and every place `references` finds, or a refusal saying why | the same, refused where a file spelling the name does not parse, the new name would collide with or shadow a declaration, or `references` marks a place `unsure` (below) |
 | `textDocument/publishDiagnostics` | Parse and AstGen errors as you type, then glint's findings | `std.zig.Ast` and `std.zig.AstGen` in-process, then `glint.run` |
-| `textDocument/hover` | The declaration's first line, the type the compiled roots give a value, its doc comment | `glint.Typed` over the package's compiled roots (`glint.Compiled`, the DWARF of the `compiled-roots` step's objects), reloaded after each build |
+| `textDocument/hover` | The declaration's first line, the type the compile gives a value, its doc comment | `glint.Typed` over the binaries of the package's compile (`glint.Compiled`, their DWARF), read again after each |
 | `textDocument/completion` | A holder's members after `.`, an enum literal's tags, the declarations in scope, an `@import` string's files and modules | `glint.Typed` for a holder's type, glint's scopes for the rest, over the text completed at the cursor until it parses |
 | `textDocument/formatting` | The document as `zig fmt` writes it | `std.zig.Ast.render` in-process |
 | `textDocument/codeAction` | Each glint finding's fix as a quick fix | glint's fixes (`Report.Edit`, `glint.Fix`) |
@@ -61,8 +61,8 @@ pointer to it.
   replaces only its own entries. `references` reads the run of the declaration's name and asks
   the binder what each candidate names. An unrelated name that happens to match costs that one
   question, and only a request asks it.
-- **Compiled types** are one `glint.Compiled` per compiled root, replaced whole when a newer
-  build completes, and taken by the workspace only while no query runs.
+- **Compiled types** are one `glint.Compiled` per binary the package's compile made, replaced whole
+  when a newer one gives any, and taken by the workspace only while no query runs.
 
 ## Incrementality
 
@@ -139,53 +139,76 @@ gantry also gives comlink the imports a text spells (`gantry.imports`).
   `glint.json` that names one is refused in the editor alone, and the floor preflight's
   `"policy": "family"` puts under the levels.
 
-## Types (hover)
+## Types
 
-comlink builds the package's compiled roots as the session starts and again after each save: `bay
-dev` for a package whose manifest declares `.dev_dependencies` or `.tools`, `zig build` for another,
-run for its `compiled-roots` step to its end, configured for x86_64 Linux
-(`-Dtarget=x86_64-linux`, the target glint reads) with an install prefix and a local cache of its
-own (`.zig-cache/comlink/compiled-roots`, `.zig-cache/comlink/cache`; a second session on the
-project at the same time installs into `compiled-roots-1`, each held by a lock beside it,
-`compiling.Prefix`). The step is
-glint's (`glint.Compiled.step_name`), declared by glint's `addCompiledRoots` or by preflight's
-gate, which lints by the same objects: each test, each exported module's API root, each program
-and the build scripts, compiled by Zig's self-hosted backend. So the types the editor shows are
-the ones the lint decides with, and generic code nothing instantiates is the only code without
-them.
+What a value's type is, in Zig, only the compiler knows: comptime decides it. comlink has the
+compiler compile the package and reads the types from what it made (`glint.Typed` over
+`glint.Compiled`). Hover, definition, references, completion and every feature below that shows a
+type stand on this one mechanism, and a package declares nothing for it.
 
-- **Builds.** A `didSave` asks for a build: the saves made while one runs ask for one build after
-  it, however many they are (`compiling.Saved`, a queue of one). Each build configures from its
-  cache, again where build.zig changed, and ends with its exit status; a failed one is logged
-  with the end of what it wrote, as is one cancelled. A build that fails and whose configuration has no
-  `compiled-roots` step ends the builds (`--print-configuration-path`): the package's
-  types are the ones its source writes. A file changed outside the editor is built at the next
-  save.
-- **Types.** After a build whose step succeeded, every installed root is read
-  (`glint.Compiled.load`) and the set replaces the last. A failed build keeps the last set.
-  Definition, references and hover read types from it first (`Typed.Types.compiled_or_written`).
-- **Saved text only.** The build reads files from disk. A query whose project holds a document
-  whose text is not its file's (edited, or opened so), or a file saved since the running build
-  began or in a build that failed, reads no
-  compiled type at all and falls back to written types: the compilation's lines are not that
-  text's. Unsaved buffers are "Next".
-- **The process.** Each build is a conduit child whose descendants end with it (`.contain`), its
-  three streams piped (the server's own are the editor's). The one running ends with the session.
+**What is compiled.** The package's own build decides it, as it does for its user. comlink
+starts it (`bay dev` for a package whose manifest declares `.dev_dependencies` or `.tools`, `zig
+build` for another) with `--listen=-`, reads the configuration it names, and asks it, over the same
+protocol, for some of its compile steps (`compiling.chosen`):
+- where the build has a top-level step `compiled-roots` (glint's, `glint.Compiled.step_name`,
+  declared by `addCompiledRoots` or by a gate that lints by its objects), every compile that step
+  is made of: the types the editor shows are the ones the gate decides with;
+- in any other build, the compiles that plain `zig build`, a step named `check` and one named
+  `test` are made of, whose root is a file of the package's. One root is compiled once for the
+  programs and once for the tests, however many machines and modes the build compiles it for, and
+  the one whose types can be read is the one taken.
 
-**Measured** (12-06, aarch64-macos host, warp with preflight 20bfc53's step: 36 roots, 1.1 GiB of
+Only those steps are named to the build, so what runs is what they read: a generated file's
+generator, a dependency's compile. The install step, a run step and the tests themselves are never
+asked for. A step that expects its compile to fail is no source of the package's to check. The
+build has a local cache of comlink's own (`.zig-cache/comlink/cache`), so it neither waits for the
+user's builds nor is waited for.
+
+**For which machine.** glint reads the DWARF of Zig's self-hosted x86_64 backend, in ELF. So the
+build is configured with `-Dtarget=x86_64-linux`, but on such a machine, where its own target is
+that already and finds the system's libraries. A build that takes no target (`takesTarget`) is
+configured as it is. What this gives, plainly:
+- a type is the one the package has on x86_64 Linux: `usize` is the same everywhere comlink runs,
+  a container the build picks by its system is Linux's, which the answers that depend on it say
+  (`references` marks it `unsure`);
+- a binary glint cannot read gives no types: another machine's, one LLVM made (a release
+  mode, `use_llvm`), a static library's archive (its tests' binary gives them). A program that
+  links a system library no x86_64 Linux build finds here links to nothing, and gives none. Its
+  source is still answered about, by the types it writes;
+- generic code nothing instantiates, and a function nothing reaches, have no compiled type, as the
+  compiler gave them none.
+
+**When.** As the session starts, and after each save. A save made while a build runs ends that
+one, as the text it reads is gone, and begins the next (`compiling.Session.untilSaved`); saves
+that come faster than a compile ends leave the types as they were until they stop. A file another
+program wrote starts one at the next question that meets it.
+
+**What an edit does.** The build reads files from disk. A query whose project holds a document
+whose text is not its file's, or a file saved since the running build began or in one that gave no
+types, reads no compiled type at all and falls back to written types: the compile's lines are
+not that text's. A compile that gives no types at all leaves the last ones for the files that are as
+they were then.
+
+**The process.** Each build is a conduit child whose descendants end with it (`.contain`), its
+three streams piped (the server's own are the editor's). What it writes to its standard error is
+kept, the end of it, and logged where it fails. Every count and length of the protocol is held to the
+bytes there are (`src/building.zig`).
+
+**Measured** (12-06, aarch64-macos host, warp with 36 compiled roots, 1.1 GiB of
 objects): with the build cache warm, a build took 0.8 s and reading the roots 1.4 s, and the
 program held 1.8 GiB. Twelve locals of `inflate.zig` hovered each in 2 ms (the first 36 ms), every
 one typed by the compilation (`usize`, `[]u8`, `Phase`). A saved edit to `inflate.zig` rebuilt in
 22.5 s and read in 1.4 s: one file touches most roots, and each compiles whole.
 
 **Not incremental.** `-fincremental` would make a save's build milliseconds (measured 12-03 on a
-small program: 0.01 s per update), but Zig 0.17's incremental linker lays DWARF out apart: units
-with zero-filled gaps between them, names through `.debug_str_offsets` (`strx`), addresses through
-`.debug_addr`. glint's reader refuses it (`InvalidDebugInfo`), and `llvm-dwarfdump` warns at the
-first gap. Reading that layout is glint's to add; then comlink passes `-fincremental`.
+small program: 0.01 s per update). glint 0.14 reads what Zig's incremental linker writes once it is
+told the lines the sources have now (`glint.follow`). It needs a compiler that stays between saves,
+and that is not the build runner, for the reasons below: the next step is the compiler's own
+server (`zig build-obj --listen=-`, `std.zig.Server`) given the arguments the build gives each
+compile.
 
-**The compiled roots' builds: one a save, not a watched session.** comlink first kept one
-`zig build --listen=-` open, asked once for the step with files watched, and took each build
+**The builds: one a save, not a watched session.** comlink first kept one
+`zig build --listen=-` open, asked once for a step with files watched, and took each build
 the build runner made as a file changed. Zig 0.17's build runner (`lib/compiler/Maker.zig`) does
 not keep such a session reliably:
 
@@ -201,13 +224,10 @@ not keep such a session reliably:
 - *Windows: a missed rebuild.* The first build came in 7 s; after a save the build runner stayed
   alive and built nothing for 100 s (windows-latest, ReleaseSafe, the same run).
 
-A build a save is the same on every system, needs no protocol and no watcher, and costs a
-configure from the cache (0.3 to 3 s warm) beside the build itself, which was never incremental.
-Restarting a session that died would only hide the race. **Revisit** when glint reads incremental
-DWARF: the persistent compile is then the compiler's own server (`zig build-obj --listen=-`,
-`std.zig.Server`), not the build runner's serve loop, whose watch is what fails here. The
-configuring build (`configured.zig`) still reads the build runner's configuration over
-`--listen=-`: it asks for no steps, so the race is not reached.
+So a build runner is asked for steps once, and let go. Each step's end is told before the loop
+that races goes on, so a runner that panics there has said all it had to, and how it ends is
+nothing comlink reads. A build a save costs a configure from the cache (0.3 to 3 s warm) beside
+the build itself.
 
 ## Whole packages
 
@@ -319,7 +339,7 @@ comlink doesn't write (another server's) is passed over.
 | gantry | The build's modules (`zig_build`, the configured build's reader) and the imports a text spells (`imports`) |
 | strand | Every JSON body, both ways |
 | reactor | The evented `std.Io`: stdin, timers, cancellation |
-| conduit | The configuring build and each build of the compiled roots, as children whose descendants end with them |
+| conduit | The configuring build and each compile of the package, as children whose descendants end with them |
 | ensign | The command line (`comlink`, `comlink hook`, `comlink watch`, `comlink --version`) |
 | lookout | The system's file events for a Claude Code session's watcher |
 | blackbox | Not used: the logs are `std.log`'s, on stderr |

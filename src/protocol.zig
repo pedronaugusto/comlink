@@ -63,7 +63,7 @@ pub const WorkspaceFolder = struct { uri: []const u8 };
 pub const InitializeResult = struct {
     capabilities: struct {
         positionEncoding: []const u8,
-        /// Open and close, incremental changes (2), and saves (the compiled roots build what is saved).
+        /// Open and close, incremental changes (2), and saves (the package is compiled as it is saved).
         textDocumentSync: struct { openClose: bool = true, change: u8 = 2, save: bool = true } = .{},
         definitionProvider: bool = true,
         referencesProvider: bool = true,

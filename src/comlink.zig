@@ -17,7 +17,9 @@ pub const Names = @import("Names.zig");
 pub const Workspace = @import("Workspace.zig");
 /// The configured build's modules.
 pub const configured = @import("configured.zig");
-/// The build that keeps the package's compiled roots current.
+/// A conversation with a package's build, over Zig's build protocol.
+pub const building = @import("building.zig");
+/// The package compiled as it is saved, for its types.
 pub const compiling = @import("compiling.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");

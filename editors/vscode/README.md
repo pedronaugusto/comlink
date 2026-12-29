@@ -15,7 +15,7 @@ bay install git+https://github.com/pedronaugusto/comlink
 
 - `comlink.path`: the comlink program. Empty (the default): `comlink` on `PATH`.
 - `comlink.zig`: the Zig whose standard library comlink reads (`--zig`). Empty: `zig` on `PATH`.
-- `comlink.bay`: the bay that names a package's modules and builds its compiled roots (`--bay`). Empty: `bay` on `PATH`.
+- `comlink.bay`: the bay that names a package's modules and compiles it for its types (`--bay`). Empty: `bay` on `PATH`.
 
 A change to any of them restarts the server, as does the command
 **comlink: Restart the language server**.

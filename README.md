@@ -40,11 +40,13 @@ It answers today:
 - `textDocument/completion`: a value's or type's members after `.`, an enum literal's tags, the
   declarations in scope, and the files and modules an `@import` string may name, each with its
   declaration's first line and doc comment (`"writtenType": true` as above);
-- compiled types: where the package's build has the step `compiled-roots`, which glint's
-  `addCompiledRoots` and preflight's gate declare, comlink builds it as the session starts and
-  after each save (`bay dev`, or `zig build`) and reads types from the objects the gate lints, so
-  a member reached through a generic instance is found; a file with unsaved edits reads the types
-  its source writes until saved and built;
+- compiled types, in any package with a `build.zig`, which declares nothing for it: comlink has
+  the package's own build (`zig build`, or `bay dev`) compile its programs, libraries and tests as
+  the session starts and after each save, installing and running none of them, and reads the types
+  from what the compiler made, so a member reached through a generic instance is found. They are the
+  types of an x86_64 Linux build, whatever machine you are on. A build with the step
+  `compiled-roots`, which glint's `addCompiledRoots` declares, has the types of that step's objects.
+  A file with unsaved edits reads the types its source writes until saved and built;
 - diagnostics as you type: parse and AstGen errors, as `zig ast-check` reports them;
 - glint's findings when typing pauses, held to the package's `glint.json` and what its
   `build.zig.zon` ships: an error where the gate fails, a warning where it reports. What is wrong

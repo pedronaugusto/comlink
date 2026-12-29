@@ -30,7 +30,7 @@ pub const Options = struct {
     /// The program that configures a project's build (`zig build --listen=-`).
     zig: []const u8 = "zig",
     /// bay, which builds a package that declares development dependencies or tools (`bay dev`):
-    /// the compiled roots' step is its development build's.
+    /// its tests' modules are its development build's.
     bay: []const u8 = "bay",
     /// How long the editor stays quiet before an open document is linted: an edit or a request
     /// before then cancels the lint, which waits its turn again.
@@ -55,7 +55,7 @@ pub const Event = union(enum) {
     /// The stream ended, or its framing was lost (the error).
     ended: ?anyerror,
     configured: anyerror!configured.Configured,
-    /// The compiled roots' build began or ended (`compiling`).
+    /// A compile of the package began or ended (`compiling`).
     compile: compiling.Update,
     /// The query task with this ticket has its answer.
     answered: u64,
@@ -99,7 +99,7 @@ symbol_tree: bool = false,
 /// The project's root directory, from `initialize`, on `gpa`.
 root: ?[]const u8 = null,
 events: std.Io.Queue(Event) = undefined,
-/// Whether the root has a build, whose modules are read and whose compiled roots are built.
+/// Whether the root has a build, whose modules are read and which is compiled for its types.
 scripted: bool = false,
 /// The build's configuration being read, while it is.
 configuring: ?std.Io.Future(void) = null,
@@ -119,12 +119,12 @@ package: bool = false,
 tickets: u64 = 0,
 /// The build's modules, read while a query ran: taken once it ends, so no query sees them change.
 held: ?(anyerror!configured.Configured) = null,
-/// The builds that keep the package's compiled roots current, while they run.
+/// The task that compiles the package as it is saved, while it runs.
 watching: ?std.Io.Future(void) = null,
-/// The saves the compiled roots' builds have yet to take (`compiling.run`), and its one slot.
+/// The saves the package's compiles have yet to take (`compiling.run`), and its one slot.
 saves: std.Io.Queue(compiling.Saved) = undefined,
 saves_slot: [1]compiling.Saved = undefined,
-/// The compiled roots the workspace reads, and the newer ones a query was running when they came:
+/// The compiled types the workspace reads, and the newer ones a query was running when they came:
 /// taken, as the build's modules are, once it ends.
 compilation: ?*compiling.Compilation = null,
 fresh: ?*compiling.Compilation = null,
@@ -275,10 +275,7 @@ pub fn drain(self: *Server) void {
             .message => |body| self.gpa.free(body),
             .ended, .answered => {},
             .configured => |result| release(result),
-            .compile => |update| switch (update) {
-                .built => |compilation| compilation.destroy(),
-                .started, .failed => {},
-            },
+            .compile => |update| update.discard(),
         };
     }
     self.events.close(self.io);
@@ -347,46 +344,37 @@ fn buildCommand(self: *Server, a: std.mem.Allocator, root: []const u8) ![]const 
     return compiling.command(a, manifest, self.options.zig, self.options.bay);
 }
 
-/// The compiled roots' task: the package's build, once and after each save, until the session
-/// ends. A package whose build has no `compiled-roots` step reads the types its source writes.
+/// The compiling task: the package's build, once and after each save, until the session ends.
 fn watchBuild(self: *Server, root: []const u8) void {
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
-    const a = arena.allocator();
-    self.compiledRoots(a, root) catch |err| switch (err) {
+    self.compilePackage(arena.allocator(), root) catch |err| switch (err) {
         error.Canceled => {},
-        error.NoCompiledRootsStep => log.info("the build has no {s} step: types are the ones the source writes", .{glint.Compiled.step_name}),
-        else => log.warn("the compiled roots' build ended ({s}): types stay as it last left them", .{@errorName(err)}),
+        else => log.warn("the package is compiled no more ({s}): types stay as they last were", .{@errorName(err)}),
     };
 }
 
-fn compiledRoots(self: *Server, a: std.mem.Allocator, root: []const u8) !void {
+fn compilePackage(self: *Server, a: std.mem.Allocator, root: []const u8) !void {
     const argv = try self.buildCommand(a, root);
-    const own = try std.Io.Dir.path.join(a, &.{ root, ".zig-cache", "comlink" });
-    var prefix: compiling.Prefix = try .take(self.io, a, own);
-    defer prefix.release(self.io);
-    const cache = try std.Io.Dir.path.join(a, &.{ own, "cache" });
-    try compiling.run(self.gpa, self.io, .{ .argv = argv, .root = root, .prefix = prefix.path, .cache = cache }, &self.saves, Sink{ .server = self });
+    const cache = try std.Io.Dir.path.join(a, &.{ root, ".zig-cache", "comlink", "cache" });
+    try compiling.run(self.gpa, self.io, .{ .argv = argv, .root = root, .cache = cache }, &self.saves, Sink{ .server = self });
 }
 
-/// Where the compiled roots' build reports: the dispatcher's queue.
+/// Where the compiling task reports: the dispatcher's queue.
 const Sink = struct {
     server: *Server,
 
     pub fn update(sink: Sink, given: compiling.Update) void {
         sink.server.events.putOne(sink.server.io, .{ .compile = given }) catch |err| {
-            log.debug("the compiled roots came after the session ended: {s}", .{@errorName(err)});
-            switch (given) {
-                .built => |compilation| compilation.destroy(),
-                .started, .failed => {},
-            }
+            log.debug("a compile ended after the session did: {s}", .{@errorName(err)});
+            given.discard();
         };
     }
 };
 
-/// Takes word of the compiled roots' build: the files each build compiles, and its roots,
-/// held until no query runs (`refresh`). The sets describe the newest roots; the workspace
-/// takes both together.
+/// Takes word of the package's compile: the files each compiles, and the types it gave, held until
+/// no query runs (`refresh`). The sets describe the newest types; the workspace takes both
+/// together.
 fn compiled(self: *Server, update: compiling.Update) !void {
     switch (update) {
         .started => |began| {
@@ -396,18 +384,26 @@ fn compiled(self: *Server, update: compiling.Update) !void {
             self.uncompiled.clearRetainingCapacity();
         },
         .built => |compilation| {
+            if (compilation.roots.len == 0) {
+                // Nothing of it compiled as far as types: the ones before stay, for the files that
+                // are as they were.
+                compilation.destroy();
+                return self.leaveUncompiled();
+            }
             if (self.fresh) |older| older.destroy();
             self.fresh = compilation;
             self.fresh_began = self.build_began;
             self.building.clearRetainingCapacity();
         },
-        .failed => {
-            // What the build compiled is not compiled: it waits for the next.
-            var saved = self.building.keyIterator();
-            while (saved.next()) |file| try self.uncompiled.put(self.gpa, file.*, {});
-            self.building.clearRetainingCapacity();
-        },
+        .failed => try self.leaveUncompiled(),
     }
+}
+
+/// What the build that ended was to compile is not compiled: it waits for the next.
+fn leaveUncompiled(self: *Server) !void {
+    var saved = self.building.keyIterator();
+    while (saved.next()) |file| try self.uncompiled.put(self.gpa, file.*, {});
+    self.building.clearRetainingCapacity();
 }
 
 /// Asks for a build where a query found a file changed on disk since the last one began, as a save
@@ -419,7 +415,7 @@ fn buildChanged(self: *Server) void {
     _ = self.saves.putUncancelable(self.io, &.{.saved}, 0) catch 0;
 }
 
-/// Gives the workspace the newest compiled roots and the files they do not hold as they are:
+/// Gives the workspace the newest compiled types and the files they do not hold as they are:
 /// only while no query runs, so none sees them change.
 fn refresh(self: *Server) !void {
     if (self.fresh) |compilation| {
@@ -1290,7 +1286,7 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
         const id = try self.document(a, given.textDocument.uri) orelse return;
         if (self.workspace.record(id).version != null) try self.workspace.savedAs(id);
         try self.uncompiled.put(self.gpa, id, {});
-        // The builds take it after the one running, if one is: one more however many come.
+        // It ends the build running, if one is, and begins the next: one, however many come.
         _ = self.saves.putUncancelable(self.io, &.{.saved}, 0) catch 0;
         if (try self.isBuildFile(a, id)) try self.readModules(self.root.?);
         return;
@@ -2373,35 +2369,43 @@ test "a document's findings have the severity the gate gives them: glint.json an
     }
 }
 
-test "the compiled roots reach the workspace with the files they do not hold as they are: saved since a build began, or in a build that failed" {
+/// A compilation of `types` binaries no query of the test reads.
+fn madeCompilation(types: usize) !*compiling.Compilation {
+    const made = try Harness.gpa.create(compiling.Compilation);
+    made.* = .{ .gpa = Harness.gpa, .loaded = try Harness.gpa.alloc(glint.Compiled, 0), .roots = try Harness.gpa.alloc(*const glint.Compiled, types) };
+    return made;
+}
+
+test "the compiled types reach the workspace with the files they do not hold as they are: saved since a build began, or in a build that gave none" {
     var harness: Harness = undefined;
     try harness.init(false);
     defer harness.deinit();
     const a_file = (try harness.server.workspace.find("/w/a.zig")).?;
     const stale = &harness.server.workspace.stale;
     const a = harness.arena.allocator();
+    const save = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"}}}";
     // An edit, then its save: not compiled yet.
     try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\",\"version\":2},\"contentChanges\":[{\"text\":\"const z = 1;\\n\"}]}}");
-    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"}}}");
+    try harness.send(save);
     _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
     try std.testing.expect(stale.contains(a_file));
-    // The build that began after the save ends: its roots hold the file as it is.
-    const first = try Harness.gpa.create(compiling.Compilation);
-    first.* = .{ .gpa = Harness.gpa, .loaded = try Harness.gpa.alloc(glint.Compiled, 0), .roots = try Harness.gpa.alloc(*const glint.Compiled, 0) };
+    // The build that began after the save ends: its types hold the file as it is.
+    const first = try madeCompilation(1);
     _ = try harness.server.step(a, .{ .compile = .{ .built = first } });
     try std.testing.expect(!stale.contains(a_file));
     try std.testing.expectEqual(first.roots.ptr, harness.server.workspace.compiled.ptr);
-    // Saved again, and that build fails: the last roots stay, without the file.
-    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\"}}}");
-    _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
-    _ = try harness.server.step(a, .{ .compile = .failed });
-    try std.testing.expect(stale.contains(a_file));
-    try std.testing.expectEqual(first.roots.ptr, harness.server.workspace.compiled.ptr);
+    // Saved again, and that build is stopped, or nothing of it compiles: the last types stay,
+    // without the file.
+    for ([_]compiling.Update{ .failed, .{ .built = try madeCompilation(0) } }) |ended| {
+        try harness.send(save);
+        _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
+        _ = try harness.server.step(a, .{ .compile = ended });
+        try std.testing.expect(stale.contains(a_file));
+        try std.testing.expectEqual(first.roots.ptr, harness.server.workspace.compiled.ptr);
+    }
     // The next build holds it.
     _ = try harness.server.step(a, .{ .compile = .{ .started = .zero } });
-    const second = try Harness.gpa.create(compiling.Compilation);
-    second.* = .{ .gpa = Harness.gpa, .loaded = try Harness.gpa.alloc(glint.Compiled, 0), .roots = try Harness.gpa.alloc(*const glint.Compiled, 0) };
-    _ = try harness.server.step(a, .{ .compile = .{ .built = second } });
+    _ = try harness.server.step(a, .{ .compile = .{ .built = try madeCompilation(1) } });
     try std.testing.expect(!stale.contains(a_file));
     harness.out.clearRetainingCapacity();
 }
