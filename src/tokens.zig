@@ -179,19 +179,11 @@ const Names = struct {
         };
         const record = names.reading.declaration(decl);
         if (!std.meta.eql(decl, start) and record.kind != .variable) return (try names.of(decl)).kind;
-        switch (try glint.binding.declared(names.a, project, decl)) {
-            .namespace => |held| return names.container(held),
-            // One of several, a build's each: of one kind where they agree.
-            .choice => |parts| {
-                var kind: ?Kind = null;
-                for (parts) |part| {
-                    const each = if (part == .namespace) names.container(part.namespace) else .type;
-                    if (kind != null and kind != each) return .type;
-                    kind = each;
-                }
-                return kind orelse .variable;
-            },
-            .typed, .none, .unknown => {},
+        switch (try names.reading.types.declaration(decl)) {
+            .container => |held| return names.container(held),
+            // One of several, a build's each.
+            .alternatives => |parts| if (names.oneOf(parts)) |kind| return kind,
+            else => {},
         }
         const tree = &project.at(decl.file).file.tree;
         const variable = tree.fullVarDecl(record.node) orelse return .variable;
@@ -203,7 +195,19 @@ const Names = struct {
         };
     }
 
-    fn container(names: *const Names, held: glint.binding.Namespace) Kind {
+    /// The kind of containers a build picks from: a type where they are not of one kind, and null where
+    /// one of them is no container.
+    fn oneOf(names: *const Names, parts: []const glint.Typed.Value) ?Kind {
+        var kind: ?Kind = null;
+        for (parts) |part| {
+            if (part != .container) return null;
+            const each = names.container(part.container);
+            kind = if (kind == null or kind == each) each else .type;
+        }
+        return kind;
+    }
+
+    fn container(names: *const Names, held: glint.Typed.Container) Kind {
         const model = &names.reading.at(held.file).model;
         if (model.scopes[@backingInt(held.scope)].kind != .file)
             return if (names.reading.types.kindOf(.{ .file = held.file, .scope = held.scope }) == .keyword_enum) .@"enum" else .@"struct";
