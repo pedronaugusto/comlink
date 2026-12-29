@@ -46,7 +46,7 @@ pub fn of(a: std.mem.Allocator, tree: *const Ast) std.mem.Allocator.Error![]cons
     while (lines.next()) |whole| {
         const line = std.mem.trimEnd(u8, whole, "\r");
         const kind = runOf(std.mem.trimStart(u8, line, " \t"));
-        if (run) |held| if (held.kind != kind) {
+        if (run) |held| if (!std.meta.eql(held.kind, kind)) {
             if (held.end > held.first_end) try out.append(a, .{ .start = held.first_end, .end = held.end, .kind = held.kind.?.kind, .depth = 0 });
             run = null;
         };
