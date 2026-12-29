@@ -45,6 +45,7 @@ It answers today:
 - `textDocument/semanticTokens/full` and `/range`: names coloured by what they name;
 - `textDocument/inlayHint`: the types of values that write none, and the parameters arguments are for;
 - `textDocument/typeDefinition`: the container a value is of;
+- `textDocument/documentHighlight`: the places of the document that name what the cursor is on;
 - compiled types, in any package with a `build.zig`, which declares nothing for it: comlink has
   the package's own build (`zig build`, or `bay dev`) compile its programs, libraries and tests as
   the session starts and after each save, installing and running none of them, and reads the types

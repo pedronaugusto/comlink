@@ -26,6 +26,7 @@ own.
 | `textDocument/semanticTokens/full`, `/range` | Each name by what it names: a type, a parameter, a field, a tag, a function; the syntax's tokens too, to an editor with no colours beneath | glint's binder, `glint.Typed` for a member of a value (`src/tokens.zig`) |
 | `textDocument/inlayHint` | The type of a constant, variable or capture that writes none, and the parameter an argument is for | `glint.Typed.declaration` and `Typed.calls` (`src/hints.zig`) |
 | `textDocument/typeDefinition` | The container a value is of, through pointers, slices, optionals and error unions | `glint.Typed.declaration` (`src/type_definition.zig`) |
+| `textDocument/documentHighlight` | The document's places that name what the cursor is on, those that write it apart | the binder and `glint.Typed`, over the document alone (`src/highlight.zig`) |
 | `$/cancelRequest` | The request's task is cancelled | `std.Io` cancellation |
 
 ## Data layout
@@ -284,6 +285,11 @@ containers its type is of or points at or holds: the name of the constant that i
 else its keyword, else its file. Several where the compile gives several. A type the language
 declares, and one nothing says, lead nowhere. With edits the compile has not seen, a value leads
 where the type it writes does, marked `writtenType` as a definition is.
+
+**Document highlight** (`src/highlight.zig`). The names of the document spelled as the one at the
+cursor, each asked what it names, as `references` asks, and kept where that is the same
+declaration. No other file is asked about and the package is not read. A place that spells it where
+nothing says what it names is left out: a highlight has no way to say so.
 
 ## Whole packages
 

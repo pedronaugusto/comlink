@@ -18,6 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Semantic tokens: each name by what the declaration it names is.
 - Inlay hints: the type of a value that writes none, and the parameter each argument is for.
 - Go to type definition.
+- Document highlight: the document's places that name what the cursor is on, and which write it.
 
 ### Changed
 

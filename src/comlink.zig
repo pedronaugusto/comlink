@@ -31,6 +31,8 @@ pub const tokens = @import("tokens.zig");
 pub const hints = @import("hints.zig");
 /// Where the type of a value is declared.
 pub const type_definition = @import("type_definition.zig");
+/// The places of a document that name one thing.
+pub const highlight = @import("highlight.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");
 /// The Zig comlink reads `std` from.

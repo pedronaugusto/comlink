@@ -76,6 +76,7 @@ pub const ClientCapabilities = struct {
         } = null,
         inlayHint: ?struct {} = null,
         typeDefinition: ?struct {} = null,
+        documentHighlight: ?struct {} = null,
     } = null,
     workspace: ?struct {
         semanticTokens: ?struct { refreshSupport: bool = false } = null,
@@ -120,11 +121,13 @@ pub const ServerCapabilities = struct {
     semanticTokensProvider: ?SemanticTokensOptions = null,
     inlayHintProvider: ?bool = null,
     typeDefinitionProvider: ?bool = null,
+    documentHighlightProvider: ?bool = null,
     pub const strand = .{ .fields = .{
         .signatureHelpProvider = .{ .omit = .null_value },
         .semanticTokensProvider = .{ .omit = .null_value },
         .inlayHintProvider = .{ .omit = .null_value },
         .typeDefinitionProvider = .{ .omit = .null_value },
+        .documentHighlightProvider = .{ .omit = .null_value },
     } };
 };
 
@@ -313,6 +316,9 @@ pub const InlayHint = struct {
     pub const strand = .{ .fields = .{ .paddingRight = .{ .omit = .default_value } } };
 };
 
+/// A place that names what the cursor is on: read there (kind 2) or written (3).
+pub const DocumentHighlight = struct { range: Range, kind: u8 };
+
 /// `textDocument/formatting`'s params: the editor's options are not read, as `zig fmt` has none.
 pub const DocumentFormattingParams = struct { textDocument: TextDocumentIdentifier };
 
@@ -424,7 +430,7 @@ pub const PublishDiagnosticsParams = struct {
 };
 
 /// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
-const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, ServerCapabilities, SignatureHelp, SignatureInformation, SemanticTokens, InlayHint, Failure };
+const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, ServerCapabilities, SignatureHelp, SignatureInformation, SemanticTokens, InlayHint, DocumentHighlight, Failure };
 
 /// `bytes`, a message's body or a value in one, as a `T`, its strings in `bytes` or on `a`. A member
 /// comlink does not read is passed over. A byte or an escape that is no Unicode is read as U+FFFD:

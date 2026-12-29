@@ -21,6 +21,7 @@ const signature = @import("signature.zig");
 const tokens = @import("tokens.zig");
 const type_definition = @import("type_definition.zig");
 const hints = @import("hints.zig");
+const highlight = @import("highlight.zig");
 const seam = @import("input.zig");
 const Policy = glint.Policy;
 const Server = @This();
@@ -68,7 +69,7 @@ pub const Event = union(enum) {
 
 /// A request answered from the workspace by a task, or an open document's lint, which no one
 /// asked and which runs only when no request waits.
-pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, semantic_tokens, inlay_hint, type_definition, lint };
+pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, semantic_tokens, inlay_hint, type_definition, document_highlight, lint };
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
 /// lint's id and params empty, its document `file`.
@@ -104,6 +105,9 @@ pub const Client = struct {
 
     /// Go to type definition.
     type_definition: bool = false,
+
+    /// Document highlight.
+    highlights: bool = false,
 
     pub const Colours = struct {
         range: bool = true,
@@ -147,6 +151,7 @@ pub const Client = struct {
         }
         if (document_features.inlayHint != null) client.hints = .{ .refresh = if (given.workspace) |all| (if (all.inlayHint) |each| each.refreshSupport else false) else false };
         client.type_definition = document_features.typeDefinition != null;
+        client.highlights = document_features.documentHighlight != null;
         return client;
     }
 
@@ -168,6 +173,7 @@ pub const Client = struct {
             } else null,
             .inlayHintProvider = if (client.hints == null) null else true,
             .typeDefinitionProvider = if (client.type_definition) true else null,
+            .documentHighlightProvider = if (client.highlights) true else null,
         };
     }
 };
@@ -726,6 +732,8 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .inlay_hint
     else if (std.mem.eql(u8, method, "textDocument/typeDefinition"))
         .type_definition
+    else if (std.mem.eql(u8, method, "textDocument/documentHighlight"))
+        .document_highlight
     else
         return self.fail(a, id, .method_not_found, method);
     {
@@ -827,7 +835,7 @@ fn compose(self: *Server, pending: Pending) Answer {
     const id: strand.json.Raw = .{ .bytes = pending.id };
     switch (pending.query) {
         // Asked at every key, of one document.
-        .signature_help, .semantic_tokens, .inlay_hint => try self.workspace.beginDocument(),
+        .signature_help, .semantic_tokens, .inlay_hint, .document_highlight => try self.workspace.beginDocument(),
         else => try self.workspace.begin(),
     }
     switch (pending.query) {
@@ -944,6 +952,11 @@ fn compose(self: *Server, pending: Pending) Answer {
             const given = protocol.read(protocol.TextDocumentPositionParams, a, pending.params) catch
                 return self.encode(failure(id, .invalid_params, "the params are no text document position"));
             return self.answered(a, id, self.typeDefinition(a, given));
+        },
+        .document_highlight => {
+            const given = protocol.read(protocol.TextDocumentPositionParams, a, pending.params) catch
+                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
+            return self.answered(a, id, self.documentHighlight(a, given));
         },
     }
 }
@@ -1573,6 +1586,19 @@ fn typeDefinition(self: *Server, a: std.mem.Allocator, given: protocol.TextDocum
     const found = try type_definition.of(&self.workspace, a, id, position.offset(text, given.position, self.encoding));
     const out = try a.alloc(protocol.Location, found.len);
     for (out, found) |*to, each| to.* = try self.location(a, each);
+    return out;
+}
+
+/// The document's places that name what the name at the position names.
+fn documentHighlight(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) ![]const protocol.DocumentHighlight {
+    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return &.{};
+    const found = try highlight.of(&self.workspace, a, id, position.offset(text, given.position, self.encoding));
+    const lines = try self.workspace.linesOf(id, self.encoding);
+    const out = try a.alloc(protocol.DocumentHighlight, found.len);
+    for (out, found) |*to, each| to.* = .{ .range = lines.range(each.start, each.end), .kind = switch (each.access) {
+        .read => 2,
+        .write => 3,
+    } };
     return out;
 }
 
