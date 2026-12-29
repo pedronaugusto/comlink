@@ -49,6 +49,8 @@ pub const importing = @import("importing.zig");
 pub const testing = @import("testing.zig");
 /// An expression named, and a name written out.
 pub const refactor = @import("refactor.zig");
+/// What a struct literal or a `switch` leaves out.
+pub const filling = @import("filling.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");
 /// The Zig comlink reads `std` from.

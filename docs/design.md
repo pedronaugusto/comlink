@@ -33,6 +33,7 @@ own.
 | `workspace/didChangeWorkspaceFolders` | A folder opened is read and compiled, one closed takes back what its compile said | each folder's own build (`Server.Folder`) |
 | `textDocument/codeLens`, `workspace/executeCommand` | A document's tests, each with a command that runs it | the document's syntax for the tests; the package's build for the run (`testing`) |
 | `textDocument/codeAction`, `refactor.extract`, `refactor.inline` | The expression selected as a constant before its statement; a local constant's value where it is used | the document's syntax, and glint's facts of what its names are (`refactor`) |
+| `textDocument/codeAction`, `refactor.rewrite` | The fields a struct literal leaves out that have no default, the tags a `switch` has no case for | the type's declaration, and which type it is as completion knows it (`filling`) |
 | `$/cancelRequest` | The request's task is cancelled | `std.Io` cancellation |
 
 ## Data layout
@@ -352,6 +353,12 @@ its value, stays. What is not proved is refused with the reason, which an editor
 actions shows. Both read the document's own text, edits not compiled among them. A function is not
 extracted: its parameters' types would be the compiler's names for them, which the file may have no
 name for.
+
+**Filling a struct or a `switch`** (`filling`). The type is the one the literal names, or its place
+gives, or the operand's: from the compile, and from what the source writes for a file with changes it has
+not seen. Its fields and tags are read from its declaration as it is now. Where the type is not
+known, or is one of several, nothing is offered. A field is filled with `undefined` and a case with a
+panic, and the action's title says so: what belongs there is the author's to write.
 
 ## Whole packages
 

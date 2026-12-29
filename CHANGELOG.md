@@ -30,6 +30,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A command over each test that runs it alone, in the package's own build.
 - Refactorings: extract an expression into a constant, inline a constant, each refused with the reason
   where the program might not stay the same.
+- Fill in the fields a struct literal leaves out, and the cases a `switch` does.
 
 ### Changed
 

@@ -22,6 +22,7 @@ const tokens = @import("tokens.zig");
 const type_definition = @import("type_definition.zig");
 const hints = @import("hints.zig");
 const highlight = @import("highlight.zig");
+const filling = @import("filling.zig");
 const refactor = @import("refactor.zig");
 const importing = @import("importing.zig");
 const fixes = @import("fixes.zig");
@@ -255,7 +256,7 @@ pub const Client = struct {
             .selectionRangeProvider = if (client.selections) true else null,
             .codeLensProvider = if (client.lenses) .{} else null,
             .executeCommandProvider = if (client.lenses) .{ .commands = &.{protocol.run_test} } else null,
-            .codeActionProvider = if (client.actions == null) .{} else .{ .codeActionKinds = &.{ "quickfix", "refactor.extract", "refactor.inline", "source.organizeImports" } },
+            .codeActionProvider = if (client.actions == null) .{} else .{ .codeActionKinds = &.{ "quickfix", "refactor.extract", "refactor.inline", "refactor.rewrite", "source.organizeImports" } },
         };
     }
 };
@@ -2166,6 +2167,7 @@ fn actionsAt(self: *Server, a: std.mem.Allocator, id: Workspace.FileId, given: p
         if (edits.len != 0) try made.append(a, .{ .title = "Sort the imports", .kind = .@"source.organizeImports", .edits = edits });
     }
     if (wanted(given, .@"refactor.extract")) if (try refactor.extract(&self.workspace, a, id, from, to)) |extracted| try made.append(a, extracted);
+    if (wanted(given, .@"refactor.rewrite")) if (try filling.of(&self.workspace, a, id, from)) |filled| try made.append(a, filled);
     if (wanted(given, .@"refactor.inline")) if (try refactor.inlined(&self.workspace, a, id, from)) |inlined| try made.append(a, inlined);
     if (wanted(given, .quickfix)) try made.insertSlice(a, 0, try fixes.of(&self.workspace, a, id, from, to));
     return made.items;
@@ -3506,4 +3508,20 @@ test "a refactoring is one edit of the document's version, or the reason it is r
     try harness.send(refused);
     try harness.take();
     try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[]}"});
+}
+
+test "a literal is filled where the editor asks to rewrite, and the kinds announced are those it is given" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const a = harness.arena.allocator();
+    harness.server.client = .of(try protocol.read(protocol.ClientCapabilities, a, "{\"textDocument\":{\"codeAction\":{\"codeActionLiteralSupport\":{}}}}"));
+    const announced = harness.server.client.offered(.@"utf-8").codeActionProvider.codeActionKinds;
+    try std.testing.expectEqual(@typeInfo(action.Kind).@"enum".field_names.len, announced.len);
+    for (announced) |kind| try std.testing.expect(std.meta.stringToEnum(action.Kind, kind) != null);
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/s.zig\",\"languageId\":\"zig\",\"version\":1,\"text\":\"const S = struct { a: u8 };\\nconst s: S = .{};\\n\"}}}");
+    harness.out.clearRetainingCapacity();
+    try harness.send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/s.zig\"},\"range\":{\"start\":{\"line\":1,\"character\":15},\"end\":{\"line\":1,\"character\":15}},\"context\":{\"diagnostics\":[],\"only\":[\"refactor.rewrite\"]}}}");
+    try harness.take();
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"title\":\"Fill in the fields left out, each `undefined`\",\"kind\":\"refactor.rewrite\",\"edit\":{\"changes\":{\"file:///w/s.zig\":[{\"range\":{\"start\":{\"line\":1,\"character\":15},\"end\":{\"line\":1,\"character\":15}},\"newText\":\" .a = undefined \"}]}}}]}"});
 }

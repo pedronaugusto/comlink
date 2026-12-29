@@ -54,6 +54,7 @@ It answers today:
 - several workspace folders, opened and closed as the editor says;
 - each test with a command that runs it, alone, as the package's build does;
 - an expression extracted into a constant, a constant inlined, where the program stays the same;
+- a struct literal's missing fields and a `switch`'s missing cases filled in;
 - compiled types, in any package with a `build.zig`, which declares nothing for it: comlink has
   the package's own build (`zig build`, or `bay dev`) compile its programs, libraries and tests as
   the session starts and after each save, installing and running none of them, and reads the types
