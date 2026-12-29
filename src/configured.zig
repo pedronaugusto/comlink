@@ -29,7 +29,7 @@ pub fn read(gpa: std.mem.Allocator, io: std.Io, root: []const u8, argv: []const 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     const a = arena.allocator();
-    var asked: building.Build = undefined;
+    var asked: building.Program = undefined;
     try asked.start(gpa, io, .{ .argv = argv, .root = root });
     defer asked.end();
     const configuration = switch (try asked.configuration(a)) {

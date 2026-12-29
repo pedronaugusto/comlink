@@ -1,8 +1,8 @@
 //! A conversation with a package's build, over Zig's build protocol (`std.zig.Server`,
 //! `zig build --listen=-`): the build is started, configures the package and names its
 //! `std.Build.Configuration`, and then makes the steps it is asked for, each one's errors and files
-//! told as it ends. `configured` reads the modules of a configuration, and `compiling` asks for the
-//! compiles in one.
+//! told as it ends. `configured` reads the modules of a configuration, `compiling` asks for the
+//! compiles in one, and `testing` for a test's, whose program answers in the same frames.
 //! Nothing of it installs or runs what the package's user did not ask for: only steps named here
 //! are made, with what they depend on.
 const std = @import("std");
@@ -24,9 +24,9 @@ const max_frame = 256 * 1024 * 1024;
 /// The largest configuration read.
 const max_configuration: aegis.units.Bytes(u64) = .fromRaw(256 * 1024 * 1024);
 
-/// How a build is started.
+/// How a program is started: a build, or a test's.
 pub const Options = struct {
-    /// The build and its options, `--listen=-` among them.
+    /// The program and its options, `--listen=-` among them.
     argv: []const []const u8,
     /// The package's directory, absolute: where the build runs, and what its paths are from.
     root: []const u8,
@@ -63,9 +63,10 @@ pub const Step = struct {
     }
 };
 
-/// A build that was started. It stays where `start` made it: its reader and the task that keeps its
-/// standard error point into it.
-pub const Build = struct {
+/// A program that was started and speaks the protocol's frames: a build, which is asked for its
+/// `configuration` and to `make` steps, or a test's. It stays where `start` made it: its reader and
+/// the task that keeps its standard error point into it.
+pub const Program = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     options: Options,
@@ -79,8 +80,8 @@ pub const Build = struct {
     wrote: Tail,
     keeping: ?std.Io.Future(void),
 
-    /// Starts the build. `end` ends it and what it started, whatever it was doing.
-    pub fn start(b: *Build, gpa: std.mem.Allocator, io: std.Io, options: Options) !void {
+    /// Starts the program. `end` ends it and what it started, whatever it was doing.
+    pub fn start(b: *Program, gpa: std.mem.Allocator, io: std.Io, options: Options) !void {
         b.gpa = gpa;
         b.io = io;
         b.options = options;
@@ -107,8 +108,8 @@ pub const Build = struct {
         b.keeping = try io.concurrent(keep, .{b});
     }
 
-    /// Ends the build, and every process it started.
-    pub fn end(b: *Build) void {
+    /// Ends the program, and every process it started.
+    pub fn end(b: *Program) void {
         if (b.keeping) |*task| task.cancel(b.io);
         b.stdin.deinit(b.io);
         b.stdout.deinit(b.io);
@@ -118,7 +119,7 @@ pub const Build = struct {
         b.* = undefined;
     }
 
-    fn keep(b: *Build) void {
+    fn keep(b: *Program) void {
         var buffer: [4096]u8 = undefined;
         var reader = seam.child(b.io, b.stderr.borrow().*, &buffer);
         _ = reader.interface.streamRemaining(&b.wrote.writer) catch |err|
@@ -127,7 +128,7 @@ pub const Build = struct {
 
     /// Reads the configuration the build names, on `a`, or the errors that kept it from one. What
     /// it says before is a handshake of this Zig's build protocol.
-    pub fn configuration(b: *Build, a: std.mem.Allocator) !Said {
+    pub fn configuration(b: *Program, a: std.mem.Allocator) !Said {
         var protocol: std.Io.Writer.Allocating = .init(a);
         while (true) {
             const next = try b.header();
@@ -151,7 +152,7 @@ pub const Build = struct {
     }
 
     /// Has the build make `steps` and what they depend on, and gives every step that ended, on `a`.
-    pub fn make(b: *Build, a: std.mem.Allocator, steps: []const StepIndex) ![]const Step {
+    pub fn make(b: *Program, a: std.mem.Allocator, steps: []const StepIndex) ![]const Step {
         var buffer: [256]u8 = undefined;
         var to = b.stdin.borrow().writerStreaming(b.io, &buffer);
         const client: std.zig.Client = .{ .in = &b.from.interface, .out = &to.interface };
@@ -169,17 +170,30 @@ pub const Build = struct {
     }
 
     /// Lets the build end by itself, once nothing more is asked of it.
-    pub fn finish(b: *Build) !void {
-        var buffer: [16]u8 = undefined;
-        var to = b.stdin.borrow().writerStreaming(b.io, &buffer);
-        const client: std.zig.Client = .{ .in = &b.from.interface, .out = &to.interface };
-        client.serveBodylessMessage(.exit) catch |err| return to.err orelse err;
+    pub fn finish(b: *Program) !void {
+        try b.ask(.exit);
         _ = try b.child.wait(b.io);
     }
 
-    /// The end of what the build wrote to its standard error: all of it from one that ends within
+    /// Asks for what `tag` names, a message of no body.
+    pub fn ask(b: *Program, tag: std.zig.Client.Message.Tag) !void {
+        var buffer: [16]u8 = undefined;
+        var to = b.stdin.borrow().writerStreaming(b.io, &buffer);
+        const client: std.zig.Client = .{ .in = &b.from.interface, .out = &to.interface };
+        client.serveBodylessMessage(tag) catch |err| return to.err orelse err;
+    }
+
+    /// Asks a test's program to run its test of this index.
+    pub fn runTest(b: *Program, index: u32) !void {
+        var buffer: [16]u8 = undefined;
+        var to = b.stdin.borrow().writerStreaming(b.io, &buffer);
+        const client: std.zig.Client = .{ .in = &b.from.interface, .out = &to.interface };
+        client.serveRunTest(index) catch |err| return to.err orelse err;
+    }
+
+    /// The end of what the program wrote to its standard error: all of it from one that ends within
     /// `leaving`, as one that gave up does, and what came so far from one that goes on.
-    pub fn said(b: *Build) std.Io.Cancelable![]const u8 {
+    pub fn said(b: *Program) std.Io.Cancelable![]const u8 {
         const ended = if (b.child.waitTimeout(b.io, .{ .duration = .{ .raw = leaving, .clock = .awake } })) |term| term != null else |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => false,
@@ -191,16 +205,17 @@ pub const Build = struct {
         return b.wrote.written();
     }
 
-    /// How long a build that failed is given to write why and end.
+    /// How long a program that failed is given to write why and end.
     const leaving: std.Io.Duration = .fromSeconds(2);
 
     /// The next frame's header. A read that fails says why on the reader (`error.Canceled` as the
     /// session ends), not in the error it returns.
-    fn header(b: *Build) !Message.Header {
+    pub fn header(b: *Program) !Message.Header {
         return b.from.interface.takeStruct(Message.Header, .little) catch |err| return b.from.err orelse err;
     }
 
-    fn body(b: *Build, a: std.mem.Allocator, of: Message.Header) ![]const u8 {
+    /// The bytes of the frame `of` heads, on `a`.
+    pub fn body(b: *Program, a: std.mem.Allocator, of: Message.Header) ![]const u8 {
         if (of.bytes_len > max_frame) return error.ProtocolFrameTooLong;
         return b.from.interface.readAllocAll(a, of.bytes_len) catch |err| switch (err) {
             error.ReadFailed => b.from.err orelse err,
@@ -267,6 +282,23 @@ pub fn realPath(a: std.mem.Allocator, io: std.Io, root: []const u8) (std.mem.All
 pub fn spelled(a: std.mem.Allocator, root: []const u8, real: []const u8, path: []const u8) std.mem.Allocator.Error![]const u8 {
     if (below(root, path) or !below(real, path)) return path;
     return std.mem.concat(a, u8, &.{ root, path[real.len..] });
+}
+
+/// A package's directory, as the session spells it and as the system does.
+pub const Directory = struct { spelled: []const u8, real: []const u8 };
+
+/// Where a configuration's `source` is, as the session spells it: null for one a step makes, and for
+/// one the configuration names from a directory it does not say (Zig's own).
+pub fn sourcePath(a: std.mem.Allocator, c: *const Configuration, source: Configuration.LazyPath.Index, directory: Directory) std.mem.Allocator.Error!?[]const u8 {
+    const from: []const []const u8 = switch (source.get(c)) {
+        .source_path => |named| if (named.owner.get(c)) |package|
+            &.{ directory.spelled, package.root_path.slice(c), named.sub_path.slice(c) }
+        else
+            &.{ directory.spelled, named.sub_path.slice(c) },
+        .relative => |named| if (named.flags.base == .cwd) &.{ directory.spelled, named.sub_path.slice(c) } else return null,
+        .generated => return null,
+    };
+    return try spelled(a, directory.spelled, directory.real, try std.Io.Dir.path.resolveAlloc(a, from));
 }
 
 /// Whether `path` is below `directory`.

@@ -1,10 +1,11 @@
 //! The package's compile against a real Zig: a package that declares the step glint names, and
 //! ones that never heard of it, compiled as the session starts and after a save, their binaries
-//! read into the workspace's types.
+//! read into the workspace's types; and one of a package's tests built and run.
 const std = @import("std");
 const compiling = @import("compiling.zig");
 const Workspace = @import("Workspace.zig");
 const hints = @import("hints.zig");
+const testing = @import("testing.zig");
 const test_paths = @import("test_paths");
 
 const build_text =
@@ -470,5 +471,79 @@ const Building = struct {
         b.gpa.free(b.root);
         b.gpa.free(b.cache);
         b.* = undefined;
+    }
+};
+
+test "one test of a package is built and run, and what comes of it is told" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    for ([_][2][]const u8{
+        .{
+            "build.zig",
+            \\const std = @import("std");
+            \\pub fn build(b: *std.Build) void {
+            \\    const tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/root.zig"), .target = b.graph.host }) });
+            \\    b.step("test", "").dependOn(&b.addRunArtifact(tests).step);
+            \\}
+        },
+        .{
+            "src/root.zig",
+            \\const std = @import("std");
+            \\test "passes" {}
+            \\test "skips" {
+            \\    return error.SkipZigTest;
+            \\}
+            \\test "fails" {
+            \\    std.debug.print("why it fails\n", .{});
+            \\    return error.No;
+            \\}
+            \\test "panics" {
+            \\    @panic("why it panics");
+            \\}
+            \\test {
+            \\    _ = @import("in.zig");
+            \\}
+        },
+        .{ "src/in.zig", "test \"passes\" {}\n" },
+        .{ "src/alone.zig", "test \"passes\" {}\n" },
+    }) |file| try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    const environ = try buildEnviron(a, io);
+    const project: Project = .{ .a = a, .root = root, .environ = &environ };
+    try std.testing.expectEqual(.passed, std.meta.activeTag(try project.run("root.zig", "test.passes")));
+    try std.testing.expectEqual(.passed, std.meta.activeTag(try project.run("in.zig", "test.passes")));
+    try std.testing.expectEqual(.skipped, std.meta.activeTag(try project.run("root.zig", "test.skips")));
+    const failed = (try project.run("root.zig", "test.fails")).failed;
+    try std.testing.expectEqualStrings("failed", failed.why);
+    try std.testing.expect(std.mem.find(u8, failed.wrote, "why it fails") != null);
+    const panicked = (try project.run("root.zig", "test.panics")).failed;
+    try std.testing.expectEqualStrings("ended its program", panicked.why);
+    try std.testing.expect(std.mem.find(u8, panicked.wrote, "why it panics") != null);
+    // No test of the package reaches it.
+    try std.testing.expectEqual(.refused, std.meta.activeTag(try project.run("alone.zig", "test.passes")));
+}
+
+/// A package whose tests are run one at a time.
+const Project = struct {
+    a: std.mem.Allocator,
+    root: []const u8,
+    environ: *const std.process.Environ.Map,
+
+    fn run(project: Project, file: []const u8, name: []const u8) !testing.Outcome {
+        const a = project.a;
+        return testing.run(std.testing.allocator, a, std.testing.io, .{
+            .argv = &.{ test_paths.zig, "build" },
+            .root = project.root,
+            .cache = try std.Io.Dir.path.join(a, &.{ project.root, "cache" }),
+            .file = try std.Io.Dir.path.join(a, &.{ project.root, "src", file }),
+            .name = name,
+            .environ = project.environ,
+        });
     }
 };

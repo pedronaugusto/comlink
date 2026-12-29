@@ -27,6 +27,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   used name; a missing `@import` added; the imports sorted.
 - A rename's edits carry each document's version where the editor takes that.
 - Several workspace folders: each has its own build, types and errors, and uses are found across them.
+- A command over each test that runs it alone, in the package's own build.
 
 ### Changed
 

@@ -28,6 +28,7 @@ const action = @import("action.zig");
 const words = @import("words.zig");
 const selection = @import("selection.zig");
 const folding = @import("folding.zig");
+const testing = @import("testing.zig");
 const seam = @import("input.zig");
 const Policy = glint.Policy;
 const Server = @This();
@@ -75,11 +76,13 @@ pub const Event = union(enum) {
     compile: struct { folder: u32, update: compiling.Update },
     /// The query task with this ticket has its answer.
     answered: u64,
+    /// The test run with this ticket has ended.
+    tested: u64,
 };
 
 /// A request answered from the workspace by a task, or an open document's lint, which no one
 /// asked and which runs only when no request waits.
-pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, semantic_tokens, inlay_hint, type_definition, document_highlight, folding_range, selection_range, lint };
+pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, semantic_tokens, inlay_hint, type_definition, document_highlight, folding_range, selection_range, code_lens, execute_command, lint };
 
 /// The query each request is.
 const asked_for: std.StaticStringMap(Query) = .initComptime(.{
@@ -104,6 +107,8 @@ const asked_for: std.StaticStringMap(Query) = .initComptime(.{
     .{ "textDocument/documentHighlight", .document_highlight },
     .{ "textDocument/foldingRange", .folding_range },
     .{ "textDocument/selectionRange", .selection_range },
+    .{ "textDocument/codeLens", .code_lens },
+    .{ "workspace/executeCommand", .execute_command },
 });
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
@@ -163,6 +168,8 @@ pub const Client = struct {
     versioned: bool = false,
     /// Whether it may have several folders open, and says as they change.
     folders: bool = false,
+    /// Whether it shows commands over the lines they are of, and sends those of a server back to it.
+    lenses: bool = false,
 
     pub const Colours = struct {
         range: bool = true,
@@ -216,6 +223,7 @@ pub const Client = struct {
         };
         if (document_features.foldingRange) |taken| client.folds = .{ .limit = taken.rangeLimit, .lines = taken.lineFoldingOnly };
         client.selections = document_features.selectionRange != null;
+        client.lenses = document_features.codeLens != null and if (given.workspace) |all| all.executeCommand != null else false;
         if (document_features.codeAction) |taken| if (protocol.ClientCapabilities.takes(taken.codeActionLiteralSupport)) {
             client.actions = .{ .refused = taken.disabledSupport };
         };
@@ -244,6 +252,8 @@ pub const Client = struct {
             .workspace = if (client.folders) .{} else null,
             .foldingRangeProvider = if (client.folds == null) null else true,
             .selectionRangeProvider = if (client.selections) true else null,
+            .codeLensProvider = if (client.lenses) .{} else null,
+            .executeCommandProvider = if (client.lenses) .{ .commands = &.{protocol.run_test} } else null,
             .codeActionProvider = if (client.actions == null) .{} else .{ .codeActionKinds = &.{ "quickfix", "source.organizeImports" } },
         };
     }
@@ -327,6 +337,16 @@ const Folder = struct {
     }
 };
 
+/// A test an editor asked to have run, while it is: all it holds is on `arena`.
+const TestRun = struct {
+    arena: std.heap.ArenaAllocator,
+    ticket: u64,
+    /// The request's id.
+    id: []const u8,
+    asked: testing.Asked,
+    task: std.Io.Future(anyerror!testing.Outcome),
+};
+
 /// The query whose task is running, and the ticket its `answered` event carries.
 pub const Running = struct { pending: Pending, ticket: u64, task: std.Io.Future(Answer) };
 
@@ -349,6 +369,8 @@ events: std.Io.Queue(Event) = undefined,
 /// The query running, if one is. One runs at a time, and never beside an edit: a query reads
 /// files from disk and grows the index as it goes, so it holds the workspace alone.
 running: ?Running = null,
+/// The test running, if one is: beside the queries, as it reads nothing of the workspace.
+testing_now: ?*TestRun = null,
 /// Queries waiting their turn, in the order they came.
 waiting: std.ArrayList(Pending) = .empty,
 /// Open documents waiting for their lint, each once, in the order they changed: one runs when
@@ -456,6 +478,13 @@ pub fn step(self: *Server, a: std.mem.Allocator, event: Event) !?u8 {
             if (done.pending.query == .lint) try self.published(done.task.await(self.io)) else try self.deliver(a, done.pending.id, done.task.await(self.io), .request_cancelled);
             try self.next(a);
         },
+        .tested => |ticket| {
+            const ran = self.testing_now orelse return null;
+            if (ran.ticket != ticket) return null; // Ended before this event was taken.
+            self.testing_now = null;
+            defer self.freeTest(ran);
+            try self.testEnded(a, ran, ran.task.await(self.io));
+        },
     }
     return null;
 }
@@ -535,6 +564,11 @@ fn abandon(self: *Server) void {
         running.pending.deinit(self.gpa);
         self.running = null;
     }
+    if (self.testing_now) |ran| {
+        self.testing_now = null;
+        if (ran.task.cancel(self.io)) |_| {} else |err| log.debug("a test ended with the session: {t}", .{err});
+        self.freeTest(ran);
+    }
     for (self.waiting.items) |*pending| pending.deinit(self.gpa);
     self.waiting.deinit(self.gpa);
     self.linting.deinit(self.gpa);
@@ -571,7 +605,7 @@ pub fn drain(self: *Server) void {
         if (taken == 0) break;
         for (batch[0..taken]) |event| switch (event) {
             .message => |body| self.gpa.free(body),
-            .ended, .answered => {},
+            .ended, .answered, .tested => {},
             .configured => |read| release(read.result),
             .compile => |given| given.update.discard(),
         };
@@ -651,10 +685,15 @@ fn watchBuild(self: *Server, folder: *Folder) void {
     };
 }
 
+/// The cache of the builds comlink makes of the package at `root` (`compiling.Options.cache`).
+fn sessionCache(a: std.mem.Allocator, root: []const u8) std.mem.Allocator.Error![]const u8 {
+    return std.Io.Dir.path.join(a, &.{ root, ".zig-cache", "comlink", "cache" });
+}
+
 fn compilePackage(self: *Server, a: std.mem.Allocator, folder: *Folder) !void {
     const root = folder.open.root;
     const argv = try self.buildCommand(a, root);
-    const cache = try std.Io.Dir.path.join(a, &.{ root, ".zig-cache", "comlink", "cache" });
+    const cache = try sessionCache(a, root);
     try compiling.run(self.gpa, self.io, .{ .argv = argv, .root = root, .cache = cache }, &folder.saves, Sink{ .server = self, .folder = folder.number });
 }
 
@@ -910,6 +949,7 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
     if (std.mem.eql(u8, method, "shutdown")) {
         // Nothing is answered after a shutdown: what is still asked is cancelled.
         try self.settle(a, .request_cancelled);
+        try self.endTest(a, "the server was shut down");
         self.linting.clearRetainingCapacity();
         self.state = .shut_down;
         return self.reply(a, id, @as(?u8, null));
@@ -936,8 +976,12 @@ fn next(self: *Server, a: std.mem.Allocator) !void {
         try self.takeConfiguration(a, folder, result);
     };
     try self.refresh(a);
-    if (self.waiting.items.len == 0) return self.nextLint();
-    var pending = self.waiting.orderedRemove(0);
+    var pending = while (self.waiting.items.len != 0) {
+        var first = self.waiting.orderedRemove(0);
+        if (first.query != .execute_command) break first;
+        defer first.deinit(self.gpa);
+        try self.execute(a, first);
+    } else return self.nextLint();
     self.tickets += 1;
     const task = self.startAnswer(pending) catch |err| {
         defer pending.deinit(self.gpa);
@@ -1014,7 +1058,7 @@ fn compose(self: *Server, pending: Pending) Answer {
     const a = arena.allocator();
     switch (pending.query) {
         // Asked at every key, of one document.
-        .signature_help, .semantic_tokens, .inlay_hint, .document_highlight, .folding_range, .selection_range, .code_action => try self.workspace.beginDocument(),
+        .signature_help, .semantic_tokens, .inlay_hint, .document_highlight, .folding_range, .selection_range, .code_lens, .code_action => try self.workspace.beginDocument(),
         else => try self.workspace.begin(),
     }
     switch (pending.query) {
@@ -1042,6 +1086,9 @@ fn compose(self: *Server, pending: Pending) Answer {
         .type_definition => return self.told(a, pending, protocol.TextDocumentPositionParams, "the params are no text document position", typeDefinition),
         .document_highlight => return self.told(a, pending, protocol.TextDocumentPositionParams, "the params are no text document position", documentHighlight),
         .selection_range => return self.told(a, pending, protocol.SelectionRangeParams, "the params are no selection range params", selectionRanges),
+        .code_lens => return self.told(a, pending, protocol.DocumentSymbolParams, "the params name no document", codeLenses),
+        // Taken as its turn comes (`next`): it holds no workspace.
+        .execute_command => aegis.assert.never("a command is executed by the dispatcher"),
         .folding_range => return self.told(a, pending, protocol.DocumentSymbolParams, "the params name no document", foldingRanges),
     }
 }
@@ -1117,6 +1164,7 @@ fn cancel(self: *Server, a: std.mem.Allocator, id: []const u8) !void {
         defer gone.deinit(self.gpa);
         return self.deliver(a, gone.id, error.Canceled, .request_cancelled);
     };
+    if (self.testing_now) |ran| if (std.mem.eql(u8, ran.id, id)) return self.endTest(a, "the request was cancelled");
     const running = self.running orelse return;
     if (std.mem.eql(u8, running.pending.id, id)) try self.stop(a, .request_cancelled);
 }
@@ -1753,6 +1801,132 @@ fn selectionRanges(self: *Server, a: std.mem.Allocator, given: protocol.Selectio
         to.* = .{ .range = lines.range(spans[0].start, spans[0].end), .parent = parent };
     }
     return out;
+}
+
+/// The document's tests, each with the command that runs it, where a build says how they are built.
+fn codeLenses(self: *Server, a: std.mem.Allocator, given: protocol.DocumentSymbolParams) ![]const protocol.CodeLens {
+    const id, _ = try self.textOf(a, given.textDocument.uri) orelse return &.{};
+    const folder = self.folderOf(self.workspace.path(id)) orelse return &.{};
+    if (!folder.scripted) return &.{};
+    const tree = &self.workspace.current(id).?.parse.tree;
+    const lines = try self.workspace.linesOf(id, self.encoding);
+    const tests = try testing.of(a, tree);
+    const out = try a.alloc(protocol.CodeLens, tests.len);
+    for (out, tests) |*lens, each| {
+        const start = tree.tokenStart(each.token);
+        const arguments = try a.dupe(protocol.RunTest, &.{.{ .uri = given.textDocument.uri, .@"test" = each.name }});
+        lens.* = .{
+            .range = lines.range(start, start + @as(u32, @intCast(tree.tokenSlice(each.token).len))), // safe: `test`
+            .command = .{ .title = "Run test", .arguments = arguments },
+        };
+    }
+    return out;
+}
+
+/// `workspace/executeCommand`: starts the test asked for, ending one still running, or says why not.
+/// Its reply comes once the test ends (`testEnded`).
+fn execute(self: *Server, a: std.mem.Allocator, pending: Pending) !void {
+    const id: strand.json.Raw = .{ .bytes = pending.id };
+    const given = protocol.read(protocol.ExecuteCommandParams, a, pending.params) catch
+        return self.fail(a, id, .invalid_params, "the params name no command");
+    if (!std.mem.eql(u8, given.command, protocol.run_test))
+        return self.fail(a, id, .invalid_params, try a.print("comlink has no command {s}", .{given.command}));
+    if (given.arguments.len != 1) return self.fail(a, id, .invalid_params, "the command takes one argument");
+    const wanted_test = protocol.read(protocol.RunTest, a, given.arguments[0].bytes) catch
+        return self.fail(a, id, .invalid_params, "the command's argument names no test");
+    const file = try self.document(a, wanted_test.uri) orelse return self.fail(a, id, .request_failed, "the document is no file, so no build has its tests");
+    const folder = self.folderOf(self.workspace.path(file)) orelse
+        return self.fail(a, id, .request_failed, "the file is in no folder open, so no build says how its tests are built");
+    if (!folder.scripted) return self.fail(a, id, .request_failed, "the folder has no build.zig, so nothing says how its tests are built");
+    const record = self.workspace.record(file);
+    if (record.version != null and record.edited)
+        return self.fail(a, id, .request_failed, "the document has edits that are not saved, and the build would run the test without them: save it first");
+    const argv = self.buildCommand(a, folder.open.root) catch |err| switch (err) {
+        error.OutOfMemory, error.Canceled => |halt| return halt,
+        else => return self.fail(a, id, .request_failed, try a.print("the package's manifest cannot be read ({t})", .{err})),
+    };
+    try self.endTest(a, "another test was asked for");
+    const ran = try self.gpa.create(TestRun);
+    errdefer self.gpa.destroy(ran);
+    ran.arena = .init(self.gpa);
+    errdefer ran.arena.deinit();
+    const kept = ran.arena.allocator();
+    const root = try kept.dupe(u8, folder.open.root);
+    self.tickets += 1;
+    ran.ticket = self.tickets;
+    ran.id = try kept.dupe(u8, pending.id);
+    ran.asked = .{
+        // Its strings are the options' and literals (`compiling.command`).
+        .argv = try kept.dupe([]const u8, argv),
+        .root = root,
+        .cache = try sessionCache(kept, root),
+        .file = try kept.dupe(u8, self.workspace.path(file)),
+        .name = try kept.dupe(u8, wanted_test.@"test"),
+    };
+    ran.task = try self.io.concurrent(runTest, .{ self, ran });
+    self.testing_now = ran;
+}
+
+/// The test's task: its build and its run, then word to the dispatcher.
+fn runTest(self: *Server, ran: *TestRun) anyerror!testing.Outcome {
+    const outcome = testing.run(self.gpa, ran.arena.allocator(), self.io, ran.asked);
+    if (outcome) |_| {} else |err| if (err == error.Canceled) return outcome;
+    self.events.putOne(self.io, .{ .tested = ran.ticket }) catch |err| switch (err) {
+        // Its canceller takes the outcome from the task.
+        error.Canceled, error.Closed => {},
+    };
+    return outcome;
+}
+
+/// Tells what came of the test: that it passed, was skipped or failed in a message the editor shows,
+/// all a failed one wrote in its log, and why it did not run as the request's error.
+fn testEnded(self: *Server, a: std.mem.Allocator, ran: *const TestRun, given: anyerror!testing.Outcome) !void {
+    const id: strand.json.Raw = .{ .bytes = ran.id };
+    const outcome = given catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return self.fail(a, id, .request_failed, try a.print("{s} was not run: {t}", .{ ran.asked.name, err })),
+    };
+    switch (outcome) {
+        .refused => |why| return self.fail(a, id, .request_failed, try a.print("{s} was not run: {s}", .{ ran.asked.name, why })),
+        .passed => try self.notify(a, "window/showMessage", protocol.MessageParams{ .type = 3, .message = try a.print("{s} passed", .{ran.asked.name}) }),
+        .skipped => try self.notify(a, "window/showMessage", protocol.MessageParams{ .type = 3, .message = try a.print("{s} was skipped", .{ran.asked.name}) }),
+        .failed => |failed| {
+            const said = try a.print("{s} {s}", .{ ran.asked.name, failed.why });
+            if (failed.wrote.len != 0) try self.notify(a, "window/logMessage", protocol.MessageParams{ .type = 1, .message = try a.print("{s}\n{s}", .{ said, failed.wrote }) });
+            try self.notify(a, "window/showMessage", protocol.MessageParams{ .type = 1, .message = std.mem.trimEnd(u8, try a.print("{s}\n{s}", .{ said, firstLines(failed.wrote) }), "\n") });
+        },
+    }
+    return self.reply(a, id, @as(?u8, null));
+}
+
+/// The first lines of what a test wrote, as many as a message shows.
+fn firstLines(wrote: []const u8) []const u8 {
+    var end: usize = 0;
+    var lines = std.mem.splitScalar(u8, wrote, '\n');
+    for (0..8) |_| {
+        const line = lines.next() orelse break;
+        // Past what a message shows, a line is left to the log.
+        if (end + line.len > 1024) break;
+        end = @min(wrote.len, end + line.len + 1);
+    }
+    return std.mem.trimEnd(u8, wrote[0..end], "\n");
+}
+
+/// Ends the test running, if one is, with its build and its program, and answers its request with why.
+fn endTest(self: *Server, a: std.mem.Allocator, why: []const u8) !void {
+    const ran = self.testing_now orelse return;
+    self.testing_now = null;
+    defer self.freeTest(ran);
+    const id: strand.json.Raw = .{ .bytes = ran.id };
+    if (ran.task.cancel(self.io)) |outcome| return self.testEnded(a, ran, outcome) else |err| {
+        log.debug("a test was ended: {t}", .{err});
+        return self.fail(a, id, .request_cancelled, why);
+    }
+}
+
+fn freeTest(self: *Server, ran: *TestRun) void {
+    ran.arena.deinit();
+    self.gpa.destroy(ran);
 }
 
 fn hover(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !?protocol.Hover {
@@ -3242,4 +3416,64 @@ test "each folder open has its own build and types, and one closed takes back wh
     _ = try server.step(a, .{ .compile = .{ .folder = number, .update = try madeBuild(1, "", "", &.{}) } });
     try harness.expect(&.{});
     try std.testing.expectEqual(outer, server.folderOf("/w/in/a.zig").?);
+}
+
+test "each test has a command over it that runs it, or the sentence that says why it does not" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const server = &harness.server;
+    const a = harness.arena.allocator();
+    server.options.zig = "/no/such/zig";
+    server.client = .of(try protocol.read(protocol.ClientCapabilities, a, "{\"textDocument\":{\"codeLens\":{}},\"workspace\":{\"executeCommand\":{}}}"));
+    try std.testing.expect(server.client.offered(.@"utf-8").codeLensProvider != null);
+    try std.testing.expectEqualStrings("comlink.runTest", server.client.offered(.@"utf-8").executeCommandProvider.?.commands[0]);
+    // An editor that would not send the command back is shown none.
+    const shows: Client = .of(try protocol.read(protocol.ClientCapabilities, a, "{\"textDocument\":{\"codeLens\":{}}}"));
+    try std.testing.expect(shows.offered(.@"utf-8").codeLensProvider == null and shows.offered(.@"utf-8").executeCommandProvider == null);
+
+    const lens = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/codeLens\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/t.zig\"}}}";
+    const run_it = "\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"comlink.runTest\",\"arguments\":[{\"uri\":\"file:///w/t.zig\",\"test\":\"test.x\"}]}}";
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/t.zig\",\"languageId\":\"zig\",\"version\":1,\"text\":\"const a = 1;\\n\\ntest \\\"x\\\" {}\\n\"}}}");
+    // Its file on disk holds the same.
+    server.workspace.record((try server.workspace.find("/w/t.zig")).?).edited = false;
+    harness.out.clearRetainingCapacity();
+    try harness.send("{\"jsonrpc\":\"2.0\",\"id\":1," ++ run_it);
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32803,\"message\":\"the file is in no folder open,*"});
+    const folder = try harness.folder();
+    try harness.send(lens);
+    try harness.take();
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[]}"});
+    folder.scripted = true;
+    try harness.send(lens);
+    try harness.take();
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"range\":{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":2,\"character\":4}},\"command\":{\"title\":\"Run test\",\"command\":\"comlink.runTest\",\"arguments\":[{\"uri\":\"file:///w/t.zig\",\"test\":\"test.x\"}]}}]}"});
+
+    // Asked for: its reply comes as its task ends, here for want of a build to run.
+    try harness.send("{\"jsonrpc\":\"2.0\",\"id\":2," ++ run_it);
+    while (server.testing_now != null) try harness.take();
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32803,\"message\":\"test.x was not run: *"});
+    // Cancelled, it is answered at once, and what its task said is of a test that is gone.
+    try harness.send("{\"jsonrpc\":\"2.0\",\"id\":3," ++ run_it);
+    try harness.cancel("3");
+    try std.testing.expectEqual(null, server.testing_now);
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":*"});
+
+    try harness.send("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"rm\"}}");
+    try harness.send("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/executeCommand\",\"params\":{\"command\":\"comlink.runTest\"}}");
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/t.zig\",\"version\":2},\"contentChanges\":[{\"text\":\"test \\\"x\\\" {}\\n\"}]}}");
+    try harness.send("{\"jsonrpc\":\"2.0\",\"id\":6," ++ run_it);
+    try harness.expect(&.{
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32602,\"message\":\"comlink has no command rm\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32602,*",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",*",
+        "{\"jsonrpc\":\"2.0\",\"id\":6,\"error\":{\"code\":-32803,\"message\":\"the document has edits that are not saved*",
+    });
+}
+
+test "what a failed test wrote is shown by its first lines" {
+    try std.testing.expectEqualStrings("a\nb", firstLines("a\nb\n"));
+    try std.testing.expectEqualStrings("", firstLines(""));
+    try std.testing.expectEqualStrings("1\n2\n3\n4\n5\n6\n7\n8", firstLines("1\n2\n3\n4\n5\n6\n7\n8\n9"));
+    try std.testing.expectEqualStrings("a", firstLines(&("a\n".* ++ @as([2000]u8, @splat('b')))));
 }

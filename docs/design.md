@@ -31,6 +31,7 @@ own.
 | builtins, keywords, primitive types and snippets in completion; hover and signature help of a builtin | The language's own words | the tokenizer's keywords, the compiler's primitive names, and the builtins of the `doc/langref.html` beside the library of the Zig the project uses (`src/words.zig`) |
 | `textDocument/codeAction`, quick fixes and sorted imports | A name never used or never changed, a discard of a used one, a name declared nowhere; the imports in order | AstGen's errors of the document's own text and its tree (`src/fixes.zig`, `src/importing.zig`); for a missing import the build's modules and the package's files, listed when such a name is asked about |
 | `workspace/didChangeWorkspaceFolders` | A folder opened is read and compiled, one closed takes back what its compile said | each folder's own build (`Server.Folder`) |
+| `textDocument/codeLens`, `workspace/executeCommand` | A document's tests, each with a command that runs it | the document's syntax for the tests; the package's build for the run (`testing`) |
 | `$/cancelRequest` | The request's task is cancelled | `std.Io` cancellation |
 
 ## Data layout
@@ -330,6 +331,15 @@ answered with the types of the innermost folder it is in, so two folders that co
 theirs; a use is looked for in all of them, and a declaration in any of them may be renamed. A save
 builds the folder the file is in, and another that depends on it once a question there finds the
 file changed. A folder's tasks name it by a number, so word from one closed since is dropped.
+
+**Running a test** (`testing`). A test's place and name are the document's syntax. Its run is the
+package's own build: in the session's cache and for this machine, it makes the one test program whose
+root file is nearest the document, and that program is asked over Zig's test protocol for the test by
+the compiler's name of it, so no other test runs, no filter is guessed and no step but that compile and what it reads is
+made. The program runs where the build runs it and with the environment it gives. One the build hands
+arguments or an input, or runs with a runner that does not speak the protocol, is not run, and the
+answer says so. The build reads files, so a document with edits not saved is refused rather than its
+older text tested. One test runs at a time: another asked for, or a cancel, ends it with its build.
 
 ## Whole packages
 

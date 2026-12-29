@@ -81,6 +81,7 @@ pub const ClientCapabilities = struct {
         completion: ?struct { completionItem: ?struct { snippetSupport: bool = false } = null } = null,
         foldingRange: ?struct { rangeLimit: ?u32 = null, lineFoldingOnly: bool = false } = null,
         selectionRange: ?struct {} = null,
+        codeLens: ?struct {} = null,
         codeAction: ?struct { codeActionLiteralSupport: ?strand.json.Raw = null, disabledSupport: bool = false } = null,
     } = null,
     workspace: ?struct {
@@ -88,6 +89,7 @@ pub const ClientCapabilities = struct {
         inlayHint: ?struct { refreshSupport: bool = false } = null,
         workspaceEdit: ?struct { documentChanges: bool = false } = null,
         workspaceFolders: bool = false,
+        executeCommand: ?struct {} = null,
     } = null,
 
     /// Whether a member that is a bool or an object says the editor takes what it names.
@@ -138,6 +140,8 @@ pub const ServerCapabilities = struct {
     workspace: ?WorkspaceOptions = null,
     foldingRangeProvider: ?bool = null,
     selectionRangeProvider: ?bool = null,
+    codeLensProvider: ?struct { resolveProvider: bool = false } = null,
+    executeCommandProvider: ?struct { commands: []const []const u8 } = null,
     pub const strand = .{ .fields = .{
         .signatureHelpProvider = .{ .omit = .null_value },
         .semanticTokensProvider = .{ .omit = .null_value },
@@ -147,6 +151,8 @@ pub const ServerCapabilities = struct {
         .workspace = .{ .omit = .null_value },
         .foldingRangeProvider = .{ .omit = .null_value },
         .selectionRangeProvider = .{ .omit = .null_value },
+        .codeLensProvider = .{ .omit = .null_value },
+        .executeCommandProvider = .{ .omit = .null_value },
     } };
 };
 
@@ -364,6 +370,25 @@ pub const SelectionRange = struct {
     pub const strand = .{ .fields = .{ .parent = .{ .omit = .null_value } } };
 };
 
+/// The command that runs one test: comlink's own, its one argument a `RunTest`.
+pub const run_test = "comlink.runTest";
+
+/// The test a `run_test` names: the document it is in, and its name there (`testing.Test`).
+pub const RunTest = struct { uri: []const u8, @"test": []const u8 };
+
+/// A command shown over a line of the document (`textDocument/codeLens`): here always `run_test`.
+pub const CodeLens = struct {
+    range: Range,
+    command: struct { title: []const u8, command: []const u8 = run_test, arguments: []const RunTest },
+};
+
+/// `workspace/executeCommand`'s params: a command comlink announced, and what it takes.
+pub const ExecuteCommandParams = struct { command: []const u8, arguments: []const strand.json.Raw = &.{} };
+
+/// What an editor shows its user (`window/showMessage`) or keeps in its log (`window/logMessage`), its
+/// type LSP's MessageType: 1 an error, 3 information.
+pub const MessageParams = struct { type: u8, message: []const u8 };
+
 /// `textDocument/formatting`'s params: the editor's options are not read, as `zig fmt` has none.
 pub const DocumentFormattingParams = struct { textDocument: TextDocumentIdentifier };
 
@@ -497,7 +522,7 @@ pub const PublishDiagnosticsParams = struct {
 };
 
 /// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
-const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, ServerCapabilities, SignatureHelp, SignatureInformation, SemanticTokens, InlayHint, DocumentHighlight, FoldingRange, SelectionRange, Failure };
+const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, ServerCapabilities, SignatureHelp, SignatureInformation, SemanticTokens, InlayHint, DocumentHighlight, FoldingRange, SelectionRange, CodeLens, MessageParams, Failure };
 
 /// `bytes`, a message's body or a value in one, as a `T`, its strings in `bytes` or on `a`. A member
 /// comlink does not read is passed over. A byte or an escape that is no Unicode is read as U+FFFD:

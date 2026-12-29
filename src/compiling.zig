@@ -19,6 +19,7 @@ const seam = @import("input.zig");
 const Workspace = @import("Workspace.zig");
 const Parse = Workspace.Parse;
 const C = building.Configuration;
+const Directory = building.Directory;
 const log = std.log.scoped(.comlink);
 /// A build's time and its binaries' reading, as logged.
 const Elapsed = aegis.units.Duration(.nanosecond, i96);
@@ -232,7 +233,7 @@ const Session = struct {
         const tries: []const bool = if (on_typed_target or !s.targeted) both[1..] else &both;
         const directory: Directory = .{ .spelled = s.options.root, .real = try building.realPath(a, s.io, s.options.root) };
         for (tries, 1..) |targeted, count| {
-            var asked: building.Build = undefined;
+            var asked: building.Program = undefined;
             try asked.start(s.gpa, s.io, .{ .argv = try s.command(a, targeted), .root = s.options.root, .cache = s.options.cache, .environ = s.options.environ });
             defer asked.end();
             switch (try asked.configuration(a)) {
@@ -269,7 +270,7 @@ const Session = struct {
 
     /// Has the configured build make the compiles `chosen` picks, and reads the errors and the
     /// binaries they give.
-    fn compile(s: *Session, a: std.mem.Allocator, asked: *building.Build, c: *const C, directory: Directory) !Built {
+    fn compile(s: *Session, a: std.mem.Allocator, asked: *building.Program, c: *const C, directory: Directory) !Built {
         const began: std.Io.Timestamp = .now(s.io, .awake);
         const compiles = try chosen(a, c, directory);
         const steps = try a.alloc(building.StepIndex, compiles.len);
@@ -403,9 +404,6 @@ fn binaries(a: std.mem.Allocator, compiles: []const Compile, ended: []const buil
 /// (`-fno-emit-bin` does not: such a step gives errors and no types).
 const Compile = struct { step: building.StepIndex, binary: ?C.GeneratedFileIndex };
 
-/// The package's directory, as the session spells it and as the system does.
-const Directory = struct { spelled: []const u8, real: []const u8 };
-
 /// The steps a user's builds start from by custom, whose compiles are the package's: the one plain
 /// `zig build` makes is `Configuration.default_step`.
 const entrances = [_][]const u8{ "check", "test" };
@@ -466,14 +464,7 @@ fn suited(c: *const C, module: C.Module, emitted: bool) u8 {
 /// no copy of a dependency there (`zig-pkg`) or a file of a cache. Null for any other, and for one
 /// the build generates.
 fn ownSource(a: std.mem.Allocator, c: *const C, index: C.LazyPath.OptionalIndex, directory: Directory) std.mem.Allocator.Error!?[]const u8 {
-    const path = switch ((index.unwrap() orelse return null).get(c)) {
-        .source_path => |source| if (source.owner.get(c)) |package|
-            try std.Io.Dir.path.resolveAlloc(a, &.{ directory.spelled, package.root_path.slice(c), source.sub_path.slice(c) })
-        else
-            try std.Io.Dir.path.resolveAlloc(a, &.{ directory.spelled, source.sub_path.slice(c) }),
-        .relative => |relative| if (relative.flags.base == .cwd) try std.Io.Dir.path.resolveAlloc(a, &.{ directory.spelled, relative.sub_path.slice(c) }) else return null,
-        .generated => return null,
-    };
+    const path = try building.sourcePath(a, c, index.unwrap() orelse return null, directory) orelse return null;
     return if (packaged(directory, path)) path else null;
 }
 
