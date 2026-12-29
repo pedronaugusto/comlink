@@ -49,11 +49,13 @@ pub fn missing(workspace: *Workspace, a: std.mem.Allocator, id: Workspace.FileId
     const whole = written.items.len;
     var files = workspace.paths.valueIterator();
     while (files.next()) |each| {
-        try workspace.io.checkCancel();
+        if (!std.mem.eql(u8, std.Io.Dir.path.stem(workspace.path(each.*)), name)) continue;
         const spelling = try importable(workspace, a, id, each.*) orelse continue;
-        if (std.mem.eql(u8, std.Io.Dir.path.stem(workspace.path(each.*)), name) and std.mem.endsWith(u8, spelling, ".zig"))
-            try written.append(a, try a.print("@import(\"{s}\")", .{spelling}));
-        if (declares(workspace, each.*, name)) try written.append(a, try a.print("@import(\"{s}\").{s}", .{ spelling, spelled }));
+        if (std.mem.endsWith(u8, spelling, ".zig")) try written.append(a, try a.print("@import(\"{s}\")", .{spelling}));
+    }
+    for (try declaring(workspace, a, name)) |each| {
+        const spelling = try importable(workspace, a, id, each) orelse continue;
+        try written.append(a, try a.print("@import(\"{s}\").{s}", .{ spelling, spelled }));
     }
     std.mem.sort([]const u8, written.items[whole..], {}, struct {
         fn less(_: void, left: []const u8, right: []const u8) bool {
@@ -108,24 +110,37 @@ fn relative(a: std.mem.Allocator, directory: []const u8, path: []const u8) std.m
 
 const separators = if (std.Io.Dir.path.sep == '\\') "\\/" else "/";
 
-/// Whether the file declares `name` publicly, at its top.
-fn declares(workspace: *Workspace, id: Workspace.FileId, name: []const u8) bool {
-    const generation = workspace.current(id) orelse return false;
-    const tree = &generation.parse.tree;
-    if (tree.mode != .zig or tree.errors.len != 0) return false;
-    // The index says at once that most files do not spell it.
-    for (workspace.spotsOf(name)) |spot| {
-        if (!std.mem.eql(u8, workspace.names.get(spot.path), workspace.path(id))) continue;
-        for (tree.rootDecls()) |node| {
-            var buffer: [1]Ast.Node.Index = undefined;
-            const visible, const token = if (tree.fullVarDecl(node)) |declared|
-                .{ declared.visib_token != null, declared.ast.mut_token + 1 }
-            else if (tree.fullFnProto(&buffer, node)) |declared|
-                .{ declared.visib_token != null, declared.name_token orelse continue }
-            else
-                continue;
-            if (visible and token == spot.token) return true;
-        }
+/// The files that declare `name` publicly, at their top. The index gives the files that spell it, and
+/// each is read once.
+fn declaring(workspace: *Workspace, a: std.mem.Allocator, name: []const u8) (std.mem.Allocator.Error || std.Io.Cancelable)![]const Workspace.FileId {
+    var spelling: std.array_hash_map.Auto(Workspace.FileId, void) = .empty;
+    for (workspace.spotsOf(name)) |spot| try spelling.put(a, workspace.paths.get(spot.path) orelse continue, {});
+    var out: std.ArrayList(Workspace.FileId) = .empty;
+    for (spelling.keys()) |id| {
+        try workspace.io.checkCancel();
+        const generation = workspace.current(id) orelse continue;
+        const tree = &generation.parse.tree;
+        if (tree.mode == .zig and tree.errors.len == 0 and try declares(a, tree, name)) try out.append(a, id);
+    }
+    return out.items;
+}
+
+/// Whether `tree`'s file declares `name` publicly, at its top.
+fn declares(a: std.mem.Allocator, tree: *const Ast, name: []const u8) std.mem.Allocator.Error!bool {
+    for (tree.rootDecls()) |node| {
+        var buffer: [1]Ast.Node.Index = undefined;
+        const visible, const token = if (tree.fullVarDecl(node)) |variable|
+            .{ variable.visib_token != null, variable.ast.mut_token + 1 }
+        else if (tree.fullFnProto(&buffer, node)) |function|
+            .{ function.visib_token != null, function.name_token orelse continue }
+        else
+            continue;
+        if (!visible) continue;
+        const declared = Workspace.identifierText(a, tree.tokenSlice(token)) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidIdentifier => continue, // It names nothing.
+        };
+        if (std.mem.eql(u8, declared, name)) return true;
     }
     return false;
 }
