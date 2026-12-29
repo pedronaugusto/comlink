@@ -125,11 +125,12 @@ const Names = struct {
             return class;
         }
         const tree = names.reading.tree();
-        const place = names.places.get(token) orelse return null; // A label, or `_`.
         const spelling = tree.tokenSlice(token);
-        if (place == .bound and tree.nodeTag(place.bound) == .identifier and std.zig.primitives.isPrimitive(spelling)) {
-            return if (Workspace.primitiveType(spelling)) .{ .kind = .type, .modifiers = .{ .defaultLibrary = true } } else .{ .kind = .keyword };
-        }
+        // A label, `_`, or a value of the language's (`true`), which the model keeps no name of.
+        const place = names.places.get(token) orelse
+            return if (std.zig.primitives.isPrimitive(spelling) and !Workspace.primitiveType(spelling)) .{ .kind = .keyword } else null;
+        if (place == .bound and tree.nodeTag(place.bound) == .identifier and Workspace.primitiveType(spelling))
+            return .{ .kind = .type, .modifiers = .{ .defaultLibrary = true } };
         const name = try Workspace.identifierText(names.a, spelling);
         return switch (try Workspace.namedAt(&names.reading.types, names.reading.here, tree, place, name)) {
             .decl => |decl| try names.of(decl),
