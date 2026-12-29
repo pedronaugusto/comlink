@@ -17,6 +17,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Signature help: what the call at the cursor takes, and which parameter the argument there is.
 - Semantic tokens: each name by what the declaration it names is.
 - Inlay hints: the type of a value that writes none, and the parameter each argument is for.
+- Go to type definition.
 
 ### Changed
 

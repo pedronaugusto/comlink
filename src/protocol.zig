@@ -75,6 +75,7 @@ pub const ClientCapabilities = struct {
             augmentsSyntaxTokens: bool = false,
         } = null,
         inlayHint: ?struct {} = null,
+        typeDefinition: ?struct {} = null,
     } = null,
     workspace: ?struct {
         semanticTokens: ?struct { refreshSupport: bool = false } = null,
@@ -118,10 +119,12 @@ pub const ServerCapabilities = struct {
     signatureHelpProvider: ?SignatureHelpOptions = null,
     semanticTokensProvider: ?SemanticTokensOptions = null,
     inlayHintProvider: ?bool = null,
+    typeDefinitionProvider: ?bool = null,
     pub const strand = .{ .fields = .{
         .signatureHelpProvider = .{ .omit = .null_value },
         .semanticTokensProvider = .{ .omit = .null_value },
         .inlayHintProvider = .{ .omit = .null_value },
+        .typeDefinitionProvider = .{ .omit = .null_value },
     } };
 };
 

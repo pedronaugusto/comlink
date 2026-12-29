@@ -1299,27 +1299,16 @@ pub const Hover = struct { start: u32, end: u32, text: []const u8, written: bool
 /// What the name at byte `at` of `id` is: the declaration it names, and the type the compiled
 /// roots give it (else the one the source writes, said so).
 pub fn hover(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (ViewError || glint.Typed.Error)!?Hover {
-    var projected = try self.view(&.{id});
-    defer projected.deinit(self.gpa);
-    const project = &projected.project;
-    const here = projected.idOf(id).?;
-    const source = project.at(here);
-    const tree = &source.file.tree;
+    var reading: Reading = undefined;
+    try self.readDocument(&reading, a, id);
+    defer reading.end();
+    const tree = reading.tree();
     const token = tokenAt(tree, at) orelse return null;
-    if (tree.tokens.items(.tag)[token] != .identifier) return null;
     const span = tokenSpan(tree, token);
-    var types = self.reader(&projected, a);
-    defer types.deinit();
+    const types = &reading.types;
+    const project = types.project;
     const before = types.written_reads;
-    const decl: glint.binding.Decl = found: {
-        for (source.model.declarations, 0..) |declaration, index| if (declaration.token == token)
-            break :found .{ .file = here, .index = @fromBackingInt(@intCast(index)) };
-        const place = try placeOf(a, tree, &source.model, token) orelse return null;
-        switch (try namedAt(&types, here, tree, place, try identifierText(a, tree.tokenSlice(token)))) {
-            .decl => |each| break :found each,
-            else => return null,
-        }
-    };
+    const decl = try declarationAt(a, &reading, token) orelse return null;
     const value = try types.declaration(decl);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(a, "```zig\n");
@@ -1332,6 +1321,20 @@ pub fn hover(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (Vie
     };
     if (try docComment(a, project, decl)) |doc| for ([_][]const u8{ "\n\n", doc }) |part| try out.appendSlice(a, part);
     return .{ .start = span[0], .end = span[1], .text = out.items, .written = types.written_reads != before };
+}
+
+/// The declaration the identifier `token` of the document names, or is the name of; null for one
+/// nothing says, and for any other token.
+pub fn declarationAt(a: std.mem.Allocator, reading: *Reading, token: std.zig.Ast.TokenIndex) glint.Typed.Error!?glint.binding.Decl {
+    const tree = reading.tree();
+    if (tree.tokenTag(token) != .identifier) return null;
+    for (reading.model().declarations, 0..) |declared, index| if (declared.token == token)
+        return .{ .file = reading.here, .index = @fromBackingInt(@intCast(index)) }; // safe: declarations are counted in u32
+    const place = try placeOf(a, tree, reading.model(), token) orelse return null;
+    return switch (try namedAt(&reading.types, reading.here, tree, place, try identifierText(a, tree.tokenSlice(token)))) {
+        .decl => |decl| decl,
+        .none, .unknown => null,
+    };
 }
 
 /// The first line of `decl`'s source, and `…` where it goes on; a parameter's or a capture's is

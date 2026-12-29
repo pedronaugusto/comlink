@@ -19,6 +19,7 @@ const compiling = @import("compiling.zig");
 const faults = @import("faults.zig");
 const signature = @import("signature.zig");
 const tokens = @import("tokens.zig");
+const type_definition = @import("type_definition.zig");
 const hints = @import("hints.zig");
 const seam = @import("input.zig");
 const Policy = glint.Policy;
@@ -67,7 +68,7 @@ pub const Event = union(enum) {
 
 /// A request answered from the workspace by a task, or an open document's lint, which no one
 /// asked and which runs only when no request waits.
-pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, semantic_tokens, inlay_hint, lint };
+pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, semantic_tokens, inlay_hint, type_definition, lint };
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
 /// lint's id and params empty, its document `file`.
@@ -100,6 +101,9 @@ pub const Client = struct {
         /// Whether it asks for them again when told to (`workspace/inlayHint/refresh`).
         refresh: bool,
     } = null,
+
+    /// Go to type definition.
+    type_definition: bool = false,
 
     pub const Colours = struct {
         range: bool = true,
@@ -142,6 +146,7 @@ pub const Client = struct {
             if (colours.range or colours.full) client.colours = colours;
         }
         if (document_features.inlayHint != null) client.hints = .{ .refresh = if (given.workspace) |all| (if (all.inlayHint) |each| each.refreshSupport else false) else false };
+        client.type_definition = document_features.typeDefinition != null;
         return client;
     }
 
@@ -162,6 +167,7 @@ pub const Client = struct {
                 .full = colours.full,
             } else null,
             .inlayHintProvider = if (client.hints == null) null else true,
+            .typeDefinitionProvider = if (client.type_definition) true else null,
         };
     }
 };
@@ -718,6 +724,8 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .semantic_tokens
     else if (std.mem.eql(u8, method, "textDocument/inlayHint"))
         .inlay_hint
+    else if (std.mem.eql(u8, method, "textDocument/typeDefinition"))
+        .type_definition
     else
         return self.fail(a, id, .method_not_found, method);
     {
@@ -931,6 +939,11 @@ fn compose(self: *Server, pending: Pending) Answer {
             const given = protocol.read(protocol.InlayHintParams, a, pending.params) catch
                 return self.encode(failure(id, .invalid_params, "the params are no inlay hint params"));
             return self.answered(a, id, self.inlayHints(a, given));
+        },
+        .type_definition => {
+            const given = protocol.read(protocol.TextDocumentPositionParams, a, pending.params) catch
+                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
+            return self.answered(a, id, self.typeDefinition(a, given));
         },
     }
 }
@@ -1552,6 +1565,15 @@ fn definition(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentP
     const at = position.offset(text, given.position, self.encoding);
     const found = try self.workspace.definition(a, id, at) orelse return null;
     return try self.location(a, found);
+}
+
+/// Where the types of the name at the position are declared.
+fn typeDefinition(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) ![]const protocol.Location {
+    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return &.{};
+    const found = try type_definition.of(&self.workspace, a, id, position.offset(text, given.position, self.encoding));
+    const out = try a.alloc(protocol.Location, found.len);
+    for (out, found) |*to, each| to.* = try self.location(a, each);
+    return out;
 }
 
 fn hover(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !?protocol.Hover {
