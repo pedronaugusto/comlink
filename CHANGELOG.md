@@ -11,6 +11,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 For Zig code that imports the `comlink` module; an editor or Claude Code changes nothing.
 
 - `hook.isZigTree` returns `std.Io.Cancelable!bool`, where it returned a `bool`: write `try` before it.
+- `Watch.serve` returns `error.Canceled` once it is canceled, where it returned as if its session had
+  ended. `Watch.held` has a member more, private to the watcher.
 
 ### Added
 
@@ -48,6 +50,10 @@ For Zig code that imports the `comlink` module; an editor or Claude Code changes
 
 - `hook.run` and `hook.isZigTree` return `error.Canceled` when they are canceled while they look for a
   Zig tree.
+- `Watch.serve` ends when it is canceled while it takes an old socket away or waits for a hook's
+  question, and takes its files away then too.
+- A session's watcher that hears of no new files any more, as its events ended, looks through the
+  trees at each question, so the new `.zig` files a Bash command makes are checked all the same.
 
 ## [0.4.0] - 2026-12-27
 

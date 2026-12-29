@@ -75,4 +75,5 @@ test {
     _ = @import("format_test.zig");
     _ = @import("whole_test.zig");
     _ = @import("plugin_test.zig");
+    _ = @import("Watch_test.zig");
 }

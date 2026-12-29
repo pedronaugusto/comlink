@@ -154,6 +154,9 @@ const Held = struct {
     joining: std.ArrayList([]const u8) = .empty,
     /// The system's events overflowed: the next question walks the tree again for new files.
     rescan: bool = false,
+    /// The poll ended before the watcher did: no event tells of a new file any more, so each
+    /// question walks the trees again for them.
+    unheard: bool = false,
     /// The tree has more `.zig` files than `max_files`; `told` once said.
     capped: bool = false,
     told: bool = false,
@@ -208,8 +211,8 @@ const Held = struct {
             else => return,
         };
         var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        // glint-ignore: Z026 -- a path past the system's longest is no file to check
-        const path = std.mem.print(&buffer, "{s}/{s}", .{ std.mem.trimEnd(u8, in, "/"), std.Io.Dir.path.basename(given) }) catch return;
+        const path = std.mem.print(&buffer, "{s}/{s}", .{ std.mem.trimEnd(u8, in, "/"), std.Io.Dir.path.basename(given) }) catch |err|
+            return log.warn("{s} is not watched: {t}", .{ given, err });
         if (skipped((h.rootOf(path) orelse return).real, path)) return;
         const now: Stamp = if (std.Io.Dir.cwd().statFile(io, path, .{})) |stat| .of(stat) else |err| switch (err) {
             error.Canceled => return error.Canceled,
@@ -249,8 +252,10 @@ const Held = struct {
                     else => log.warn("{s}/{s} is not watched: {t}", .{ root, entry.path, err }),
                 },
                 .file => if (std.mem.endsWith(u8, entry.basename, ".zig")) {
-                    // glint-ignore: Z026 -- a path past the system's longest is no file to check
-                    const path = std.mem.print(&buffer, "{s}/{s}", .{ std.mem.trimEnd(u8, root, "/"), entry.path }) catch continue;
+                    const path = std.mem.print(&buffer, "{s}/{s}", .{ std.mem.trimEnd(u8, root, "/"), entry.path }) catch |err| {
+                        log.warn("{s}/{s} is not watched: {t}", .{ root, entry.path, err });
+                        continue;
+                    };
                     // A file that cannot be looked at now is unstamped: named at the next question.
                     const stamp: ?Stamp = if (!seeding) null else if (entry.dir.statFile(io, entry.basename, .{})) |stat| .of(stat) else |_| null;
                     try h.hold(gpa, path, stamp);
@@ -294,10 +299,7 @@ pub fn poll(w: *Watch, io: std.Io, polling: *const aegis.Atomic(Polling)) !void 
     const timeout: std.Io.Timeout = .{ .duration = .{ .raw = tick.toIoDuration(), .clock = .awake } };
     while (polling.load(.acquire) == .running) {
         try w.addJoined(io);
-        const events = w.watcher.poll(io, timeout) catch |err| {
-            log.warn("the watch stopped: {t}", .{err});
-            return err;
-        };
+        const events = try w.watcher.poll(io, timeout);
         if (events.len == 0) continue;
         var guard = try w.held.acquire(io);
         defer guard.deinit(io);
@@ -307,6 +309,20 @@ pub fn poll(w: *Watch, io: std.Io, polling: *const aegis.Atomic(Polling)) !void 
             else => if (std.mem.endsWith(u8, event.path, ".zig") and !skipped(if (held.rootOf(event.path)) |root| root.real else "", event.path)) try held.hold(w.gpa, event.path, null),
         };
     }
+}
+
+/// The poll as `serve` runs it. Where it ends before the watcher does, the log says why, and the
+/// questions look for new files themselves.
+fn keepPolling(w: *Watch, io: std.Io, polling: *const aegis.Atomic(Polling)) void {
+    w.poll(io, polling) catch |err| switch (err) {
+        error.Canceled => io.recancel(),
+        else => |e| {
+            log.warn("the watch stopped, and each question walks the trees: {t}", .{e});
+            var guard = w.held.acquireUncancelable(io);
+            defer guard.deinit(io);
+            guard.value().unheard = true;
+        },
+    };
 }
 
 /// Has the system watch each root joined since, for the files made in it.
@@ -344,7 +360,7 @@ pub fn answer(w: *Watch, io: std.Io, a: std.mem.Allocator, request: Request) !An
             return .{ .changed = &.{} };
         },
     };
-    if (held.rescan) {
+    if (held.rescan or held.unheard) {
         held.rescan = false;
         for (held.roots.items) |root| held.walk(w.gpa, io, root.real, false) catch |err| switch (err) {
             error.OutOfMemory, error.Canceled => |halt| return halt,
@@ -477,7 +493,8 @@ pub fn ask(io: std.Io, a: std.mem.Allocator, path: []const u8, request: Request)
 
 /// The watcher's life: takes the lock beside the socket at `path` (or leaves, where another
 /// watcher has it), watches `root`, answers each question, and ends when the process `claude`
-/// does. The socket's directory is made where it is missing, and only its user enters it.
+/// does, or with `error.Canceled` once it is canceled. The socket's directory is made where it is
+/// missing, and only its user enters it.
 pub fn serve(gpa: std.mem.Allocator, io: std.Io, path: []const u8, root: []const u8, claude: Pid) !void {
     if (comptime !supported) return error.Unsupported;
     const address = try std.Io.net.UnixAddress.init(path);
@@ -490,24 +507,27 @@ pub fn serve(gpa: std.mem.Allocator, io: std.Io, path: []const u8, root: []const
     };
     defer lock.close(io);
     defer leave(io, path, lock_path);
-    // glint-ignore: Z026 -- a socket left by a watcher that ended, or none
-    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    // A watcher that was killed left its socket.
+    std.Io.Dir.cwd().deleteFile(io, path) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => |e| return e,
+    };
     var server = try address.listen(io, .{});
     defer server.deinit(io);
     var w: Watch = try .init(gpa, io, root, .auto);
     defer w.deinit(io);
     var state: aegis.Atomic(Polling) = .init(.running);
-    var polling = try io.concurrent(poll, .{ &w, io, &state });
+    var polling = try io.concurrent(keepPolling, .{ &w, io, &state });
     defer {
         state.store(.stopped, .release);
-        // glint-ignore: Z026 -- the watcher is ending: a poll's last error changes nothing left
-        polling.await(io) catch {};
+        polling.await(io);
     }
     var watching = try io.concurrent(untilGone, .{ io, claude, path, lock_path });
     defer watching.cancel(io);
     while (true) {
         var stream = server.accept(io) catch |err| switch (err) {
-            error.SocketNotListening, error.Canceled => return,
+            error.SocketNotListening => return,
+            error.Canceled => |e| return e,
             else => |e| {
                 log.warn("a hook's connection was not taken: {t}", .{e});
                 continue;
@@ -516,8 +536,11 @@ pub fn serve(gpa: std.mem.Allocator, io: std.Io, path: []const u8, root: []const
         defer stream.close(io);
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
-        // glint-ignore: Z026 -- a hook that hangs up or asks nothing known gets no answer, and says so itself
-        respond(&w, io, arena.allocator(), stream) catch continue;
+        respond(&w, io, arena.allocator(), stream) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            // The hook has no answer, which it tells its session.
+            else => |e| log.warn("a hook's question was not answered: {t}", .{e}),
+        };
     }
 }
 
@@ -531,30 +554,41 @@ fn own(io: std.Io, path: []const u8) !void {
     try dir.setPermissions(io, .fromMode(0o700));
 }
 
-/// Takes the watcher's files away, the lock's last.
+/// Takes the watcher's files away, the lock's last. A cancel waits until both are.
 fn leave(io: std.Io, path: []const u8, lock_path: []const u8) void {
-    // glint-ignore: Z026 -- the watcher is ending: a file left behind is replaced by the next
-    std.Io.Dir.cwd().deleteFile(io, path) catch {};
-    // glint-ignore: Z026 -- as above
-    std.Io.Dir.cwd().deleteFile(io, lock_path) catch {};
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    for ([_][]const u8{ path, lock_path }) |each| std.Io.Dir.cwd().deleteFile(io, each) catch |err| switch (err) {
+        // The watcher ended before it made it.
+        error.FileNotFound => {},
+        else => |e| log.warn("{s} is left for the next watcher: {t}", .{ each, e }),
+    };
 }
 
+/// Answers the question on `stream`; one no hook writes is left without an answer.
 fn respond(w: *Watch, io: std.Io, a: std.mem.Allocator, stream: std.Io.net.Stream) !void {
     var in_buffer: [512]u8 = undefined;
     var in = input.socket(io, stream, &in_buffer);
-    const request = readRequest(try input.watcher(&in.interface, a, max_request)) orelse return;
+    const asked = input.watcher(&in.interface, a, max_request) catch |err| switch (err) {
+        error.ReadFailed => |e| return aegis.io.ReadEnd.fromStream(&in).settle(e),
+        else => |e| return e,
+    };
+    const request = readRequest(asked) orelse return;
     const reply = try w.answer(io, a, request);
     var out_buffer: [4096]u8 = undefined;
     var out = stream.writer(io, &out_buffer);
-    try write(&out.interface, reply);
-    try out.interface.flush();
+    const end: aegis.io.WriteEnd = .fromStream(&out);
+    write(end.writer(), reply) catch |err| return end.settle(err);
+    end.writer().flush() catch |err| return end.settle(err);
 }
 
 /// Ends the watcher's process once the claude process has ended, its files taken away first:
 /// nothing is left to answer.
 fn untilGone(io: std.Io, claude: Pid, path: []const u8, lock_path: []const u8) void {
-    // glint-ignore: Z026 -- canceled as the watcher ends
-    while (alive(claude)) io.sleep(look.toIoDuration(), .awake) catch return;
+    while (alive(claude)) io.sleep(look.toIoDuration(), .awake) catch |err| switch (err) {
+        // The watcher ends first, and takes its files away itself.
+        error.Canceled => return io.recancel(),
+    };
     leave(io, path, lock_path);
     std.process.exit(0);
 }
@@ -657,6 +691,50 @@ test "a question names the .zig files a command changed, at once, and a drain ta
     try tmp.dir.deleteFile(io, "src/b.zig");
     try std.testing.expectEqual(@as(usize, 0), (try w.answer(io, a, .{ .changes = root })).changed.len);
     try std.testing.expectEqual(@as(usize, 1), w.held.aegis_data.files.count());
+}
+
+test "a new .zig file is named though no event tells of it any more" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var w: Watch = try .init(gpa, io, root, .poll);
+    defer w.deinit(io);
+    w.held.aegis_data.unheard = true;
+    for ([_][]const u8{ "a.zig", "b.zig" }) |new| {
+        try tmp.dir.writeFile(io, .{ .sub_path = new, .data = "const x = 1;\n" });
+        const named = (try w.answer(io, a, .{ .changes = root })).changed;
+        try std.testing.expectEqual(@as(usize, 1), named.len);
+        try std.testing.expect(std.mem.endsWith(u8, named[0], new));
+    }
+}
+
+test "a watcher canceled while it waits for a hook's question is told so" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // From the working directory, as the whole path is too long for a socket.
+    const address = try std.Io.net.UnixAddress.init(try a.print(".zig-cache/tmp/{s}/w.sock", .{&tmp.sub_path}));
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    var hook = try address.connect(io);
+    defer hook.close(io);
+    var stream = try server.accept(io);
+    defer stream.close(io);
+    var w: Watch = try .init(gpa, io, try tmp.dir.realPathFileAlloc(io, ".", a), .poll);
+    defer w.deinit(io);
+    var answering = try io.concurrent(respond, .{ &w, io, a, stream });
+    try std.testing.expectError(error.Canceled, answering.cancel(io));
 }
 
 test "a tree reached through a link is held once, and named as the session spells it" {
