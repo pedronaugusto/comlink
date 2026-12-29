@@ -2252,21 +2252,18 @@ fn rename(self: *Server, a: std.mem.Allocator, given: protocol.RenameParams) !Re
         .edits => |each| each,
     };
     // Each file's edits, the files in the order their first edit comes.
-    var entries: std.ArrayList(Edited) = .empty;
-    var files: std.ArrayList(Workspace.FileId) = .empty;
+    var files: std.array_hash_map.Auto(Workspace.FileId, std.ArrayList(protocol.TextEdit)) = .empty;
     for (edits) |edit| {
-        for (files.items) |known| {
-            if (std.meta.eql(known, edit.file)) break;
-        } else try files.append(a, edit.file);
+        const changes = try files.getOrPutValue(a, edit.file, .empty);
+        const lines = try self.workspace.linesOf(edit.file, self.encoding);
+        try changes.value_ptr.append(a, .{ .range = lines.range(edit.start, edit.end), .newText = given.newName });
     }
-    for (files.items) |file_id| {
+    const entries = try a.alloc(Edited, files.count());
+    for (entries, files.keys(), files.values()) |*entry, file_id, changes| {
         if (self.workspace.apart(file_id)) return error.DocumentApart;
-        const lines = try self.workspace.linesOf(file_id, self.encoding);
-        var changes: std.ArrayList(protocol.TextEdit) = .empty;
-        for (edits) |edit| if (std.meta.eql(edit.file, file_id)) try changes.append(a, .{ .range = lines.range(edit.start, edit.end), .newText = given.newName });
-        try entries.append(a, .{ .uri = try uri.fromPath(a, self.workspace.path(file_id)), .version = self.workspace.record(file_id).version, .edits = changes.items });
+        entry.* = .{ .uri = try uri.fromPath(a, self.workspace.path(file_id)), .version = self.workspace.record(file_id).version, .edits = changes.items };
     }
-    return .{ .answer = try self.workspaceEdit(a, entries.items) };
+    return .{ .answer = try self.workspaceEdit(a, entries) };
 }
 
 fn location(self: *Server, a: std.mem.Allocator, found: Workspace.Location) !protocol.Location {
