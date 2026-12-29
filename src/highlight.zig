@@ -19,7 +19,15 @@ pub fn of(workspace: *Workspace, a: std.mem.Allocator, id: Workspace.FileId, at:
     const cursor = Workspace.tokenAt(tree, at) orelse return &.{};
     const wanted = try Workspace.declarationAt(a, &reading, cursor) orelse return &.{};
     const spelling = try Workspace.identifierText(a, tree.tokenSlice(cursor));
-    const members = try Workspace.memberPlaces(a, tree);
+    // Each name's place, and the document's own declarations, by the token of the name.
+    var places = try Workspace.memberPlaces(a, tree);
+    for (model.references) |reference| {
+        const place = try places.getOrPut(a, reference.token);
+        if (!place.found_existing) place.value_ptr.* = .{ .bound = reference.node };
+    }
+    var declarations: std.AutoHashMapUnmanaged(Ast.TokenIndex, glint.binding.Decl) = .empty;
+    for (model.declarations, 0..) |declared, index|
+        try declarations.put(a, declared.token, .{ .file = reading.here, .index = @fromBackingInt(@intCast(index)) }); // safe: declarations are counted in u32
     const written = try writes(a, tree);
     var out: std.ArrayList(Highlight) = .empty;
     for (tree.tokens.items(.tag), 0..) |tag, index| {
@@ -28,17 +36,11 @@ pub fn of(workspace: *Workspace, a: std.mem.Allocator, id: Workspace.FileId, at:
         if (!std.mem.eql(u8, try Workspace.identifierText(a, tree.tokenSlice(token)), spelling)) continue;
         try workspace.io.checkCancel();
         const start, const end = Workspace.tokenSpan(tree, token);
-        const own = for (model.declarations, 0..) |declared, place| {
-            if (declared.token == token) break place;
-        } else null;
-        if (own) |place| {
-            const decl: glint.binding.Decl = .{ .file = reading.here, .index = @fromBackingInt(@intCast(place)) }; // safe: declarations are counted in u32
+        if (declarations.get(token)) |decl| {
             if (std.meta.eql(decl, wanted)) try out.append(a, .{ .start = start, .end = end, .access = if (given(tree, reading.declaration(decl))) .write else .read });
             continue;
         }
-        const place = members.get(token) orelse for (model.references) |reference| {
-            if (reference.token == token) break Workspace.Place{ .bound = reference.node };
-        } else continue;
+        const place = places.get(token) orelse continue;
         const named = try Workspace.namedAt(&reading.types, reading.here, tree, place, spelling);
         if (named != .decl or !std.meta.eql(named.decl, wanted)) continue;
         try out.append(a, .{
