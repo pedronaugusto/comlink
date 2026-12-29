@@ -81,6 +81,31 @@ pub const Event = union(enum) {
 /// asked and which runs only when no request waits.
 pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, semantic_tokens, inlay_hint, type_definition, document_highlight, folding_range, selection_range, lint };
 
+/// The query each request is.
+const asked_for: std.StaticStringMap(Query) = .initComptime(.{
+    .{ "textDocument/definition", .definition },
+    .{ "textDocument/references", .references },
+    .{ "textDocument/hover", .hover },
+    .{ "textDocument/completion", .completion },
+    .{ "textDocument/prepareRename", .prepare_rename },
+    .{ "textDocument/rename", .rename },
+    .{ "textDocument/formatting", .formatting },
+    .{ "textDocument/codeAction", .code_action },
+    .{ "textDocument/documentSymbol", .document_symbol },
+    .{ "workspace/symbol", .workspace_symbol },
+    .{ "textDocument/prepareCallHierarchy", .prepare_calls },
+    .{ "callHierarchy/incomingCalls", .incoming_calls },
+    .{ "callHierarchy/outgoingCalls", .outgoing_calls },
+    .{ "textDocument/signatureHelp", .signature_help },
+    .{ "textDocument/semanticTokens/full", .semantic_tokens },
+    .{ "textDocument/semanticTokens/range", .semantic_tokens },
+    .{ "textDocument/inlayHint", .inlay_hint },
+    .{ "textDocument/typeDefinition", .type_definition },
+    .{ "textDocument/documentHighlight", .document_highlight },
+    .{ "textDocument/foldingRange", .folding_range },
+    .{ "textDocument/selectionRange", .selection_range },
+});
+
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
 /// lint's id and params empty, its document `file`.
 pub const Pending = struct {
@@ -889,48 +914,7 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         self.state = .shut_down;
         return self.reply(a, id, @as(?u8, null));
     }
-    const query: Query = if (std.mem.eql(u8, method, "textDocument/definition"))
-        .definition
-    else if (std.mem.eql(u8, method, "textDocument/references"))
-        .references
-    else if (std.mem.eql(u8, method, "textDocument/hover"))
-        .hover
-    else if (std.mem.eql(u8, method, "textDocument/completion"))
-        .completion
-    else if (std.mem.eql(u8, method, "textDocument/prepareRename"))
-        .prepare_rename
-    else if (std.mem.eql(u8, method, "textDocument/rename"))
-        .rename
-    else if (std.mem.eql(u8, method, "textDocument/formatting"))
-        .formatting
-    else if (std.mem.eql(u8, method, "textDocument/codeAction"))
-        .code_action
-    else if (std.mem.eql(u8, method, "textDocument/documentSymbol"))
-        .document_symbol
-    else if (std.mem.eql(u8, method, "workspace/symbol"))
-        .workspace_symbol
-    else if (std.mem.eql(u8, method, "textDocument/prepareCallHierarchy"))
-        .prepare_calls
-    else if (std.mem.eql(u8, method, "callHierarchy/incomingCalls"))
-        .incoming_calls
-    else if (std.mem.eql(u8, method, "callHierarchy/outgoingCalls"))
-        .outgoing_calls
-    else if (std.mem.eql(u8, method, "textDocument/signatureHelp"))
-        .signature_help
-    else if (std.mem.eql(u8, method, "textDocument/semanticTokens/full") or std.mem.eql(u8, method, "textDocument/semanticTokens/range"))
-        .semantic_tokens
-    else if (std.mem.eql(u8, method, "textDocument/inlayHint"))
-        .inlay_hint
-    else if (std.mem.eql(u8, method, "textDocument/typeDefinition"))
-        .type_definition
-    else if (std.mem.eql(u8, method, "textDocument/documentHighlight"))
-        .document_highlight
-    else if (std.mem.eql(u8, method, "textDocument/foldingRange"))
-        .folding_range
-    else if (std.mem.eql(u8, method, "textDocument/selectionRange"))
-        .selection_range
-    else
-        return self.fail(a, id, .method_not_found, method);
+    const query = asked_for.get(method) orelse return self.fail(a, id, .method_not_found, method);
     {
         const kept_id = try self.gpa.dupe(u8, id.bytes);
         errdefer self.gpa.free(kept_id);
@@ -1028,7 +1012,6 @@ fn compose(self: *Server, pending: Pending) Answer {
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const id: strand.json.Raw = .{ .bytes = pending.id };
     switch (pending.query) {
         // Asked at every key, of one document.
         .signature_help, .semantic_tokens, .inlay_hint, .document_highlight, .folding_range, .selection_range, .code_action => try self.workspace.beginDocument(),
@@ -1036,134 +1019,50 @@ fn compose(self: *Server, pending: Pending) Answer {
     }
     switch (pending.query) {
         .lint => return self.lint(a, pending.file.?),
-        .definition => {
-            const given = protocol.read(protocol.TextDocumentPositionParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
-            const found = self.definition(a, given) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |halt| return halt,
-                else => return self.encode(failure(id, .internal_error, @errorName(err))),
-            };
-            return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
-        },
-        .hover => {
-            const given = protocol.read(protocol.TextDocumentPositionParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
-            const found = self.hover(a, given) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |halt| return halt,
-                else => return self.encode(failure(id, .internal_error, @errorName(err))),
-            };
-            return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
-        },
-        .completion => {
-            const given = protocol.read(protocol.TextDocumentPositionParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
-            return self.answered(a, id, self.completion(a, given));
-        },
-        .code_action => {
-            const given = protocol.read(protocol.CodeActionParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no code action params"));
-            return self.answered(a, id, self.codeActions(a, given));
-        },
-        .formatting => {
-            const given = protocol.read(protocol.DocumentFormattingParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no formatting params"));
-            return self.answered(a, id, self.formatting(a, given));
-        },
-        .prepare_rename => {
-            const given = protocol.read(protocol.TextDocumentPositionParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
-            const found = self.prepareRename(a, given) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |halt| return halt,
-                else => return self.encode(try self.unanswered(a, id, err)),
-            };
-            return switch (found) {
-                .answer => |answer_of| self.encode(protocol.Reply(@TypeOf(answer_of)){ .id = id, .result = answer_of }),
-                .refused => |why| self.encode(failure(id, .request_failed, why)),
-            };
-        },
-        .rename => {
-            const given = protocol.read(protocol.RenameParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no rename params"));
-            const found = self.rename(a, given) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |halt| return halt,
-                else => return self.encode(try self.unanswered(a, id, err)),
-            };
-            return switch (found) {
-                .answer => |answer_of| self.encode(protocol.Reply(@TypeOf(answer_of)){ .id = id, .result = answer_of }),
-                .refused => |why| self.encode(failure(id, .request_failed, why)),
-            };
-        },
-        .references => {
-            const given = protocol.read(protocol.ReferenceParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no reference params"));
-            const found = self.references(a, given) catch |err| switch (err) {
-                error.OutOfMemory, error.Canceled => |halt| return halt,
-                else => return self.encode(try self.unanswered(a, id, err)),
-            };
-            return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
-        },
+        .definition => return self.told(a, pending, protocol.TextDocumentPositionParams, "the params are no text document position", definition),
+        .hover => return self.told(a, pending, protocol.TextDocumentPositionParams, "the params are no text document position", hover),
+        .completion => return self.told(a, pending, protocol.TextDocumentPositionParams, "the params are no text document position", completion),
+        .code_action => return self.told(a, pending, protocol.CodeActionParams, "the params are no code action params", codeActions),
+        .formatting => return self.told(a, pending, protocol.DocumentFormattingParams, "the params are no formatting params", formatting),
+        .prepare_rename => return self.allowed(a, pending, protocol.TextDocumentPositionParams, "the params are no text document position", prepareRename),
+        .rename => return self.allowed(a, pending, protocol.RenameParams, "the params are no rename params", rename),
+        .references => return self.told(a, pending, protocol.ReferenceParams, "the params are no reference params", references),
         .document_symbol => {
-            const given = protocol.read(protocol.DocumentSymbolParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no document symbol params"));
-            if (self.client.symbol_tree) return self.answered(a, id, self.symbolTree(a, given));
-            return self.answered(a, id, self.symbolList(a, given));
+            const malformed = "the params are no document symbol params";
+            if (self.client.symbol_tree) return self.told(a, pending, protocol.DocumentSymbolParams, malformed, symbolTree);
+            return self.told(a, pending, protocol.DocumentSymbolParams, malformed, symbolList);
         },
-        .workspace_symbol => {
-            const given = protocol.read(protocol.WorkspaceSymbolParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no workspace symbol params"));
-            return self.answered(a, id, self.workspaceSymbols(a, given));
-        },
-        .prepare_calls => {
-            const given = protocol.read(protocol.TextDocumentPositionParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
-            return self.answered(a, id, self.prepareCalls(a, given));
-        },
-        .incoming_calls => {
-            const given = protocol.read(protocol.CallsParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params hold no call hierarchy item"));
-            return self.answered(a, id, self.incomingCalls(a, given));
-        },
-        .outgoing_calls => {
-            const given = protocol.read(protocol.CallsParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params hold no call hierarchy item"));
-            return self.answered(a, id, self.outgoingCalls(a, given));
-        },
-        .signature_help => {
-            const given = protocol.read(protocol.TextDocumentPositionParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
-            return self.answered(a, id, self.signatureHelp(a, given));
-        },
-        .semantic_tokens => {
-            const given = protocol.read(protocol.SemanticTokensParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no semantic tokens params"));
-            return self.answered(a, id, self.semanticTokens(a, given));
-        },
-        .inlay_hint => {
-            const given = protocol.read(protocol.InlayHintParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no inlay hint params"));
-            return self.answered(a, id, self.inlayHints(a, given));
-        },
-        .type_definition => {
-            const given = protocol.read(protocol.TextDocumentPositionParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
-            return self.answered(a, id, self.typeDefinition(a, given));
-        },
-        .document_highlight => {
-            const given = protocol.read(protocol.TextDocumentPositionParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
-            return self.answered(a, id, self.documentHighlight(a, given));
-        },
-        .selection_range => {
-            const given = protocol.read(protocol.SelectionRangeParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params are no selection range params"));
-            return self.answered(a, id, self.selectionRanges(a, given));
-        },
-        .folding_range => {
-            const given = protocol.read(protocol.DocumentSymbolParams, a, pending.params) catch
-                return self.encode(failure(id, .invalid_params, "the params name no document"));
-            return self.answered(a, id, self.foldingRanges(a, given));
-        },
+        .workspace_symbol => return self.told(a, pending, protocol.WorkspaceSymbolParams, "the params are no workspace symbol params", workspaceSymbols),
+        .prepare_calls => return self.told(a, pending, protocol.TextDocumentPositionParams, "the params are no text document position", prepareCalls),
+        .incoming_calls => return self.told(a, pending, protocol.CallsParams, "the params hold no call hierarchy item", incomingCalls),
+        .outgoing_calls => return self.told(a, pending, protocol.CallsParams, "the params hold no call hierarchy item", outgoingCalls),
+        .signature_help => return self.told(a, pending, protocol.TextDocumentPositionParams, "the params are no text document position", signatureHelp),
+        .semantic_tokens => return self.told(a, pending, protocol.SemanticTokensParams, "the params are no semantic tokens params", semanticTokens),
+        .inlay_hint => return self.told(a, pending, protocol.InlayHintParams, "the params are no inlay hint params", inlayHints),
+        .type_definition => return self.told(a, pending, protocol.TextDocumentPositionParams, "the params are no text document position", typeDefinition),
+        .document_highlight => return self.told(a, pending, protocol.TextDocumentPositionParams, "the params are no text document position", documentHighlight),
+        .selection_range => return self.told(a, pending, protocol.SelectionRangeParams, "the params are no selection range params", selectionRanges),
+        .folding_range => return self.told(a, pending, protocol.DocumentSymbolParams, "the params name no document", foldingRanges),
     }
+}
+
+/// The reply to `pending`, whose params are a `Params`, as `call` answers it; `malformed` for params that
+/// are none.
+fn told(self: *Server, a: std.mem.Allocator, pending: Pending, Params: type, malformed: []const u8, comptime call: anytype) Answer {
+    const id: strand.json.Raw = .{ .bytes = pending.id };
+    const given = protocol.read(Params, a, pending.params) catch return self.encode(failure(id, .invalid_params, malformed));
+    return self.answered(a, id, call(self, a, given));
+}
+
+/// `told`, of a `call` that may refuse, and says why.
+fn allowed(self: *Server, a: std.mem.Allocator, pending: Pending, Params: type, malformed: []const u8, comptime call: anytype) Answer {
+    const id: strand.json.Raw = .{ .bytes = pending.id };
+    const given = protocol.read(Params, a, pending.params) catch return self.encode(failure(id, .invalid_params, malformed));
+    const found = call(self, a, given) catch |err| return self.answered(a, id, @as(anyerror!?u8, err));
+    return switch (found) {
+        .answer => |result| self.answered(a, id, @as(anyerror!@TypeOf(result), result)),
+        .refused => |why| self.encode(failure(id, .request_failed, why)),
+    };
 }
 
 /// The reply to a query that found `found`, or why it failed.
