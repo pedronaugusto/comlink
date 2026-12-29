@@ -46,27 +46,35 @@ fn named(a: std.mem.Allocator, tree: *const Ast, said: action.Action.Error) std.
     const token = Workspace.tokenAt(tree, said.start) orelse return null;
     if (token == 0 or tree.tokenTag(token) != .identifier or tree.tokenStart(token) != said.start) return null;
     const name = tree.tokenSlice(token);
-    const Fix = struct { []const u8, ?action.Edit };
-    const title, const edit = fix: {
+    const Fix = struct { []const u8, ?[]const action.Edit };
+    const title, const edits = fix: {
         if (std.mem.eql(u8, said.message, "local variable is never mutated"))
-            break :fix Fix{ try a.print("Make `{s}` a const", .{name}), constant(tree, token) };
+            break :fix Fix{ try a.print("Make `{s}` a const", .{name}), try alone(a, constant(tree, token)) };
         if (std.mem.startsWith(u8, said.message, "pointless discard of "))
-            break :fix Fix{ try a.print("Remove the discard of `{s}`", .{name}), undiscarded(tree, token) };
+            break :fix Fix{ try a.print("Remove the discard of `{s}`", .{name}), try alone(a, undiscarded(tree, token)) };
         if (std.mem.eql(u8, said.message, "unused function parameter"))
-            break :fix Fix{ try a.print("Discard `{s}`", .{name}), try parameter(a, tree, token) };
+            break :fix Fix{ try a.print("Discard `{s}`", .{name}), try alone(a, try parameter(a, tree, token)) };
         if (std.mem.eql(u8, said.message, "unused local constant") or std.mem.eql(u8, said.message, "unused local variable"))
-            break :fix Fix{ try a.print("Discard `{s}`", .{name}), try local(a, tree, token) };
+            break :fix Fix{ try a.print("Discard `{s}`", .{name}), try alone(a, try local(a, tree, token)) };
         if (std.mem.eql(u8, said.message, "unused capture") or std.mem.eql(u8, said.message, "unused switch tag capture"))
-            break :fix Fix{ try a.print("Leave out the capture `{s}`", .{name}), capture(tree, token) };
+            break :fix Fix{ try a.print("Leave out the capture `{s}`", .{name}), switch (counter(tree, token)) {
+                .none => try alone(a, capture(tree, token)),
+                .kept => null,
+                .edits => |both| try a.dupe(action.Edit, &both),
+            } };
         return null;
     };
     return .{
         .title = title,
         .kind = .quickfix,
-        .edits = try a.dupe(action.Edit, &.{edit orelse return null}),
+        .edits = edits orelse return null,
         .preferred = true,
         .mends = said,
     };
+}
+
+fn alone(a: std.mem.Allocator, edit: ?action.Edit) std.mem.Allocator.Error!?[]const action.Edit {
+    return try a.dupe(action.Edit, &.{edit orelse return null});
 }
 
 /// `const` for the `var` before the name; a `comptime var` has no such other form.
@@ -146,6 +154,48 @@ fn local(a: std.mem.Allocator, tree: *const Ast, token: Ast.TokenIndex) std.mem.
     };
 }
 
+/// What leaves out the capture of a `for`'s count with no end (`0..`), which Zig does not let be `_`.
+const Counter = union(enum) {
+    /// The capture is of something else.
+    none,
+    /// Where it starts from is worked out by other code, which would go with it.
+    kept,
+    /// The count taken out of the inputs, and the capture out of the captures.
+    edits: [2]action.Edit,
+};
+
+fn counter(tree: *const Ast, token: Ast.TokenIndex) Counter {
+    var position: usize = 0;
+    var open = token - 1;
+    while (tree.tokenTag(open) != .pipe) : (open -= 1) {
+        if (open == 0) return .none;
+        if (tree.tokenTag(open) == .comma) position += 1;
+    }
+    const inputs = for (tree.nodes.items(.tag), 0..) |tag, index| {
+        if (tag != .@"for" and tag != .for_simple) continue;
+        const loop = tree.fullFor(@fromBackingInt(@intCast(index))).?; // safe: a tree's nodes are counted in u32
+        if (loop.payload_token == open + 1) break loop.ast.inputs;
+    } else return .none;
+    if (inputs.len < 2 or position >= inputs.len or tree.nodeTag(inputs[position]) != .for_range) return .none;
+    const from, const to = tree.nodeData(inputs[position]).node_and_opt_node;
+    if (to != .none) return .none;
+    switch (tree.nodeTag(from)) {
+        .number_literal, .identifier, .field_access => {},
+        else => return .kept,
+    }
+    // With the comma before it, or for the first the one after.
+    if (position == 0) return .{ .edits = .{
+        .{ .start = tree.tokenStart(tree.firstToken(inputs[0])), .end = tree.tokenStart(tree.firstToken(inputs[1])), .text = "" },
+        .{ .start = tree.tokenStart(token), .end = tree.tokenStart(token + 2), .text = "" },
+    } };
+    _, const input_end = Workspace.tokenSpan(tree, tree.lastToken(inputs[position]));
+    _, const capture_end = Workspace.tokenSpan(tree, token);
+    return .{ .edits = .{
+        .{ .start = tree.tokenStart(tree.lastToken(inputs[position - 1]) + 1), .end = input_end, .text = "" },
+        .{ .start = tree.tokenStart(token - 1), .end = capture_end, .text = "" },
+    } };
+}
+
 /// The capture written `_`, or left out with its bars where Zig takes no `_` there.
 fn capture(tree: *const Ast, token: Ast.TokenIndex) ?action.Edit {
     const by_pointer = tree.tokenTag(token - 1) == .asterisk;
@@ -210,6 +260,9 @@ test "a variable never changed is a constant, and a discard of a used name is ta
 test "a capture is `_` where Zig takes one, and else left out" {
     try expectFixed("fn f(p: ?u8) void {\n    if (p) |<>x| {}\n}\n", "Leave out the capture `x`", "fn f(p: ?u8) void {\n    if (p) |_| {}\n}\n");
     try expectFixed("fn f(p: []u8) void {\n    for (p, 0..) |*<>x, i| p[i] = 1;\n}\n", "Leave out the capture `x`", "fn f(p: []u8) void {\n    for (p, 0..) |_, i| p[i] = 1;\n}\n");
+    try expectFixed("fn f(p: []u8) void {\n    for (p, 0..) |x, <>i| _ = x;\n}\n", "Leave out the capture `i`", "fn f(p: []u8) void {\n    for (p) |x| _ = x;\n}\n");
+    try expectFixed("fn f(p: []u8) void {\n    for (0.., p) |<>i, *x| x.* = 1;\n}\n", "Leave out the capture `i`", "fn f(p: []u8) void {\n    for (p) |*x| x.* = 1;\n}\n");
+    try expectFixed("fn f(p: []u8) void {\n    for (p, 0..9) |x, <>i| _ = x;\n}\n", "Leave out the capture `i`", "fn f(p: []u8) void {\n    for (p, 0..9) |x, _| _ = x;\n}\n");
     try expectFixed("fn f(p: anyerror!u8) u8 {\n    return p catch |<>err| 1;\n}\n", "Leave out the capture `err`", "fn f(p: anyerror!u8) u8 {\n    return p catch 1;\n}\n");
     try expectFixed("fn f(p: U) void {\n    switch (p) {\n        .a => |<>x| {},\n    }\n}\nconst U = union(enum) { a: u8 };\n", "Leave out the capture `x`", "fn f(p: U) void {\n    switch (p) {\n        .a => {},\n    }\n}\nconst U = union(enum) { a: u8 };\n");
     try expectFixed("fn f(p: U) u8 {\n    return switch (p) {\n        inline else => |x, <>tag| x,\n    };\n}\nconst U = union(enum) { a: u8 };\n", "Leave out the capture `tag`", "fn f(p: U) u8 {\n    return switch (p) {\n        inline else => |x| x,\n    };\n}\nconst U = union(enum) { a: u8 };\n");
