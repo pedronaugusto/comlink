@@ -1909,9 +1909,11 @@ fn startTest(self: *Server, argv: []const []const u8, package: []const u8, file:
 fn runTest(self: *Server, ran: *TestRun) anyerror!testing.Outcome {
     const outcome = testing.run(self.gpa, ran.arena.allocator(), self.io, ran.asked);
     if (outcome) |_| {} else |err| if (err == error.Canceled) return outcome;
-    // glint-ignore: Z026 -- its canceller takes the outcome from the task
     self.events.putOne(self.io, .{ .tested = ran.ticket }) catch |err| switch (err) {
-        error.Canceled, error.Closed => {},
+        // Whoever ends the test takes the outcome from the task: no word is waited for.
+        error.Canceled => self.io.recancel(),
+        // The session is over.
+        error.Closed => {},
     };
     return outcome;
 }
