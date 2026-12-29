@@ -70,7 +70,10 @@ const Sink = struct {
     io: std.Io,
 
     pub fn update(sink: Sink, given: compiling.Update) void {
-        sink.queue.putOne(sink.io, given) catch given.discard();
+        sink.queue.putOne(sink.io, given) catch |err| {
+            given.discard();
+            if (err == error.Canceled) sink.io.recancel();
+        };
     }
 };
 
