@@ -122,8 +122,14 @@ pub const Program = struct {
     fn keep(b: *Program) void {
         var buffer: [4096]u8 = undefined;
         var reader = seam.child(b.io, b.stderr.borrow().*, &buffer);
-        _ = reader.interface.streamRemaining(&b.wrote.writer) catch |err|
-            log.debug("the build's standard error was read no further ({t})", .{err});
+        while (true) {
+            const piece = reader.interface.peekGreedy(1) catch |err| {
+                if (err != error.EndOfStream) log.debug("the build's standard error was read no further ({t})", .{err});
+                return;
+            };
+            b.wrote.keep(piece);
+            reader.interface.toss(piece.len);
+        }
     }
 
     /// Reads the configuration the build names, on `a`, or the errors that kept it from one. What
@@ -194,7 +200,7 @@ pub const Program = struct {
     /// The end of what the program wrote to its standard error: all of it from one that ends within
     /// `leaving`, as one that gave up does, and what came so far from one that goes on.
     pub fn said(b: *Program) std.Io.Cancelable![]const u8 {
-        const ended = if (b.child.waitTimeout(b.io, .{ .duration = .{ .raw = leaving, .clock = .awake } })) |term| term != null else |err| switch (err) {
+        const ended = if (b.child.waitTimeout(b.io, .{ .duration = .{ .raw = leaving.toIoDuration(), .clock = .awake } })) |term| term != null else |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => false,
         };
@@ -206,7 +212,7 @@ pub const Program = struct {
     }
 
     /// How long a program that failed is given to write why and end.
-    const leaving: std.Io.Duration = .fromSeconds(2);
+    const leaving: aegis.units.Duration(.second, u32) = .fromRaw(2);
 
     /// The next frame's header. A read that fails says why on the reader (`error.Canceled` as the
     /// session ends), not in the error it returns.
@@ -314,32 +320,22 @@ pub fn below(directory: []const u8, path: []const u8) bool {
 /// failed.
 const max_output = 64 * 1024;
 
-/// A writer that keeps the last `max_output` bytes written to it.
+/// The last `max_output` bytes of what it is given.
 pub const Tail = struct {
     gpa: std.mem.Allocator,
-    writer: std.Io.Writer,
     /// The bytes kept, a ring: the one written `n`th is at `n` past whole turns.
     held: []u8,
     count: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Tail {
-        // Unbuffered: every write reaches `drain`.
-        return .{ .gpa = gpa, .writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} }, .held = try gpa.alloc(u8, max_output) };
+        return .{ .gpa = gpa, .held = try gpa.alloc(u8, max_output) };
     }
 
     pub fn deinit(tail: *Tail) void {
         tail.gpa.free(tail.held);
     }
 
-    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
-        const tail: *Tail = @alignCast(@fieldParentPtr("writer", w));
-        const before = tail.count;
-        for (data[0 .. data.len - 1]) |bytes| tail.keep(bytes);
-        for (0..splat) |_| tail.keep(data[data.len - 1]);
-        return @intCast(tail.count - before); // safe: what `data` holds is counted in usize
-    }
-
-    fn keep(tail: *Tail, bytes: []const u8) void {
+    pub fn keep(tail: *Tail, bytes: []const u8) void {
         const last = bytes[bytes.len -| tail.held.len..];
         tail.count += bytes.len - last.len;
         const at: usize = @intCast(tail.count % tail.held.len); // safe: below the ring's length
@@ -367,11 +363,11 @@ pub const Tail = struct {
 test "of what a build wrote, the end is kept, in the order it was written" {
     var tail: Tail = try .init(std.testing.allocator);
     defer tail.deinit();
-    try tail.writer.writeAll("first");
+    tail.keep("first");
     try std.testing.expect(!tail.cut());
     try std.testing.expectEqualStrings("first", tail.written());
-    for (0..100) |_| try tail.writer.splatByteAll(0, 1000);
-    try tail.writer.writeAll("LAST LINE\n");
+    for (0..100) |_| tail.keep(&@as([1000]u8, @splat(0)));
+    tail.keep("LAST LINE\n");
     try std.testing.expect(tail.cut());
     try std.testing.expectEqual(max_output, tail.written().len);
     try std.testing.expectStringEndsWith(tail.written(), "\x00LAST LINE\n");
