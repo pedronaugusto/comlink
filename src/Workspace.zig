@@ -498,7 +498,7 @@ fn follow(self: *Workspace, id: FileId) ReadError!void {
 }
 
 /// The name an identifier's text spells: `@"..."` read as what it quotes.
-fn identifierText(a: std.mem.Allocator, text: []const u8) error{ OutOfMemory, InvalidIdentifier }![]const u8 {
+pub fn identifierText(a: std.mem.Allocator, text: []const u8) error{ OutOfMemory, InvalidIdentifier }![]const u8 {
     if (!std.mem.startsWith(u8, text, "@\"")) return text;
     return std.zig.string_literal.parseAlloc(a, text[1..]) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
@@ -637,13 +637,23 @@ pub const ReadError = UpdateError || std.Io.Cancelable;
 /// Bash command, git and other programs write files no editor tells of). The texts then stay as
 /// they are until the next question.
 pub fn begin(self: *Workspace) ReadError!void {
+    return self.look(.every);
+}
+
+/// `begin`, for a question about one document, which an editor asks at every key: the open documents
+/// are looked at, and a file on disk only as the answer reaches it (`ensureRead`).
+pub fn beginDocument(self: *Workspace) ReadError!void {
+    return self.look(.open);
+}
+
+fn look(self: *Workspace, files: enum { every, open }) ReadError!void {
     self.question +%= 1;
     var held: std.ArrayList(FileId) = .empty;
     defer held.deinit(self.gpa);
     var each = self.paths.valueIterator();
     while (each.next()) |id| {
         const owner = self.record(id.*);
-        if (owner.stamp != null or owner.version != null) try held.append(self.gpa, id.*);
+        if (owner.version != null or (files == .every and owner.stamp != null)) try held.append(self.gpa, id.*);
     }
     for (held.items) |id| {
         const owner = self.record(id);
@@ -1116,6 +1126,74 @@ fn changedSinceBuilt(self: *Workspace, id: FileId) bool {
     return true;
 }
 
+/// A document as a question about what is written in it reads it: the project of it and the files
+/// its imports reach, and their types. Pinned: `types` reads `projected`. Ended with `end`.
+pub const Reading = struct {
+    gpa: std.mem.Allocator,
+    projected: View,
+    types: glint.Typed,
+    /// The document's place in the project.
+    here: glint.Project.FileId,
+    /// How much longer the text read is than the document's, from the cursor on (`readAt`): 0 for the
+    /// document's own.
+    completed: usize = 0,
+
+    pub fn end(reading: *Reading) void {
+        reading.types.deinit();
+        reading.projected.deinit(reading.gpa);
+        reading.* = undefined;
+    }
+
+    /// The document, or another file of the project.
+    pub fn at(reading: *const Reading, id: glint.Project.FileId) *const glint.Project.Source {
+        return reading.projected.project.at(id);
+    }
+
+    pub fn tree(reading: *const Reading) *const std.zig.Ast {
+        return &reading.at(reading.here).file.tree;
+    }
+
+    pub fn model(reading: *const Reading) *const Model {
+        return &reading.at(reading.here).model;
+    }
+
+    /// The declaration `decl` as its file has it.
+    pub fn declaration(reading: *const Reading, decl: glint.binding.Decl) Declaration {
+        return reading.at(decl.file).model.declarations[@backingInt(decl.index)];
+    }
+};
+
+/// Reads the document `id`, whose text comlink has, on `a`.
+pub fn readDocument(self: *Workspace, reading: *Reading, a: std.mem.Allocator, id: FileId) ViewError!void {
+    reading.* = .{ .gpa = self.gpa, .projected = try self.view(&.{id}), .types = undefined, .here = undefined };
+    reading.here = reading.projected.idOf(id).?;
+    reading.types = self.reader(&reading.projected, a);
+}
+
+/// `readDocument`, of a text being written: where it does not parse, it is read with the first of `names`
+/// and of `closers` at byte `at` that makes it, for this one question. Such a text has lines and
+/// columns no compilation holds, and reads written types alone. False where none does: nothing
+/// is read, and there is nothing to end.
+pub fn readAt(self: *Workspace, reading: *Reading, a: std.mem.Allocator, id: FileId, at: usize, names: []const []const u8) ViewError!bool {
+    const text = self.current(id).?.parse.source;
+    const completed = try parsing(a, text, at, names) orelse return false;
+    if (completed.len == text.len) {
+        try self.readDocument(reading, a, id);
+        return true;
+    }
+    reading.* = .{
+        .gpa = self.gpa,
+        .projected = try self.viewWith(&.{id}, Completed{ .id = id, .bytes = completed }),
+        .types = undefined,
+        .here = undefined,
+        .completed = completed.len - text.len,
+    };
+    reading.here = reading.projected.idOf(id).?;
+    reading.types = self.reader(&reading.projected, a);
+    reading.types.compiled = &.{};
+    return true;
+}
+
 /// The token of `tree` the byte offset `at` is in or ends, a name before anything else: a
 /// cursor just past a name is on it, even where the next token starts at once (`x;`).
 pub fn tokenAt(tree: *const std.zig.Ast, at: usize) ?std.zig.Ast.TokenIndex {
@@ -1143,7 +1221,7 @@ fn named(tag: std.zig.Token.Tag) bool {
     return tag == .identifier or tag == .string_literal;
 }
 
-fn tokenSpan(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) struct { u32, u32 } {
+pub fn tokenSpan(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) struct { u32, u32 } {
     const start = tree.tokens.items(.start)[token];
     return .{ start, start + @as(u32, @intCast(tree.tokenSlice(token).len)) };
 }
@@ -1251,7 +1329,7 @@ pub fn hover(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize) (Vie
 
 /// The first line of `decl`'s source, and `…` where it goes on; a parameter's or a capture's is
 /// its name.
-fn signature(project: *const glint.Project, decl: glint.binding.Decl) []const u8 {
+pub fn signature(project: *const glint.Project, decl: glint.binding.Decl) []const u8 {
     const owner = project.at(decl.file);
     const tree = &owner.file.tree;
     const declared = owner.model.declarations[@backingInt(decl.index)];
@@ -1268,7 +1346,7 @@ fn signature(project: *const glint.Project, decl: glint.binding.Decl) []const u8
 }
 
 /// The doc comment above `decl`, its lines without `///`.
-fn docComment(a: std.mem.Allocator, project: *const glint.Project, decl: glint.binding.Decl) !?[]const u8 {
+pub fn docComment(a: std.mem.Allocator, project: *const glint.Project, decl: glint.binding.Decl) !?[]const u8 {
     const owner = project.at(decl.file);
     const tree = &owner.file.tree;
     const declared = owner.model.declarations[@backingInt(decl.index)];
@@ -1292,7 +1370,7 @@ fn docComment(a: std.mem.Allocator, project: *const glint.Project, decl: glint.b
 
 /// How Zig spells the type of `value`; null where it is unknown. A type function's instance is
 /// named as the compilation names it (`Box(root.Point)`).
-fn typeText(a: std.mem.Allocator, project: *const glint.Project, value: glint.Typed.Value) error{OutOfMemory}!?[]const u8 {
+pub fn typeText(a: std.mem.Allocator, project: *const glint.Project, value: glint.Typed.Value) error{OutOfMemory}!?[]const u8 {
     return switch (value) {
         .unknown => null,
         .primitive => |spelled| spelled,
@@ -1358,14 +1436,15 @@ pub const Completion = struct {
 /// the one chosen replaces. `written`: a holder's type came from what the source writes.
 pub const Completions = struct { start: u32, end: u32, items: []const Completion, written: bool = false };
 
-const Model = @FieldType(glint.Project.Source, "model");
-const Declaration = @typeInfo(@FieldType(Model, "declarations")).pointer.child;
+/// glint's model of a file: its scopes, declarations and names.
+pub const Model = @FieldType(glint.Project.Source, "model");
+pub const Declaration = @typeInfo(@FieldType(Model, "declarations")).pointer.child;
 const DeclarationId = @FieldType(glint.binding.Decl, "index");
-const ScopeId = @FieldType(Declaration, "scope");
+pub const ScopeId = @FieldType(Declaration, "scope");
 
 /// The name written at the cursor where the text has none yet (`x.` before its member), so the
 /// place is a name of the tree.
-const placeholder = "comlink_completion";
+pub const placeholder = "comlink_completion";
 /// What may close the expression at the cursor so that the text parses, tried in order after the
 /// name: a text that does not parse has no scopes or declarations to offer from.
 const closers = [_][]const u8{ "", ";", ")", ");", ",", "}", "};", "))", "));" };
@@ -1383,32 +1462,28 @@ pub fn completion(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize)
     while (start > 0 and nameByte(text[start - 1])) start -= 1;
     var end = cursor;
     while (end < text.len and nameByte(text[end])) end += 1;
-    const completed = try parsing(a, text, start, end) orelse return null;
-    var projected = try self.viewWith(&.{id}, Completed{ .id = id, .bytes = completed });
-    defer projected.deinit(self.gpa);
-    const project = &projected.project;
-    const here = projected.idOf(id).?;
-    const source = project.at(here);
-    const tree = &source.file.tree;
+    var reading: Reading = undefined;
+    if (!try self.readAt(&reading, a, id, end, &.{if (start == end) placeholder else ""})) return null;
+    defer reading.end();
+    const here = reading.here;
+    const tree = reading.tree();
     const token = tokenAt(tree, start) orelse return null;
     const tags = tree.tokens.items(.tag);
     if (tags[token] != .identifier or tree.tokens.items(.start)[token] != start) return null;
-    var types = self.reader(&projected, a);
-    defer types.deinit();
-    if (completed.len != text.len) types.compiled = &.{};
+    const types = &reading.types;
     const before = types.written_reads;
-    var offered: Offered = .{ .a = a, .project = project, .here = here };
+    var offered: Offered = .{ .a = a, .project = types.project, .here = here };
     if (token > 0 and tags[token - 1] == .period) {
         for (tree.nodes.items(.tag), 0..) |tag, position| {
             const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(position));
             switch (tag) {
                 .field_access => if (tree.nodeData(node).node_and_token[1] == token)
-                    try offered.members(&types, try types.resolve(here, tree.nodeData(node).node_and_token[0])),
-                .enum_literal => if (tree.nodeMainToken(node) == token) try offered.tags(&types, try types.placeType(here, node)),
+                    try offered.members(types, try types.resolve(here, tree.nodeData(node).node_and_token[0])),
+                .enum_literal => if (tree.nodeMainToken(node) == token) try offered.tags(types, try types.placeType(here, node)),
                 else => {},
             }
         }
-    } else try offered.inScope(&source.model, tree, token);
+    } else try offered.inScope(reading.model(), tree, token);
     return .{ .start = @intCast(start), .end = @intCast(end), .items = offered.items.items, .written = types.written_reads != before };
 }
 
@@ -1416,17 +1491,15 @@ fn nameByte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
-/// `text` with the name at `start..end` (the placeholder where none is written) and the first of
-/// `closers` after it that makes it parse; `text` itself where it parses with the name it has.
-/// Null where none does.
-fn parsing(a: std.mem.Allocator, text: []const u8, start: usize, end: usize) std.mem.Allocator.Error!?[:0]const u8 {
-    const name = if (start == end) placeholder else "";
-    for (closers) |closer| {
-        const candidate = try std.mem.concatWithSentinel(a, u8, &.{ text[0..end], name, closer, text[end..] }, 0);
+/// `text` with the first of `names`, then of `closers`, at byte `at` that make it parse; `text`
+/// itself where it parses as it is and a name is empty. Null where none does.
+fn parsing(a: std.mem.Allocator, text: []const u8, at: usize, names: []const []const u8) std.mem.Allocator.Error!?[:0]const u8 {
+    for (names) |name| for (closers) |closer| {
+        const candidate = try std.mem.concatWithSentinel(a, u8, &.{ text[0..at], name, closer, text[at..] }, 0);
         var tree = try std.zig.Ast.parse(a, candidate, .{ .mode = .zig });
         defer tree.deinit(a);
         if (tree.errors.len == 0) return candidate;
-    }
+    };
     return null;
 }
 
@@ -2355,7 +2428,7 @@ fn holds(model: *const Model, outer: ScopeId, inner: ScopeId) bool {
 /// struct literal's field name (`init`, the literal). `reflected` is a string that names a member
 /// for a builtin (`@field(x, "count")`, the builtin's call), and `asm_output` the variable an
 /// assembly's output writes, which no node is.
-const Place = union(enum) {
+pub const Place = union(enum) {
     bound: std.zig.Ast.Node.Index,
     enum_literal: std.zig.Ast.Node.Index,
     init: std.zig.Ast.Node.Index,
@@ -2368,7 +2441,7 @@ const reflecting = [_][]const u8{ "@field", "@FieldType", "@fieldParentPtr", "@h
 
 /// Each member place of `tree` by the name token it has: member accesses, enum literals, struct
 /// literals' field names, and the names builtins and assembly take.
-fn memberPlaces(a: std.mem.Allocator, tree: *const std.zig.Ast) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, Place) {
+pub fn memberPlaces(a: std.mem.Allocator, tree: *const std.zig.Ast) std.mem.Allocator.Error!std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, Place) {
     var out: std.AutoHashMapUnmanaged(std.zig.Ast.TokenIndex, Place) = .empty;
     for (tree.nodes.items(.tag), 0..) |tag, position| {
         const node: std.zig.Ast.Node.Index = @fromBackingInt(@intCast(position)); // safe: a tree's nodes are counted in u32
@@ -2399,7 +2472,7 @@ fn memberPlaces(a: std.mem.Allocator, tree: *const std.zig.Ast) std.mem.Allocato
 
 /// The place a name token is: a member place (an enum literal the model also keeps as a
 /// reference is typed by its place, which the binder cannot), else a reference the model keeps.
-fn placeOf(a: std.mem.Allocator, tree: *const std.zig.Ast, model: *const Model, token: std.zig.Ast.TokenIndex) std.mem.Allocator.Error!?Place {
+pub fn placeOf(a: std.mem.Allocator, tree: *const std.zig.Ast, model: *const Model, token: std.zig.Ast.TokenIndex) std.mem.Allocator.Error!?Place {
     if ((try memberPlaces(a, tree)).get(token)) |member| return member;
     for (model.references) |reference| if (reference.token == token) return .{ .bound = reference.node };
     return null;
@@ -2409,7 +2482,7 @@ fn placeOf(a: std.mem.Allocator, tree: *const std.zig.Ast, model: *const Model, 
 /// type (a struct literal's own type, where it writes one; the call's place, for `.init(...)`); a
 /// place of no known type is unknown, and so is one whose type is one of several that declare the
 /// name apart. `spelling` is the name unquoted (`identifierText`).
-fn namedAt(types: *glint.Typed, here: glint.Project.FileId, tree: *const std.zig.Ast, place: Place, spelling: []const u8) glint.Typed.Error!glint.binding.Named {
+pub fn namedAt(types: *glint.Typed, here: glint.Project.FileId, tree: *const std.zig.Ast, place: Place, spelling: []const u8) glint.Typed.Error!glint.binding.Named {
     var value = switch (place) {
         .bound => |node| return types.definition(here, node),
         .reflected => |node| return if (std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(node)), "@field")) types.reflected(here, node) else .{ .unknown = .unsupported },

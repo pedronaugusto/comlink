@@ -40,6 +40,8 @@ It answers today:
 - `textDocument/completion`: a value's or type's members after `.`, an enum literal's tags, the
   declarations in scope, and the files and modules an `@import` string may name, each with its
   declaration's first line and doc comment (`"writtenType": true` as above);
+- `textDocument/signatureHelp`: what the call at the cursor takes, and which parameter you are at,
+  by the callee's name, its receiver's type, or the type a `.init(` is written for;
 - compiled types, in any package with a `build.zig`, which declares nothing for it: comlink has
   the package's own build (`zig build`, or `bay dev`) compile its programs, libraries and tests as
   the session starts and after each save, installing and running none of them, and reads the types

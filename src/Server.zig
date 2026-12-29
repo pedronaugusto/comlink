@@ -17,6 +17,7 @@ const Workspace = @import("Workspace.zig");
 const configured = @import("configured.zig");
 const compiling = @import("compiling.zig");
 const faults = @import("faults.zig");
+const signature = @import("signature.zig");
 const seam = @import("input.zig");
 const Policy = glint.Policy;
 const Server = @This();
@@ -64,7 +65,7 @@ pub const Event = union(enum) {
 
 /// A request answered from the workspace by a task, or an open document's lint, which no one
 /// asked and which runs only when no request waits.
-pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, lint };
+pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, lint };
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
 /// lint's id and params empty, its document `file`.
@@ -78,6 +79,50 @@ pub const Pending = struct {
         gpa.free(self.id);
         gpa.free(self.params);
         self.* = undefined;
+    }
+};
+
+/// What the editor takes, from the capabilities it names (`protocol.ClientCapabilities`): what comlink
+/// announces to it, and how it writes the answers.
+pub const Client = struct {
+    /// A document's symbols as a tree, else as a list.
+    symbol_tree: bool = false,
+    /// Signature help; null where it takes none.
+    signatures: ?Signatures = null,
+
+    pub const Signatures = struct {
+        /// A parameter as its place in the signature's label, else as its text.
+        offsets: bool = false,
+        /// What a doc comment is given as.
+        documentation: []const u8 = "plaintext",
+    };
+
+    fn of(given: protocol.ClientCapabilities) Client {
+        var client: Client = .{};
+        const document_features = given.textDocument orelse return client;
+        if (document_features.documentSymbol) |taken| client.symbol_tree = taken.hierarchicalDocumentSymbolSupport;
+        if (document_features.signatureHelp) |taken| {
+            client.signatures = .{};
+            if (taken.signatureInformation) |information| client.signatures = .{
+                .offsets = if (information.parameterInformation) |parameter| parameter.labelOffsetSupport else false,
+                .documentation = markup(information.documentationFormat),
+            };
+        }
+        return client;
+    }
+
+    /// The first format the editor names that comlink writes; plain text where it names none.
+    fn markup(formats: ?[]const []const u8) []const u8 {
+        for (formats orelse &.{}) |format| for ([_][]const u8{ "markdown", "plaintext" }) |each| if (std.mem.eql(u8, format, each)) return each;
+        return "plaintext";
+    }
+
+    /// What comlink answers this editor.
+    fn offered(client: Client, encoding: position.Encoding) protocol.ServerCapabilities {
+        return .{
+            .positionEncoding = @tagName(encoding),
+            .signatureHelpProvider = if (client.signatures == null) null else .{},
+        };
     }
 };
 
@@ -95,8 +140,8 @@ options: Options,
 workspace: Workspace,
 state: enum { waiting, running, shut_down } = .waiting,
 encoding: position.Encoding = .@"utf-16",
-/// Whether the editor takes a document's symbols as a tree (`initialize`), else as a list.
-symbol_tree: bool = false,
+/// What the editor takes (`initialize`).
+client: Client = .{},
 /// The project's root directory, from `initialize`, on `gpa`.
 root: ?[]const u8 = null,
 events: std.Io.Queue(Event) = undefined,
@@ -566,9 +611,7 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
             return self.fail(a, id, .invalid_params, "initialize's params are malformed");
         const offered: []const []const u8 = if (given.capabilities.general) |general| general.positionEncodings orelse &.{} else &.{};
         self.encoding = .chosen(offered);
-        if (given.capabilities.textDocument) |document_features| if (document_features.documentSymbol) |symbols_taken| {
-            self.symbol_tree = symbols_taken.hierarchicalDocumentSymbolSupport;
-        };
+        self.client = .of(given.capabilities);
         self.state = .running;
         const root_uri = given.rootUri orelse if (given.workspaceFolders) |folders| (if (folders.len > 0) folders[0].uri else null) else null;
         // In the one spelling a document's path has, so a document of the package is known as one.
@@ -579,7 +622,7 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         };
         log.info("initialize: root {s}, positions in {t}", .{ self.root orelse "none", self.encoding });
         return self.reply(a, id, protocol.InitializeResult{
-            .capabilities = .{ .positionEncoding = @tagName(self.encoding) },
+            .capabilities = self.client.offered(self.encoding),
             .serverInfo = .{ .name = name, .version = self.options.version },
         });
     }
@@ -621,6 +664,8 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .incoming_calls
     else if (std.mem.eql(u8, method, "callHierarchy/outgoingCalls"))
         .outgoing_calls
+    else if (std.mem.eql(u8, method, "textDocument/signatureHelp"))
+        .signature_help
     else
         return self.fail(a, id, .method_not_found, method);
     {
@@ -720,7 +765,11 @@ fn compose(self: *Server, pending: Pending) Answer {
     defer arena.deinit();
     const a = arena.allocator();
     const id: strand.json.Raw = .{ .bytes = pending.id };
-    try self.workspace.begin();
+    switch (pending.query) {
+        // Asked at every key, of one document.
+        .signature_help => try self.workspace.beginDocument(),
+        else => try self.workspace.begin(),
+    }
     switch (pending.query) {
         .lint => return self.lint(a, pending.file.?),
         .definition => {
@@ -793,7 +842,7 @@ fn compose(self: *Server, pending: Pending) Answer {
         .document_symbol => {
             const given = protocol.read(protocol.DocumentSymbolParams, a, pending.params) catch
                 return self.encode(failure(id, .invalid_params, "the params are no document symbol params"));
-            if (self.symbol_tree) return self.answered(a, id, self.symbolTree(a, given));
+            if (self.client.symbol_tree) return self.answered(a, id, self.symbolTree(a, given));
             return self.answered(a, id, self.symbolList(a, given));
         },
         .workspace_symbol => {
@@ -815,6 +864,11 @@ fn compose(self: *Server, pending: Pending) Answer {
             const given = protocol.read(protocol.CallsParams, a, pending.params) catch
                 return self.encode(failure(id, .invalid_params, "the params hold no call hierarchy item"));
             return self.answered(a, id, self.outgoingCalls(a, given));
+        },
+        .signature_help => {
+            const given = protocol.read(protocol.TextDocumentPositionParams, a, pending.params) catch
+                return self.encode(failure(id, .invalid_params, "the params are no text document position"));
+            return self.answered(a, id, self.signatureHelp(a, given));
         },
     }
 }
@@ -1447,6 +1501,37 @@ fn hover(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositi
         .start = position.position(text, found.start, self.encoding),
         .end = position.position(text, found.end, self.encoding),
     }, .writtenType = found.written };
+}
+
+/// The signatures of what the call at the position calls, and which parameter the argument there is.
+fn signatureHelp(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !?protocol.SignatureHelp {
+    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return null;
+    const found = try signature.help(&self.workspace, a, id, position.offset(text, given.position, self.encoding)) orelse return null;
+    // Asked by an editor it was not announced to, it is written the plainest way.
+    const style = self.client.signatures orelse Client.Signatures{};
+    const written = try a.alloc(protocol.SignatureInformation, found.signatures.len);
+    for (written, found.signatures) |*to, each| {
+        // An editor shows the first parameter for one past the last (LSP 3.17, `activeParameter`):
+        // where the argument is none's, no parameter is given for it to show. A variadic one's is `...`.
+        const taken = found.active < each.parameters.len or each.variadic;
+        to.* = .{
+            .label = each.label,
+            .documentation = if (each.documentation) |text_of| .{ .kind = style.documentation, .value = text_of } else null,
+            .parameters = if (taken) try parametersOf(a, each, style.offsets) else null,
+        };
+    }
+    const first = found.signatures[0];
+    const last: u32 = @intCast(first.parameters.len -| 1); // safe: fewer than a source's bytes, under 4 GiB
+    return .{ .signatures = written, .activeParameter = if (first.parameters.len == 0) null else @min(found.active, last) };
+}
+
+fn parametersOf(a: std.mem.Allocator, given: signature.Signature, offsets: bool) ![]const protocol.ParameterInformation {
+    const out = try a.alloc(protocol.ParameterInformation, given.parameters.len);
+    for (out, given.parameters) |*to, each| to.* = .{ .label = if (offsets) .{ .offsets = .{
+        position.position(given.label, each.start, .@"utf-16").character,
+        position.position(given.label, each.end, .@"utf-16").character,
+    } } else .{ .text = given.label[each.start..each.end] } };
+    return out;
 }
 
 /// What may be written at the position, each an edit of the text the editor holds.
@@ -2522,4 +2607,27 @@ test "the compile's errors are shown in the document, move with its lines and le
     try harness.expect(&.{ head ++ "3,\"diagnostics\":[]}}", other ++ "{\"range\":*" });
     _ = try harness.server.step(a, .{ .compile = try madeBuild(0, "", "", &.{}) });
     try harness.expect(&.{other ++ "]}}"});
+}
+
+test "a feature is announced to an editor that takes it, and written as it takes it" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const server = &harness.server;
+    const a = harness.arena.allocator();
+    try std.testing.expectEqual(null, server.client.offered(.@"utf-8").signatureHelpProvider);
+    const taken = try protocol.read(protocol.ClientCapabilities, a, "{\"textDocument\":{\"signatureHelp\":{\"signatureInformation\":{\"documentationFormat\":[\"html\",\"markdown\"],\"parameterInformation\":{\"labelOffsetSupport\":true}}}}}");
+    server.client = .of(taken);
+    try std.testing.expect(server.client.offered(.@"utf-8").signatureHelpProvider != null);
+    // A label's offsets are UTF-16 units: the string before `b` holds one character of two.
+    const id = try server.workspace.file("/w/s.zig");
+    try server.workspace.update(id, "/// Two.\nfn f(a: [\"\u{1F600}\".len]u8, b: u8) void {\n    _ = .{ a, b };\n}\ntest {\n    f(.{}, 1);\n}\n");
+    const given: protocol.TextDocumentPositionParams = .{ .textDocument = .{ .uri = "file:///w/s.zig" }, .position = .{ .line = 5, .character = 11 } };
+    var out: std.Io.Writer.Allocating = .init(a);
+    try protocol.write(&out.writer, a, try server.signatureHelp(a, given));
+    try std.testing.expectEqualStrings("{\"signatures\":[{\"label\":\"fn f(a: [\\\"\u{1F600}\\\".len]u8, b: u8) void\",\"documentation\":{\"kind\":\"markdown\",\"value\":\"Two.\"},\"parameters\":[{\"label\":[5,20]},{\"label\":[22,27]}]}],\"activeSignature\":0,\"activeParameter\":1}", out.written());
+    server.client.signatures = .{ .offsets = false, .documentation = "plaintext" };
+    out.clearRetainingCapacity();
+    try protocol.write(&out.writer, a, try server.signatureHelp(a, given));
+    try std.testing.expect(std.mem.find(u8, out.written(), "\"parameters\":[{\"label\":\"a: [") != null);
 }

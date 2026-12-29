@@ -22,6 +22,7 @@ own.
 | `textDocument/completion` | A holder's members after `.`, an enum literal's tags, the declarations in scope, an `@import` string's files and modules | `glint.Typed` for a holder's type, glint's scopes for the rest, over the text completed at the cursor until it parses |
 | `textDocument/formatting` | The document as `zig fmt` writes it | `std.zig.Ast.render` in-process |
 | `textDocument/codeAction` | Each glint finding's fix as a quick fix | glint's fixes (`Report.Edit`, `glint.Fix`) |
+| `textDocument/signatureHelp` | What the call at the cursor calls, on one line, and which parameter the argument there is | `glint.Typed.calls` for the callee and its receiver, the declaration's own text for the label (`src/signature.zig`) |
 | `$/cancelRequest` | The request's task is cancelled | `std.Io` cancellation |
 
 ## Data layout
@@ -241,6 +242,23 @@ So a build runner is asked for steps once, and let go. Each step's end is told b
 that races goes on, so a runner that panics there has said all it had to, and how it ends is
 nothing comlink reads. A build a save costs a configure from the cache (0.3 to 3 s warm) beside
 the build itself.
+
+## As a document is written
+
+These answer about one document, most of them at every key. Each is asked of the document's
+current text and the files its imports reach, and never reads the package for it; a file on disk is
+looked at as an answer reaches it (`Workspace.beginDocument`). Where one reads types, it reads
+them through the one reader above: the compile's where every file read is as it was compiled, else
+the ones the source writes. Each is announced only to an editor whose capabilities name it
+(`Server.Client`), and written in the shape they ask for.
+
+**Signature help** (`src/signature.zig`). A call being written seldom parses, so the text is read
+as completion reads it, with the argument and the parentheses it lacks. The label is the
+declaration's parameters and result as it writes them, line breaks and comments but a space; a
+value a method is called on is its first parameter, so the argument's place counts it. A
+function a field holds is given by the pointer type the field writes. An argument past the last
+parameter gives the signature with no parameter to mark. A callee no type names has no answer.
+It reads the text now, and the compile only for the receiver's type.
 
 ## Whole packages
 

@@ -23,6 +23,8 @@ pub const building = @import("building.zig");
 pub const compiling = @import("compiling.zig");
 /// What the compiler refused, by the file it is shown in.
 pub const faults = @import("faults.zig");
+/// What a call takes, at the cursor.
+pub const signature = @import("signature.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");
 /// The Zig comlink reads `std` from.

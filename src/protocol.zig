@@ -50,37 +50,59 @@ pub fn Notification(comptime Params: type) type {
 pub const InitializeParams = struct {
     rootUri: ?[]const u8 = null,
     workspaceFolders: ?[]const WorkspaceFolder = null,
-    capabilities: struct {
-        general: ?struct { positionEncodings: ?[]const []const u8 = null } = null,
-        textDocument: ?struct {
-            documentSymbol: ?struct { hierarchicalDocumentSymbolSupport: bool = false } = null,
+    capabilities: ClientCapabilities = .{},
+};
+
+/// What the editor says it takes, of what comlink asks about. A feature the editor names no
+/// support for is not announced to it (`ServerCapabilities`).
+pub const ClientCapabilities = struct {
+    general: ?struct { positionEncodings: ?[]const []const u8 = null } = null,
+    textDocument: ?struct {
+        documentSymbol: ?struct { hierarchicalDocumentSymbolSupport: bool = false } = null,
+        signatureHelp: ?struct {
+            signatureInformation: ?struct {
+                documentationFormat: ?[]const []const u8 = null,
+                parameterInformation: ?struct { labelOffsetSupport: bool = false } = null,
+            } = null,
         } = null,
-    } = .{},
+    } = null,
 };
 
 pub const WorkspaceFolder = struct { uri: []const u8 };
 
 pub const InitializeResult = struct {
-    capabilities: struct {
-        positionEncoding: []const u8,
-        /// Open and close, incremental changes (2), and saves (the package is compiled as it is saved).
-        textDocumentSync: struct { openClose: bool = true, change: u8 = 2, save: bool = true } = .{},
-        definitionProvider: bool = true,
-        referencesProvider: bool = true,
-        hoverProvider: bool = true,
-        /// A member after `.`, an `@import` string's file as it opens and after each `/`.
-        completionProvider: struct { triggerCharacters: []const []const u8 = &.{ ".", "\"", "/" } } = .{},
-        /// Rename, asked first whether the name may be renamed (`textDocument/prepareRename`).
-        renameProvider: struct { prepareProvider: bool = true } = .{},
-        /// The document as `zig fmt` writes it.
-        documentFormattingProvider: bool = true,
-        /// A glint finding's fix as a quick fix.
-        codeActionProvider: struct { codeActionKinds: []const []const u8 = &.{"quickfix"} } = .{},
-        documentSymbolProvider: bool = true,
-        workspaceSymbolProvider: bool = true,
-        callHierarchyProvider: bool = true,
-    },
+    capabilities: ServerCapabilities,
     serverInfo: struct { name: []const u8, version: []const u8 },
+};
+
+/// What comlink answers. What came to the protocol before an editor could say it takes it is
+/// always there; the rest is left out for an editor that does not say so.
+pub const ServerCapabilities = struct {
+    positionEncoding: []const u8,
+    /// Open and close, incremental changes (2), and saves (the package is compiled as it is saved).
+    textDocumentSync: struct { openClose: bool = true, change: u8 = 2, save: bool = true } = .{},
+    definitionProvider: bool = true,
+    referencesProvider: bool = true,
+    hoverProvider: bool = true,
+    /// A member after `.`, an `@import` string's file as it opens and after each `/`.
+    completionProvider: struct { triggerCharacters: []const []const u8 = &.{ ".", "\"", "/" } } = .{},
+    /// Rename, asked first whether the name may be renamed (`textDocument/prepareRename`).
+    renameProvider: struct { prepareProvider: bool = true } = .{},
+    /// The document as `zig fmt` writes it.
+    documentFormattingProvider: bool = true,
+    /// A glint finding's fix as a quick fix.
+    codeActionProvider: struct { codeActionKinds: []const []const u8 = &.{"quickfix"} } = .{},
+    documentSymbolProvider: bool = true,
+    workspaceSymbolProvider: bool = true,
+    callHierarchyProvider: bool = true,
+    signatureHelpProvider: ?SignatureHelpOptions = null,
+    pub const strand = .{ .fields = .{ .signatureHelpProvider = .{ .omit = .null_value } } };
+};
+
+/// The characters that ask for a call's signature, and those that ask again while one is shown.
+pub const SignatureHelpOptions = struct {
+    triggerCharacters: []const []const u8 = &.{ "(", "," },
+    retriggerCharacters: []const []const u8 = &.{")"},
 };
 
 pub const TextDocumentIdentifier = struct { uri: []const u8 };
@@ -196,6 +218,44 @@ pub const Hover = struct {
     pub const strand = .{ .fields = .{ .writtenType = .{ .omit = .default_value } } };
 };
 
+/// Text and what it is written in: `markdown` or `plaintext`.
+pub const MarkupContent = struct { kind: []const u8, value: []const u8 };
+
+/// `textDocument/signatureHelp`'s answer: what the call at the cursor may call, and which
+/// parameter the argument there is.
+pub const SignatureHelp = struct {
+    signatures: []const SignatureInformation,
+    activeSignature: u32 = 0,
+    activeParameter: ?u32 = null,
+    pub const strand = .{ .fields = .{ .activeParameter = .{ .omit = .null_value } } };
+};
+
+pub const SignatureInformation = struct {
+    label: []const u8,
+    documentation: ?MarkupContent = null,
+    parameters: ?[]const ParameterInformation = null,
+    pub const strand = .{ .fields = .{ .documentation = .{ .omit = .null_value }, .parameters = .{ .omit = .null_value } } };
+};
+
+pub const ParameterInformation = struct {
+    label: Label,
+
+    /// The parameter's text, which the signature's label holds, or, to an editor that takes it
+    /// (`labelOffsetSupport`), where in that label it is: from and to, counted in UTF-16 units
+    /// whatever encoding positions are in (LSP 3.17, `ParameterInformation`).
+    pub const Label = union(enum) {
+        text: []const u8,
+        offsets: [2]u32,
+
+        pub fn strandSerialize(self: Label, access: anytype) @TypeOf(access.*).Error!void {
+            return switch (self) {
+                .text => |text| access.write(text),
+                .offsets => |offsets| access.write(offsets),
+            };
+        }
+    };
+};
+
 /// `textDocument/formatting`'s params: the editor's options are not read, as `zig fmt` has none.
 pub const DocumentFormattingParams = struct { textDocument: TextDocumentIdentifier };
 
@@ -307,7 +367,7 @@ pub const PublishDiagnosticsParams = struct {
 };
 
 /// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
-const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, Failure };
+const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, ServerCapabilities, SignatureHelp, SignatureInformation, Failure };
 
 /// `bytes`, a message's body or a value in one, as a `T`, its strings in `bytes` or on `a`. A member
 /// comlink does not read is passed over. A byte or an escape that is no Unicode is read as U+FFFD:

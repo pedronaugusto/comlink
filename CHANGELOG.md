@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The compiler's errors in the file, from the same compile: moved with their lines, gone once a line
   of theirs is edited, and shown for files no editor has open. One reported in a dependency or in
   Zig's library is shown at the package's line that led to it.
+- Signature help: what the call at the cursor takes, and which parameter the argument there is.
 
 ### Changed
 
