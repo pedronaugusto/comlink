@@ -490,6 +490,8 @@ fn unmoved(code: Code, local: Local, uses: []const Node.Index) Error!?[]const u8
     if (std.mem.find(u8, code.text(local.value), "\\\\") != null) return "a multiline string takes whole lines";
     for (uses) |use| {
         if (code.reading.model().functionOf(tree.nodeMainToken(use)) != local.function) return "a function declared inside this one uses it";
+        // A container's own declaration, where what the value names may be another thing.
+        if (code.statementOf(use) == null) return "a declaration inside this function uses it";
         if (placeUsed(code, use, false)) return "its address is taken";
         const up = code.above(use) orelse return "a use of it is no part of an expression";
         if (tree.nodeTag(up) == .assign and std.mem.eql(u8, tree.tokenSlice(tree.firstToken(up)), "_")) return "it is discarded, which its value could not be";
@@ -649,6 +651,7 @@ test "a constant whose value may be another at its use is not inlined" {
     try expectMade(.inlined, "fn f(s: *S) void {\n    const «»m = s.pop();\n    g(m + m);\n}\n", .refused);
     try expectMade(.inlined, "fn f(s: *S) void {\n    const «»m = s.count;\n    while (m != 0) s.pop();\n}\n", .refused);
     try expectMade(.inlined, "fn f(n: u8) void {\n    const «»m = n + 1;\n    g(&m);\n}\n", .refused);
+    try expectMade(.inlined, "fn f() void {\n    const «»m = @This();\n    const T = struct { x: ?*const m };\n    g(T{ .x = null });\n}\n", .refused);
     try expectMade(.inlined, "fn f() void {\n    const «»m = .{ .a = 1 };\n    g(m);\n}\n", .refused);
     try expectMade(.inlined, "fn f(n: u8) void {\n    var «»m = n;\n    m += 1;\n}\n", .none);
     try expectMade(.inlined, "const «»m = 1;\nfn f() u8 {\n    return m;\n}\n", .none);
