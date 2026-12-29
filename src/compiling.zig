@@ -226,7 +226,7 @@ const Session = struct {
             letGo(given);
             return error.Closed;
         }
-        const built = given catch |err| switch (err) {
+        const built: ?Built = given catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Stopped by the save.
             error.Canceled => null,
