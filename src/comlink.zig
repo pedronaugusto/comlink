@@ -27,6 +27,8 @@ pub const faults = @import("faults.zig");
 pub const signature = @import("signature.zig");
 /// A document's names by what they name.
 pub const tokens = @import("tokens.zig");
+/// The types and parameter names a document leaves out.
+pub const hints = @import("hints.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");
 /// The Zig comlink reads `std` from.

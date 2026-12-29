@@ -4,6 +4,7 @@
 const std = @import("std");
 const compiling = @import("compiling.zig");
 const Workspace = @import("Workspace.zig");
+const hints = @import("hints.zig");
 const test_paths = @import("test_paths");
 
 const build_text =
@@ -321,6 +322,12 @@ test "a package whose build declares nothing for it is compiled for its types, i
     const found = (try workspace.definition(arena.allocator(), id, use)).?;
     try std.testing.expectEqual(std.mem.find(u8, plain_text, "sum(").?, found.start);
     try std.testing.expect(!found.written);
+    // The type `inner` does not write is hinted, and none of `boxed`, which writes its own.
+    const inner_end = std.mem.find(u8, plain_text, "const inner").? + "const inner".len;
+    const hinted = try hints.of(&workspace, arena.allocator(), id, 0, plain_text.len);
+    try std.testing.expectEqual(1, hinted.len);
+    try std.testing.expectEqual(inner_end, hinted[0].at);
+    try std.testing.expectStringEndsWith(hinted[0].text, "Point");
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "zig-out", .{}));
 }
 

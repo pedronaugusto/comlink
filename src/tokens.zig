@@ -128,7 +128,7 @@ const Names = struct {
         const place = names.places.get(token) orelse return null; // A label, or `_`.
         const spelling = tree.tokenSlice(token);
         if (place == .bound and tree.nodeTag(place.bound) == .identifier and std.zig.primitives.isPrimitive(spelling)) {
-            return if (isType(spelling)) .{ .kind = .type, .modifiers = .{ .defaultLibrary = true } } else .{ .kind = .keyword };
+            return if (Workspace.primitiveType(spelling)) .{ .kind = .type, .modifiers = .{ .defaultLibrary = true } } else .{ .kind = .keyword };
         }
         const name = try Workspace.identifierText(names.a, spelling);
         return switch (try Workspace.namedAt(&names.reading.types, names.reading.here, tree, place, name)) {
@@ -197,7 +197,7 @@ const Names = struct {
         const variable = tree.fullVarDecl(record.node) orelse return .variable;
         const value = variable.ast.init_node.unwrap() orelse return .variable;
         return switch (tree.nodeTag(value)) {
-            .identifier => if (isType(tree.tokenSlice(tree.nodeMainToken(value)))) .type else .variable,
+            .identifier => if (Workspace.primitiveType(tree.tokenSlice(tree.nodeMainToken(value)))) .type else .variable,
             .optional_type, .array_type, .array_type_sentinel, .ptr_type_aligned, .ptr_type_sentinel, .ptr_type, .ptr_type_bit_range, .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto, .error_union, .error_set_decl, .merge_error_sets => .type,
             else => .variable,
         };
@@ -212,12 +212,6 @@ const Names = struct {
         return .namespace;
     }
 };
-
-/// Whether `spelling` is a type of the language's, not one of its values.
-fn isType(spelling: []const u8) bool {
-    for ([_][]const u8{ "true", "false", "null", "undefined" }) |value| if (std.mem.eql(u8, spelling, value)) return false;
-    return std.zig.primitives.isPrimitive(spelling);
-}
 
 const t = std.testing;
 

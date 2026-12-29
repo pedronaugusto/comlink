@@ -1221,6 +1221,13 @@ fn named(tag: std.zig.Token.Tag) bool {
     return tag == .identifier or tag == .string_literal;
 }
 
+/// Whether `spelling` is a type of the language's (`u8`, `anyerror`), not one of its values (`true`).
+pub fn primitiveType(spelling: []const u8) bool {
+    for ([_][]const u8{ "true", "false", "null", "undefined" }) |value| if (std.mem.eql(u8, spelling, value)) return false;
+    return std.zig.primitives.isPrimitive(spelling);
+}
+
+/// Where `token` starts and ends.
 pub fn tokenSpan(tree: *const std.zig.Ast, token: std.zig.Ast.TokenIndex) struct { u32, u32 } {
     const start = tree.tokens.items(.start)[token];
     return .{ start, start + @as(u32, @intCast(tree.tokenSlice(token).len)) };

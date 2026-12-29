@@ -19,6 +19,7 @@ const compiling = @import("compiling.zig");
 const faults = @import("faults.zig");
 const signature = @import("signature.zig");
 const tokens = @import("tokens.zig");
+const hints = @import("hints.zig");
 const seam = @import("input.zig");
 const Policy = glint.Policy;
 const Server = @This();
@@ -66,7 +67,7 @@ pub const Event = union(enum) {
 
 /// A request answered from the workspace by a task, or an open document's lint, which no one
 /// asked and which runs only when no request waits.
-pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, semantic_tokens, lint };
+pub const Query = enum { definition, references, hover, completion, prepare_rename, rename, formatting, code_action, document_symbol, workspace_symbol, prepare_calls, incoming_calls, outgoing_calls, signature_help, semantic_tokens, inlay_hint, lint };
 
 /// A query asked and not yet answered: its id, kind and params, on the server's allocator; a
 /// lint's id and params empty, its document `file`.
@@ -93,6 +94,12 @@ pub const Client = struct {
 
     /// Semantic tokens; null where it takes none.
     colours: ?Colours = null,
+
+    /// Inlay hints; null where it takes none.
+    hints: ?struct {
+        /// Whether it asks for them again when told to (`workspace/inlayHint/refresh`).
+        refresh: bool,
+    } = null,
 
     pub const Colours = struct {
         range: bool = true,
@@ -134,6 +141,7 @@ pub const Client = struct {
             for (taken.tokenTypes) |each| if (std.meta.stringToEnum(tokens.Kind, each)) |kind| colours.kinds.insert(kind);
             if (colours.range or colours.full) client.colours = colours;
         }
+        if (document_features.inlayHint != null) client.hints = .{ .refresh = if (given.workspace) |all| (if (all.inlayHint) |each| each.refreshSupport else false) else false };
         return client;
     }
 
@@ -153,6 +161,7 @@ pub const Client = struct {
                 .range = colours.range,
                 .full = colours.full,
             } else null,
+            .inlayHintProvider = if (client.hints == null) null else true,
         };
     }
 };
@@ -707,6 +716,8 @@ fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []c
         .signature_help
     else if (std.mem.eql(u8, method, "textDocument/semanticTokens/full") or std.mem.eql(u8, method, "textDocument/semanticTokens/range"))
         .semantic_tokens
+    else if (std.mem.eql(u8, method, "textDocument/inlayHint"))
+        .inlay_hint
     else
         return self.fail(a, id, .method_not_found, method);
     {
@@ -808,7 +819,7 @@ fn compose(self: *Server, pending: Pending) Answer {
     const id: strand.json.Raw = .{ .bytes = pending.id };
     switch (pending.query) {
         // Asked at every key, of one document.
-        .signature_help, .semantic_tokens => try self.workspace.beginDocument(),
+        .signature_help, .semantic_tokens, .inlay_hint => try self.workspace.beginDocument(),
         else => try self.workspace.begin(),
     }
     switch (pending.query) {
@@ -915,6 +926,11 @@ fn compose(self: *Server, pending: Pending) Answer {
             const given = protocol.read(protocol.SemanticTokensParams, a, pending.params) catch
                 return self.encode(failure(id, .invalid_params, "the params are no semantic tokens params"));
             return self.answered(a, id, self.semanticTokens(a, given));
+        },
+        .inlay_hint => {
+            const given = protocol.read(protocol.InlayHintParams, a, pending.params) catch
+                return self.encode(failure(id, .invalid_params, "the params are no inlay hint params"));
+            return self.answered(a, id, self.inlayHints(a, given));
         },
     }
 }
@@ -1607,6 +1623,21 @@ fn semanticTokens(self: *Server, a: std.mem.Allocator, given: protocol.SemanticT
     return .{ .data = data.items };
 }
 
+/// The types and parameter names the part of the document asked for leaves out.
+fn inlayHints(self: *Server, a: std.mem.Allocator, given: protocol.InlayHintParams) ![]const protocol.InlayHint {
+    const id, const text = try self.textOf(a, given.textDocument.uri) orelse return &.{};
+    // Of a text its editor does not hold, the places are others.
+    if (self.workspace.apart(id)) return error.DocumentApart;
+    const found = try hints.of(&self.workspace, a, id, position.offset(text, given.range.start, self.encoding), position.offset(text, given.range.end, self.encoding));
+    const lines = try self.workspace.linesOf(id, self.encoding);
+    const out = try a.alloc(protocol.InlayHint, found.len);
+    for (out, found) |*to, hint| to.* = switch (hint.kind) {
+        .type => .{ .position = lines.of(hint.at), .label = try std.mem.concat(a, u8, &.{ ": ", hint.text }), .kind = 1 },
+        .parameter => .{ .position = lines.of(hint.at), .label = try std.mem.concat(a, u8, &.{ hint.text, ":" }), .kind = 2, .paddingRight = true },
+    };
+    return out;
+}
+
 /// What may be written at the position, each an edit of the text the editor holds.
 fn completion(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !?protocol.CompletionList {
     const id = try self.document(a, given.textDocument.uri) orelse return null;
@@ -1874,6 +1905,7 @@ fn notify(self: *Server, a: std.mem.Allocator, method: []const u8, params: anyty
 fn askAgain(self: *Server, a: std.mem.Allocator) !void {
     if (self.state != .running) return;
     if (self.client.colours) |colours| if (colours.refresh) try self.ask(a, "workspace/semanticTokens/refresh");
+    if (self.client.hints) |taken| if (taken.refresh) try self.ask(a, "workspace/inlayHint/refresh");
 }
 
 /// Sends a request of comlink's own, under an id no editor's is taken for.
@@ -2739,4 +2771,20 @@ test "semantic tokens are written by the legend announced, relative to the token
     try std.testing.expectError(error.DocumentNotParsed, server.semanticTokens(a, .{ .textDocument = .{ .uri = "file:///w/f.zig" } }));
     _ = try server.step(a, .{ .compile = try madeBuild(1, "", "", &.{}) });
     try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":\"comlink/1\",\"method\":\"workspace/semanticTokens/refresh\"}"});
+}
+
+test "inlay hints are written as an editor shows them, a parameter's before its argument" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const server = &harness.server;
+    const a = harness.arena.allocator();
+    server.client = .of(try protocol.read(protocol.ClientCapabilities, a, "{\"textDocument\":{\"inlayHint\":{\"dynamicRegistration\":true}}}"));
+    try std.testing.expectEqual(true, server.client.offered(.@"utf-16").inlayHintProvider);
+    const id = try server.workspace.file("/w/h.zig");
+    try server.workspace.update(id, "fn f(all: []const u8) void {\n    f(all[1..]);\n}\n");
+    const whole: protocol.Range = .{ .start = .{ .line = 0, .character = 0 }, .end = .{ .line = 3, .character = 0 } };
+    var out: std.Io.Writer.Allocating = .init(a);
+    try protocol.write(&out.writer, a, try server.inlayHints(a, .{ .textDocument = .{ .uri = "file:///w/h.zig" }, .range = whole }));
+    try std.testing.expectEqualStrings("[{\"position\":{\"line\":1,\"character\":6},\"label\":\"all:\",\"kind\":2,\"paddingRight\":true}]", out.written());
 }

@@ -74,9 +74,11 @@ pub const ClientCapabilities = struct {
             tokenTypes: []const []const u8 = &.{},
             augmentsSyntaxTokens: bool = false,
         } = null,
+        inlayHint: ?struct {} = null,
     } = null,
     workspace: ?struct {
         semanticTokens: ?struct { refreshSupport: bool = false } = null,
+        inlayHint: ?struct { refreshSupport: bool = false } = null,
     } = null,
 
     /// Whether a member that is a bool or an object says the editor takes what it names.
@@ -115,9 +117,11 @@ pub const ServerCapabilities = struct {
     callHierarchyProvider: bool = true,
     signatureHelpProvider: ?SignatureHelpOptions = null,
     semanticTokensProvider: ?SemanticTokensOptions = null,
+    inlayHintProvider: ?bool = null,
     pub const strand = .{ .fields = .{
         .signatureHelpProvider = .{ .omit = .null_value },
         .semanticTokensProvider = .{ .omit = .null_value },
+        .inlayHintProvider = .{ .omit = .null_value },
     } };
 };
 
@@ -293,6 +297,19 @@ pub const SemanticTokensParams = struct { textDocument: TextDocumentIdentifier, 
 /// units, then the type and modifiers by the legend announced.
 pub const SemanticTokens = struct { data: []const u32 };
 
+/// `textDocument/inlayHint`'s params: the part of the document an editor shows.
+pub const InlayHintParams = struct { textDocument: TextDocumentIdentifier, range: Range };
+
+/// A text an editor shows at a position, which the document does not hold: a type (kind 1) or a
+/// parameter's name (2).
+pub const InlayHint = struct {
+    position: Position,
+    label: []const u8,
+    kind: u8,
+    paddingRight: bool = false,
+    pub const strand = .{ .fields = .{ .paddingRight = .{ .omit = .default_value } } };
+};
+
 /// `textDocument/formatting`'s params: the editor's options are not read, as `zig fmt` has none.
 pub const DocumentFormattingParams = struct { textDocument: TextDocumentIdentifier };
 
@@ -404,7 +421,7 @@ pub const PublishDiagnosticsParams = struct {
 };
 
 /// Every type comlink writes to the editor, but a reply's `result`, which LSP makes nullable.
-const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, ServerCapabilities, SignatureHelp, SignatureInformation, SemanticTokens, Failure };
+const outgoing = .{ Location, Hover, DocumentSymbol, SymbolInformation, CallHierarchyItem, IncomingCall, OutgoingCall, CodeAction, PrepareRename, WorkspaceEdit, CompletionList, CompletionItem, TextEdit, Diagnostic, Diagnostic.Related, PublishDiagnosticsParams, InitializeResult, ServerCapabilities, SignatureHelp, SignatureInformation, SemanticTokens, InlayHint, Failure };
 
 /// `bytes`, a message's body or a value in one, as a `T`, its strings in `bytes` or on `a`. A member
 /// comlink does not read is passed over. A byte or an escape that is no Unicode is read as U+FFFD:
