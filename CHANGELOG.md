@@ -13,6 +13,8 @@ For Zig code that imports the `comlink` module; an editor or Claude Code changes
 - `hook.isZigTree` returns `std.Io.Cancelable!bool`, where it returned a `bool`: write `try` before it.
 - `Watch.serve` returns `error.Canceled` once it is canceled, where it returned as if its session had
   ended. `Watch.held` has a member more, private to the watcher.
+- `Server.serve` and `Server.run` return `error.Canceled` when they are canceled while they wait for a
+  message, where they returned the status of a session that ended without `exit`.
 
 ### Added
 
@@ -49,7 +51,10 @@ For Zig code that imports the `comlink` module; an editor or Claude Code changes
 ### Fixed
 
 - `hook.run` and `hook.isZigTree` return `error.Canceled` when they are canceled while they look for a
-  Zig tree.
+  Zig tree, and `hook.run` and `Watch.ask` when they are while they ask the session's watcher.
+- `Watch.init` and `Watch.answer` return `error.Canceled` when they are canceled while they look at a
+  tree's files for the first time.
+- A canceled `Server` does not take the `build.zig` it was looking for as one that cannot be read.
 - `Watch.serve` ends when it is canceled while it takes an old socket away or waits for a hook's
   question, and takes its files away then too.
 - A session's watcher that hears of no new files any more, as its events ended, looks through the

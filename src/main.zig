@@ -80,9 +80,12 @@ pub fn main(init: std.process.Init) !void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     // Without Zig's library, `std` names nothing; everything else still answers.
-    const zig_lib = comlink.toolchain.libDir(arena.allocator(), io, cli.zig) catch |err| blk: {
-        log.warn("`{s} env` named no library directory ({t}): `std` names nothing", .{ cli.zig, err });
-        break :blk null;
+    const zig_lib = comlink.toolchain.libDir(arena.allocator(), io, cli.zig) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => blk: {
+            log.warn("`{s} env` named no library directory ({t}): `std` names nothing", .{ cli.zig, err });
+            break :blk null;
+        },
     };
     if (zig_lib) |lib| log.info("std from {s}", .{lib});
     var input_buffer: [64 * 1024]u8 = undefined;
@@ -114,7 +117,11 @@ fn hook(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, event: comlink
         else => |other| return other,
     };
     const claude: ?comlink.Watch.Pid = if (environ.get("CLAUDE_PID")) |text| std.fmt.parseInt(comlink.Watch.Pid, text, 10) catch null else null;
-    const program = std.process.executablePathAlloc(io, a) catch null;
+    const program: ?[]const u8 = std.process.executablePathAlloc(io, a) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        // Not told its own path, the hook starts no watcher.
+        else => null,
+    };
     const told = try comlink.hook.run(gpa, io, a, event, given, claude, try sockets(a, environ), .{ .program = program });
     try comlink.hook.write(&stdout.interface, event, told);
     try stdout.interface.flush();

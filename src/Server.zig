@@ -422,14 +422,18 @@ pub fn run(self: *Server, input: *std.Io.Reader) !u8 {
 }
 
 /// The dispatcher's loop: each event from `events` in order until the session ends, and the
-/// status the process ends with. `run` feeds it from stdin; a test may feed it itself.
+/// status the process ends with, or `error.Canceled` once it is canceled. `run` feeds it from stdin;
+/// a test may feed it itself.
 pub fn serve(self: *Server) !u8 {
     defer self.abandon();
     var arena: std.heap.ArenaAllocator = .init(self.gpa);
     defer arena.deinit();
     while (true) {
         _ = arena.reset(.retain_capacity);
-        const event = self.events.getOne(self.io) catch return self.exitStatus();
+        const event = self.events.getOne(self.io) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            error.Closed => return self.exitStatus(),
+        };
         if (try self.step(arena.allocator(), event)) |status| return status;
     }
 }
@@ -526,6 +530,7 @@ fn startFolder(self: *Server, a: std.mem.Allocator, folder: *Folder) !void {
     if (folder.scripted) return;
     const manifest = try std.Io.Dir.path.join(a, &.{ folder.open.root, Policy.manifest_path });
     folder.package = if (std.Io.Dir.cwd().access(self.io, manifest, .{})) true else |err| switch (err) {
+        error.Canceled => |e| return e,
         error.FileNotFound => false,
         else => no: {
             log.warn("{s} cannot be read ({s}): its documents are not linted", .{ manifest, @errorName(err) });
@@ -535,6 +540,7 @@ fn startFolder(self: *Server, a: std.mem.Allocator, folder: *Folder) !void {
     for (try self.openIn(a, folder)) |id| try self.queueLint(id, .last);
     const script = try std.Io.Dir.path.join(a, &.{ folder.open.root, "build.zig" });
     std.Io.Dir.cwd().access(self.io, script, .{}) catch |err| switch (err) {
+        error.Canceled => |e| return e,
         error.FileNotFound => return, // No build: no modules.
         else => return log.warn("{s} cannot be read ({s}): no modules", .{ script, @errorName(err) }),
     };
@@ -2845,6 +2851,35 @@ test "a document's symbols, however many are left, stop at a cancel" {
     };
     var task = try Harness.io.concurrent(asked.symbols, .{ &harness.server, harness.arena.allocator(), &harness.gate });
     try std.testing.expectError(error.Canceled, task.cancel(Harness.io));
+}
+
+test "a session canceled while it waits for a message ends canceled, not as its editor's exit" {
+    var out: std.Io.Writer.Allocating = .init(Harness.gpa);
+    defer out.deinit();
+    var server: Server = undefined;
+    try server.init(Harness.gpa, Harness.io, &out.writer, .{});
+    defer server.deinit();
+    var storage: [1]Event = undefined;
+    server.events = .init(&storage);
+    var serving = try Harness.io.concurrent(serve, .{&server});
+    try std.testing.expectError(error.Canceled, serving.cancel(Harness.io));
+}
+
+test "a session canceled as it looks for a folder's build is told so" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const opened = try harness.folder();
+    const fio = try @import("shakedown").FaultIo.init(Harness.gpa, Harness.io, .{});
+    defer fio.deinit();
+    harness.server.io = fio.io();
+    defer harness.server.io = Harness.io;
+    // The package's manifest is looked for, then its build.zig.
+    for ([_]u32{ 1, 2 }) |n| {
+        try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirAccess, .n = n } }, .fault = .cancel }});
+        try std.testing.expectError(error.Canceled, harness.server.startFolder(harness.arena.allocator(), opened));
+        try std.testing.expect(!opened.scripted);
+    }
 }
 
 test "a request that cannot be started nor refused is let go once" {

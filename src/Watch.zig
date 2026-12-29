@@ -256,8 +256,11 @@ const Held = struct {
                         log.warn("{s}/{s} is not watched: {t}", .{ root, entry.path, err });
                         continue;
                     };
-                    // A file that cannot be looked at now is unstamped: named at the next question.
-                    const stamp: ?Stamp = if (!seeding) null else if (entry.dir.statFile(io, entry.basename, .{})) |stat| .of(stat) else |_| null;
+                    const stamp: ?Stamp = if (!seeding) null else if (entry.dir.statFile(io, entry.basename, .{})) |stat| .of(stat) else |err| switch (err) {
+                        error.Canceled => return error.Canceled,
+                        // A file that cannot be looked at now is unstamped: named at the next question.
+                        else => null,
+                    };
                     try h.hold(gpa, path, stamp);
                 },
                 else => {},
@@ -475,19 +478,27 @@ pub fn read(a: std.mem.Allocator, text: []const u8) !?Answer {
 /// The longest answer a hook reads: past it the watcher is not one.
 pub const max_answer: usize = 4 << 20;
 
-/// Asks the session's watcher at `path`; null when none answers there.
+/// Asks the session's watcher at `path`; null when none answers there, and `error.Canceled` when
+/// the asking is canceled.
 pub fn ask(io: std.Io, a: std.mem.Allocator, path: []const u8, request: Request) !?Answer {
     const address = try std.Io.net.UnixAddress.init(path);
-    var stream = address.connect(io) catch return null;
+    var stream = address.connect(io) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => return null,
+    };
     defer stream.close(io);
     var out_buffer: [512]u8 = undefined;
     var out = stream.writer(io, &out_buffer);
-    try writeRequest(&out.interface, request);
-    try out.interface.flush();
+    const end: aegis.io.WriteEnd = .fromStream(&out);
+    writeRequest(end.writer(), request) catch |err| return end.settle(err);
+    end.writer().flush() catch |err| return end.settle(err);
     try stream.shutdown(io, .send);
     var in_buffer: [4096]u8 = undefined;
     var in = input.socket(io, stream, &in_buffer);
-    const text = try input.watcher(&in.interface, a, max_answer);
+    const text = input.watcher(&in.interface, a, max_answer) catch |err| switch (err) {
+        error.ReadFailed => |e| return aegis.io.ReadEnd.fromStream(&in).settle(e),
+        else => |e| return e,
+    };
     return read(a, text) catch null;
 }
 
@@ -712,6 +723,24 @@ test "a new .zig file is named though no event tells of it any more" {
         try std.testing.expectEqual(@as(usize, 1), named.len);
         try std.testing.expect(std.mem.endsWith(u8, named[0], new));
     }
+}
+
+test "a watch canceled as it looks at a file is told so, and the file is not held as one that changed" {
+    if (!supported) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.zig", .data = "const x = 1;\n" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const fio = try @import("shakedown").FaultIo.init(gpa, io, .{});
+    defer fio.deinit();
+    try fio.setPlan(&.{.{ .at = .{ .nth = .{ .call = .dirStatFile, .n = 1 } }, .fault = .cancel }});
+    var held: Held = .{ .names = .init(gpa) };
+    defer held.deinit(gpa);
+    try std.testing.expectError(error.Canceled, held.walk(gpa, fio.io(), root, true));
+    try std.testing.expectEqual(@as(usize, 0), held.files.count());
 }
 
 test "a watcher canceled while it waits for a hook's question is told so" {
