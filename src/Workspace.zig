@@ -1193,9 +1193,6 @@ pub const Reading = struct {
     types: glint.Typed,
     /// The document's place in the project.
     here: glint.Project.FileId,
-    /// How much longer the text read is than the document's, from the cursor on (`readAt`): 0 for the
-    /// document's own.
-    completed: usize = 0,
 
     pub fn end(reading: *Reading) void {
         reading.types.deinit();
@@ -1229,8 +1226,8 @@ pub fn readDocument(self: *Workspace, reading: *Reading, a: std.mem.Allocator, i
     reading.types = self.reader(&reading.projected, a);
 }
 
-/// `readDocument`, of a text being written: where it does not parse, it is read with the first of `names`
-/// and of `closers` at byte `at` that makes it, for this one question. Such a text has lines and
+/// `readDocument`, of a text being written: where it does not parse, it is read as `parsing` makes it
+/// parse, with one of `names` at byte `at`, for this one question. Such a text has lines and
 /// columns no compilation holds, and reads written types alone. False where none does: nothing
 /// is read, and there is nothing to end.
 pub fn readAt(self: *Workspace, reading: *Reading, a: std.mem.Allocator, id: FileId, at: usize, names: []const []const u8) ViewError!bool {
@@ -1245,7 +1242,6 @@ pub fn readAt(self: *Workspace, reading: *Reading, a: std.mem.Allocator, id: Fil
         .projected = try self.viewWith(&.{id}, Completed{ .id = id, .bytes = completed }),
         .types = undefined,
         .here = undefined,
-        .completed = completed.len - text.len,
     };
     reading.here = reading.projected.idOf(id).?;
     reading.types = self.reader(&reading.projected, a);
@@ -1619,15 +1615,26 @@ fn nameByte(byte: u8) bool {
 }
 
 /// `text` with the first of `names`, then of `closers`, at byte `at` that make it parse; `text`
-/// itself where it parses as it is and a name is empty. Null where none does.
+/// itself where it parses as it is and a name is empty. After the closers, a semicolon past the
+/// brackets that follow the byte: an editor writes the closing one with the opening. Null where none
+/// does.
 fn parsing(a: std.mem.Allocator, text: []const u8, at: usize, names: []const []const u8) std.mem.Allocator.Error!?[:0]const u8 {
-    for (names) |name| for (closers) |closer| {
-        const candidate = try std.mem.concatWithSentinel(a, u8, &.{ text[0..at], name, closer, text[at..] }, 0);
-        var tree = try std.zig.Ast.parse(a, candidate, .{ .mode = .zig });
-        defer tree.deinit(a);
-        if (tree.errors.len == 0) return candidate;
-    };
+    const past = std.mem.findNonePos(u8, text, at, ")]}") orelse text.len;
+    for (names) |name| {
+        for (closers) |closer| {
+            if (try parsed(a, &.{ text[0..at], name, closer, text[at..] })) |whole| return whole;
+        }
+        if (past != at) if (try parsed(a, &.{ text[0..at], name, text[at..past], ";", text[past..] })) |whole| return whole;
+    }
     return null;
+}
+
+/// `parts` as one text; null where it does not parse.
+fn parsed(a: std.mem.Allocator, parts: []const []const u8) std.mem.Allocator.Error!?[:0]const u8 {
+    const candidate = try std.mem.concatWithSentinel(a, u8, parts, 0);
+    var tree = try std.zig.Ast.parse(a, candidate, .{ .mode = .zig });
+    defer tree.deinit(a);
+    return if (tree.errors.len == 0) candidate else null;
 }
 
 /// Each file as `Plain` gives it, but `id`, whose bytes are `bytes`.

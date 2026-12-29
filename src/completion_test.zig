@@ -97,6 +97,18 @@ test "a member access with no member yet offers the value's fields and functions
     try t.expectEqual(Workspace.Completion.Kind.field, found.items[0].kind);
 }
 
+test "the brackets an editor closed itself leave a statement that lacks its semicolon readable" {
+    const a = t.allocator;
+    for ([_][2][]const u8{ .{ "use(p.", ")" }, .{ "use(.{p.", "})" } }) |around| {
+        const text, const at = try written(a, around[0], around[1]);
+        defer a.free(text);
+        var fixture: Fixture = undefined;
+        try fixture.init(text);
+        defer fixture.deinit();
+        try t.expectEqualStrings("x y sum", try fixture.offered(at));
+    }
+}
+
 test "a name half written is replaced whole, and a type offers its declarations, not its fields" {
     const a = t.allocator;
     const text, const at = try written(a, "Point.ori", "");
