@@ -295,7 +295,11 @@ pub fn sourcePath(a: std.mem.Allocator, c: *const Configuration, source: Configu
             &.{ directory.spelled, package.root_path.slice(c), named.sub_path.slice(c) }
         else
             &.{ directory.spelled, named.sub_path.slice(c) },
-        .relative => |named| if (named.flags.base == .cwd) &.{ directory.spelled, named.sub_path.slice(c) } else return null,
+        .relative => |named| switch (named.flags.base) {
+            // The build runs in the package's directory.
+            .cwd, .build_root => &.{ directory.spelled, named.sub_path.slice(c) },
+            else => return null,
+        },
         .generated => return null,
     };
     return try spelled(a, directory.spelled, directory.real, try std.Io.Dir.path.resolveAlloc(a, from));
