@@ -261,8 +261,8 @@ fn ask(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, how: Candidate,
     try program.start(gpa, io, .{ .argv = &argv, .root = how.cwd, .environ = how.environ });
     defer program.end();
     const found = converse(a, &program, name) catch |err| switch (err) {
-        // It ended before it answered: a panic, a crash, an exit.
-        error.EndOfStream => return .{ .failed = .{ .why = "ended its program", .wrote = try readable(a, try program.said()) } },
+        // It ended before it answered, or before it was asked: a panic, a crash, an exit.
+        error.EndOfStream, error.BrokenPipe => return .{ .failed = .{ .why = "ended its program", .wrote = try readable(a, try program.said()) } },
         // Its runner answers on the output it wrote to.
         error.UnexpectedTestMessage, error.MalformedTestMessage => return .{ .failed = .{ .why = "wrote to its standard output, which its runner answers on", .wrote = "" } },
         else => |other| return other,
@@ -270,7 +270,7 @@ fn ask(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, how: Candidate,
         try program.finish();
         return null;
     };
-    const why = switch (found.status) {
+    const why: []const u8 = switch (found.status) {
         0 => if (found.leaks != 0)
             try a.print("leaked {d} allocations", .{found.leaks})
         else if (found.logged != 0)
