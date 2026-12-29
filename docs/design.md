@@ -29,6 +29,7 @@ own.
 | `textDocument/documentHighlight` | The document's places that name what the cursor is on, those that write it apart | the binder and `glint.Typed`, over the document alone (`src/highlight.zig`) |
 | `textDocument/foldingRange`, `textDocument/selectionRange` | What may be hidden: brackets, comments, imports, string lines; and what a selection grows to | the document's tokens and tree alone (`src/folding.zig`, `src/selection.zig`) |
 | builtins, keywords, primitive types and snippets in completion; hover and signature help of a builtin | The language's own words | the tokenizer's keywords, the compiler's primitive names, and the builtins of the `doc/langref.html` beside the library of the Zig the project uses (`src/words.zig`) |
+| `textDocument/codeAction`, quick fixes and sorted imports | A name never used or never changed, a discard of a used one, a name declared nowhere; the imports in order | AstGen's errors of the document's own text and its tree (`src/fixes.zig`, `src/importing.zig`); for a missing import the build's modules and the package's files, listed when such a name is asked about |
 | `$/cancelRequest` | The request's task is cancelled | `std.Io` cancellation |
 
 ## Data layout
@@ -306,6 +307,20 @@ Where a package manager put it elsewhere, a builtin has its name and how many ar
 no signature is made up. Keywords and types come after every name the program declares. A function is
 completed with a place for each argument only to an editor with `snippetSupport`, and not where
 its arguments are written already. None of it depends on a compile.
+
+**What may be done about a place** (`src/action.zig`). Whatever offers a change makes one thing: the
+edits of one document, or the sentence that says why it cannot be made, which an editor with
+`disabledSupport` shows. The edits go out with the version they were counted in where the editor
+takes `documentChanges`, as a rename's do. An action about the whole file is offered when someone asks for it,
+not as the cursor moves.
+
+**Fixes of names** (`src/fixes.zig`, `src/importing.zig`). They are made from the errors AstGen gives of the
+text as it is now, so none is ever of an older text, and no compile is waited for. A missing import is
+offered only where Zig would take it: a module the build gives the file's module, or a file in the
+directory of that module's root that no other module has; where no build said which module it is, a file
+under its own directory. A name that something else in the file already has is offered nothing.
+The imports are sorted run by run (`std`, modules, files), a run ending at an empty line or a comment of its
+own, so what was grouped stays so.
 
 ## Whole packages
 

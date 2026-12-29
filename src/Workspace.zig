@@ -988,7 +988,7 @@ pub fn indexProject(self: *Workspace, given_root: []const u8) ReadError!void {
 
 /// Whether `file_path` is the project's own: under its root, outside the copies of its
 /// dependencies (`zig-pkg`) and its caches. Both paths are canonical (`projectRoot`, `file`).
-fn within(project_root: []const u8, file_path: []const u8) bool {
+pub fn within(project_root: []const u8, file_path: []const u8) bool {
     return withinIn(host, project_root, file_path);
 }
 

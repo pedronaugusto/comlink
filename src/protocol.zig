@@ -2,6 +2,7 @@
 //! (unknown members ignored) and writes. Only the members comlink reads are declared.
 const std = @import("std");
 const strand = @import("strand");
+const Raw = strand.json.Raw;
 const position = @import("position.zig");
 const rpc = @import("rpc.zig");
 
@@ -80,10 +81,12 @@ pub const ClientCapabilities = struct {
         completion: ?struct { completionItem: ?struct { snippetSupport: bool = false } = null } = null,
         foldingRange: ?struct { rangeLimit: ?u32 = null, lineFoldingOnly: bool = false } = null,
         selectionRange: ?struct {} = null,
+        codeAction: ?struct { codeActionLiteralSupport: ?strand.json.Raw = null, disabledSupport: bool = false } = null,
     } = null,
     workspace: ?struct {
         semanticTokens: ?struct { refreshSupport: bool = false } = null,
         inlayHint: ?struct { refreshSupport: bool = false } = null,
+        workspaceEdit: ?struct { documentChanges: bool = false } = null,
     } = null,
 
     /// Whether a member that is a bool or an object says the editor takes what it names.
@@ -116,6 +119,7 @@ pub const ServerCapabilities = struct {
     /// The document as `zig fmt` writes it.
     documentFormattingProvider: bool = true,
     /// A glint finding's fix as a quick fix.
+    /// To an editor that takes actions of a kind, a fix of a compile error and the imports in order too.
     codeActionProvider: struct { codeActionKinds: []const []const u8 = &.{"quickfix"} } = .{},
     documentSymbolProvider: bool = true,
     workspaceSymbolProvider: bool = true,
@@ -356,7 +360,13 @@ pub const DocumentFormattingParams = struct { textDocument: TextDocumentIdentifi
 pub const CodeActionParams = struct {
     textDocument: TextDocumentIdentifier,
     range: Range,
-    context: struct { diagnostics: []const strand.json.Raw = &.{} } = .{},
+    context: struct {
+        diagnostics: []const strand.json.Raw = &.{},
+        /// The kinds asked for, each with those under it; null for any.
+        only: ?[]const []const u8 = null,
+        /// 1 as someone asked for them, 2 as the cursor moved.
+        triggerKind: ?u8 = null,
+    } = .{},
 
     /// What a diagnostic must have for comlink to offer its fix.
     pub const Seen = struct {
@@ -367,13 +377,16 @@ pub const CodeActionParams = struct {
     };
 };
 
-/// A quick fix: its title, the diagnostic it fixes (as the editor sent it), and its edits.
+/// A change offered: its title and kind, the diagnostics it fixes (as the editor sent them), and its
+/// edits, or why it cannot be made.
 pub const CodeAction = struct {
     title: []const u8,
     kind: []const u8 = "quickfix",
-    diagnostics: []const strand.json.Raw,
-    edit: WorkspaceEdit,
-    isPreferred: bool = true,
+    diagnostics: ?[]const Raw = null,
+    edit: ?WorkspaceEdit = null,
+    isPreferred: ?bool = null,
+    disabled: ?struct { reason: []const u8 } = null,
+    pub const strand = .{ .fields = .{ .diagnostics = .{ .omit = .null_value }, .edit = .{ .omit = .null_value }, .isPreferred = .{ .omit = .null_value }, .disabled = .{ .omit = .null_value } } };
 };
 
 pub const RenameParams = struct {
@@ -385,9 +398,18 @@ pub const RenameParams = struct {
 /// `textDocument/prepareRename`'s answer: the name's range, and the name as the editor offers it.
 pub const PrepareRename = struct { range: Range, placeholder: []const u8 };
 
-/// `textDocument/rename`'s answer: each document's edits, by its URI.
+/// The edits of each document: by its URI, or, to an editor that takes those, each with the version
+/// its edits are counted in, which the editor refuses them for once it has another.
 pub const WorkspaceEdit = struct {
-    changes: Changes,
+    changes: ?Changes = null,
+    documentChanges: ?[]const TextDocumentEdit = null,
+    pub const strand = .{ .fields = .{ .changes = .{ .omit = .null_value }, .documentChanges = .{ .omit = .null_value } } };
+
+    /// A document's edits. Its version is null, which LSP writes out, for one that is not open.
+    pub const TextDocumentEdit = struct {
+        textDocument: struct { uri: []const u8, version: ?i32 },
+        edits: []const TextEdit,
+    };
 
     /// A JSON object keyed by URI.
     pub const Changes = struct {

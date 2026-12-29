@@ -23,6 +23,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Completion offers Zig's builtins, keywords, primitive types and snippets, and a function with a
   place for each argument where the editor takes snippets; hover and signature help describe a
   builtin as the installed Zig's language reference does.
+- Quick fixes for a local, parameter or capture never used, a `var` never changed and a discard of a
+  used name; a missing `@import` added; the imports sorted.
+- A rename's edits carry each document's version where the editor takes that.
 
 ### Changed
 

@@ -39,6 +39,12 @@ pub const folding = @import("folding.zig");
 pub const selection = @import("selection.zig");
 /// The language's keywords, types and builtins.
 pub const words = @import("words.zig");
+/// What a code action does to a document.
+pub const action = @import("action.zig");
+/// Quick fixes of what the compiler refuses of a document's names.
+pub const fixes = @import("fixes.zig");
+/// A file's imports, the missing ones and their order.
+pub const importing = @import("importing.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");
 /// The Zig comlink reads `std` from.

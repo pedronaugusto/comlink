@@ -22,6 +22,9 @@ const tokens = @import("tokens.zig");
 const type_definition = @import("type_definition.zig");
 const hints = @import("hints.zig");
 const highlight = @import("highlight.zig");
+const importing = @import("importing.zig");
+const fixes = @import("fixes.zig");
+const action = @import("action.zig");
 const words = @import("words.zig");
 const selection = @import("selection.zig");
 const folding = @import("folding.zig");
@@ -122,6 +125,13 @@ pub const Client = struct {
     } = null,
     /// Selection ranges.
     selections: bool = false,
+    /// Code actions by their kinds; null where it takes glint's fixes alone.
+    actions: ?struct {
+        /// Whether it shows one that cannot be made, and why.
+        refused: bool,
+    } = null,
+    /// Whether it takes a document's edits with the version they are counted in.
+    versioned: bool = false,
 
     pub const Colours = struct {
         range: bool = true,
@@ -143,6 +153,9 @@ pub const Client = struct {
 
     fn of(given: protocol.ClientCapabilities) Client {
         var client: Client = .{};
+        if (given.workspace) |all| if (all.workspaceEdit) |taken| {
+            client.versioned = taken.documentChanges;
+        };
         const document_features = given.textDocument orelse return client;
         if (document_features.documentSymbol) |taken| client.symbol_tree = taken.hierarchicalDocumentSymbolSupport;
         if (document_features.signatureHelp) |taken| {
@@ -171,6 +184,9 @@ pub const Client = struct {
         };
         if (document_features.foldingRange) |taken| client.folds = .{ .limit = taken.rangeLimit, .lines = taken.lineFoldingOnly };
         client.selections = document_features.selectionRange != null;
+        if (document_features.codeAction) |taken| if (protocol.ClientCapabilities.takes(taken.codeActionLiteralSupport)) {
+            client.actions = .{ .refused = taken.disabledSupport };
+        };
         return client;
     }
 
@@ -195,6 +211,7 @@ pub const Client = struct {
             .documentHighlightProvider = if (client.highlights) true else null,
             .foldingRangeProvider = if (client.folds == null) null else true,
             .selectionRangeProvider = if (client.selections) true else null,
+            .codeActionProvider = if (client.actions == null) .{} else .{ .codeActionKinds = &.{ "quickfix", "source.organizeImports" } },
         };
     }
 };
@@ -864,7 +881,7 @@ fn compose(self: *Server, pending: Pending) Answer {
     const id: strand.json.Raw = .{ .bytes = pending.id };
     switch (pending.query) {
         // Asked at every key, of one document.
-        .signature_help, .semantic_tokens, .inlay_hint, .document_highlight, .folding_range, .selection_range => try self.workspace.beginDocument(),
+        .signature_help, .semantic_tokens, .inlay_hint, .document_highlight, .folding_range, .selection_range, .code_action => try self.workspace.beginDocument(),
         else => try self.workspace.begin(),
     }
     switch (pending.query) {
@@ -895,8 +912,7 @@ fn compose(self: *Server, pending: Pending) Answer {
         .code_action => {
             const given = protocol.read(protocol.CodeActionParams, a, pending.params) catch
                 return self.encode(failure(id, .invalid_params, "the params are no code action params"));
-            const found = try self.codeActions(a, given);
-            return self.encode(protocol.Reply(@TypeOf(found)){ .id = id, .result = found });
+            return self.answered(a, id, self.codeActions(a, given));
         },
         .formatting => {
             const given = protocol.read(protocol.DocumentFormattingParams, a, pending.params) catch
@@ -1868,12 +1884,17 @@ fn offerBuiltins(self: *Server, a: std.mem.Allocator, range: protocol.Range, cal
     }
 }
 
-/// A quick fix for each glint finding the editor sends that has one, made for the document's
-/// current version, and whose range meets the range asked for.
+/// A diagnostic the editor sent with a request, as it came and as comlink reads it.
+const Sent = struct { raw: strand.json.Raw, seen: protocol.CodeActionParams.Seen };
+
+/// What may be done at the range asked for: a quick fix for each glint finding the editor sends that
+/// has one, made for the document's current version, and whose range meets the range; and to an editor
+/// that takes actions of a kind, what comlink makes itself, of the kinds asked for.
 fn codeActions(self: *Server, a: std.mem.Allocator, given: protocol.CodeActionParams) ![]const protocol.CodeAction {
     var out: std.ArrayList(protocol.CodeAction) = .empty;
     const id = try self.document(a, given.textDocument.uri) orelse return out.items;
     const version = self.workspace.record(id).version orelse return out.items;
+    var sent: std.ArrayList(Sent) = .empty;
     for (given.context.diagnostics) |raw| {
         // Exactly, as the action carries it back as it came.
         const seen = protocol.readExact(protocol.CodeActionParams.Seen, a, raw.bytes) catch |err| switch (err) {
@@ -1881,16 +1902,77 @@ fn codeActions(self: *Server, a: std.mem.Allocator, given: protocol.CodeActionPa
             // A shape comlink does not read is another server's diagnostic: it has no fix here.
             else => continue,
         };
-        const fix = seen.data orelse continue;
-        if (!std.mem.eql(u8, seen.source orelse "", "glint") or fix.version != version) continue;
-        if (precedes(given.range.end, seen.range.start) or precedes(seen.range.end, given.range.start)) continue;
-        const one = try a.alloc(strand.json.Raw, 1);
-        one[0] = raw;
-        const entries = try a.alloc(protocol.WorkspaceEdit.Changes.Entry, 1);
-        entries[0] = .{ .key = given.textDocument.uri, .value = fix.edits };
-        try out.append(a, .{ .title = try a.print("Fix: {s}", .{seen.message}), .diagnostics = one, .edit = .{ .changes = .{ .entries = entries } } });
+        if (!precedes(given.range.end, seen.range.start) and !precedes(seen.range.end, given.range.start)) try sent.append(a, .{ .raw = raw, .seen = seen });
+    }
+    if (wanted(given, .quickfix)) for (sent.items) |each| {
+        const fix = each.seen.data orelse continue;
+        if (!std.mem.eql(u8, each.seen.source orelse "", "glint") or fix.version != version) continue;
+        try out.append(a, .{
+            .title = try a.print("Fix: {s}", .{each.seen.message}),
+            .diagnostics = try a.dupe(strand.json.Raw, &.{each.raw}),
+            .edit = try self.workspaceEdit(a, &.{.{ .uri = given.textDocument.uri, .version = version, .edits = fix.edits }}),
+            .isPreferred = true,
+        });
+    };
+    const taken = self.client.actions orelse return out.items;
+    // Of a text the editor does not hold, no edit fits.
+    if (!try self.workspace.ensureRead(id) or self.workspace.apart(id)) return out.items;
+    const made = try self.actionsAt(a, id, given);
+    const lines = try self.workspace.linesOf(id, self.encoding);
+    for (made) |each| {
+        if (each.refused != null and !taken.refused) continue;
+        const mended: ?[]const strand.json.Raw = if (each.mends) |mends| for (sent.items) |one| {
+            if (std.meta.eql(one.seen.range.start, lines.range(mends.start, mends.start).start) and std.mem.eql(u8, one.seen.message, mends.message)) break try a.dupe(strand.json.Raw, &.{one.raw});
+        } else null else null;
+        const edits = try a.alloc(protocol.TextEdit, each.edits.len);
+        for (edits, each.edits) |*to, edit| to.* = .{ .range = lines.range(edit.start, edit.end), .newText = edit.text };
+        try out.append(a, .{
+            .title = each.title,
+            .kind = @tagName(each.kind),
+            .diagnostics = mended,
+            .edit = if (each.refused != null) null else try self.workspaceEdit(a, &.{.{ .uri = given.textDocument.uri, .version = version, .edits = edits }}),
+            .isPreferred = if (each.preferred) true else null,
+            .disabled = if (each.refused) |reason| .{ .reason = reason } else null,
+        });
     }
     return out.items;
+}
+
+/// What comlink itself makes at the range asked for. One that is about the whole file is given only
+/// when someone asks, not as the cursor moves.
+fn actionsAt(self: *Server, a: std.mem.Allocator, id: Workspace.FileId, given: protocol.CodeActionParams) ![]const action.Action {
+    var made: std.ArrayList(action.Action) = .empty;
+    const text = self.workspace.current(id).?.parse.source;
+    const from = position.offset(text, given.range.start, self.encoding);
+    const to = @max(from, position.offset(text, given.range.end, self.encoding));
+    const asked = given.context.only != null or given.context.triggerKind == 1;
+    if (asked and wanted(given, .@"source.organizeImports")) {
+        const edits = try importing.ordered(a, &self.workspace.current(id).?.parse.tree);
+        if (edits.len != 0) try made.append(a, .{ .title = "Sort the imports", .kind = .@"source.organizeImports", .edits = edits });
+    }
+    if (wanted(given, .quickfix)) try made.insertSlice(a, 0, try fixes.of(&self.workspace, a, id, from, to));
+    return made.items;
+}
+
+/// Whether the editor asks for actions of `kind`.
+fn wanted(given: protocol.CodeActionParams, kind: action.Kind) bool {
+    for (given.context.only orelse return true) |asked| if (kind.answers(asked)) return true;
+    return false;
+}
+
+/// A document's edits, counted in its `version`; null for one not open.
+const Edited = struct { uri: []const u8, version: ?i32, edits: []const protocol.TextEdit };
+
+/// The edits as the editor takes them.
+fn workspaceEdit(self: *Server, a: std.mem.Allocator, documents: []const Edited) !protocol.WorkspaceEdit {
+    if (self.client.versioned) {
+        const out = try a.alloc(protocol.WorkspaceEdit.TextDocumentEdit, documents.len);
+        for (out, documents) |*to, each| to.* = .{ .textDocument = .{ .uri = each.uri, .version = each.version }, .edits = each.edits };
+        return .{ .documentChanges = out };
+    }
+    const entries = try a.alloc(protocol.WorkspaceEdit.Changes.Entry, documents.len);
+    for (entries, documents) |*to, each| to.* = .{ .key = each.uri, .value = each.edits };
+    return .{ .changes = .{ .entries = entries } };
 }
 
 /// Whether `left` comes before `right`.
@@ -1941,7 +2023,7 @@ fn rename(self: *Server, a: std.mem.Allocator, given: protocol.RenameParams) !Re
         .edits => |each| each,
     };
     // Each file's edits, the files in the order their first edit comes.
-    var entries: std.ArrayList(protocol.WorkspaceEdit.Changes.Entry) = .empty;
+    var entries: std.ArrayList(Edited) = .empty;
     var files: std.ArrayList(Workspace.FileId) = .empty;
     for (edits) |edit| {
         for (files.items) |known| {
@@ -1953,9 +2035,9 @@ fn rename(self: *Server, a: std.mem.Allocator, given: protocol.RenameParams) !Re
         const lines = try self.workspace.linesOf(file_id, self.encoding);
         var changes: std.ArrayList(protocol.TextEdit) = .empty;
         for (edits) |edit| if (std.meta.eql(edit.file, file_id)) try changes.append(a, .{ .range = lines.range(edit.start, edit.end), .newText = given.newName });
-        try entries.append(a, .{ .key = try uri.fromPath(a, self.workspace.path(file_id)), .value = changes.items });
+        try entries.append(a, .{ .uri = try uri.fromPath(a, self.workspace.path(file_id)), .version = self.workspace.record(file_id).version, .edits = changes.items });
     }
-    return .{ .answer = .{ .changes = .{ .entries = entries.items } } };
+    return .{ .answer = try self.workspaceEdit(a, entries.items) };
 }
 
 fn location(self: *Server, a: std.mem.Allocator, found: Workspace.Location) !protocol.Location {
@@ -3037,4 +3119,27 @@ test "a function completes as a snippet to an editor that takes one, and as its 
         }
         try std.testing.expectEqual(snippets, shaped);
     }
+}
+
+test "a compile error's fix carries its diagnostic back, versioned to an editor that takes that" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const server = &harness.server;
+    const a = harness.arena.allocator();
+    const id = try server.workspace.file("/w/s.zig");
+    try server.workspace.give(id, "const b = @import(\"b\");\nconst a = @import(\"a\");\nfn f() void {\n    const x = 1;\n}\n", 7);
+    const params = "{\"textDocument\":{\"uri\":\"file:///w/s.zig\"},\"range\":{\"start\":{\"line\":3,\"character\":10},\"end\":{\"line\":3,\"character\":10}},\"context\":{\"diagnostics\":[{\"code\":3},{\"range\":{\"start\":{\"line\":3,\"character\":10},\"end\":{\"line\":3,\"character\":11}},\"message\":\"unused local constant\",\"source\":\"zig\"}]";
+    // To an editor that takes no kinds, nothing but glint's fixes.
+    const plain = try protocol.read(protocol.CodeActionParams, a, params ++ "}}");
+    try std.testing.expectEqual(0, (try server.codeActions(a, plain)).len);
+    server.client = .of(try protocol.read(protocol.ClientCapabilities, a, "{\"textDocument\":{\"codeAction\":{\"codeActionLiteralSupport\":{\"codeActionKind\":{\"valueSet\":[]}}}},\"workspace\":{\"workspaceEdit\":{\"documentChanges\":true}}}"));
+    var out: std.Io.Writer.Allocating = .init(a);
+    // As the cursor moves, nothing about the whole file.
+    try protocol.write(&out.writer, a, try server.codeActions(a, plain));
+    try std.testing.expectEqualStrings("[{\"title\":\"Discard `x`\",\"kind\":\"quickfix\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":3,\"character\":10},\"end\":{\"line\":3,\"character\":11}},\"message\":\"unused local constant\",\"source\":\"zig\"}],\"edit\":{\"documentChanges\":[{\"textDocument\":{\"uri\":\"file:///w/s.zig\",\"version\":7},\"edits\":[{\"range\":{\"start\":{\"line\":3,\"character\":16},\"end\":{\"line\":3,\"character\":16}},\"newText\":\"\\n    _ = x;\"}]}]},\"isPreferred\":true}]", out.written());
+    const source = try server.codeActions(a, try protocol.read(protocol.CodeActionParams, a, params ++ ",\"only\":[\"source\"]}}"));
+    try std.testing.expectEqual(1, source.len);
+    try std.testing.expectEqualStrings("source.organizeImports", source[0].kind);
+    try std.testing.expectEqual(null, source[0].diagnostics);
 }
