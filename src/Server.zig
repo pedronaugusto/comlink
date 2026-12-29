@@ -1850,25 +1850,33 @@ fn execute(self: *Server, a: std.mem.Allocator, pending: Pending) !void {
         else => return self.fail(a, id, .request_failed, try a.print("the package's manifest cannot be read ({t})", .{err})),
     };
     try self.endTest(a, "another test was asked for");
+    self.testing_now = self.startTest(argv, folder.open.root, self.workspace.path(file), wanted_test.@"test", pending.id) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ConcurrencyUnavailable => return self.fail(a, id, .internal_error, @errorName(err)),
+    };
+}
+
+/// Starts the test `test_name` of `file` for the request `id`, by the build `argv` of the package at `package`.
+fn startTest(self: *Server, argv: []const []const u8, package: []const u8, file: []const u8, test_name: []const u8, id: []const u8) (std.mem.Allocator.Error || std.Io.ConcurrentError)!*TestRun {
     const ran = try self.gpa.create(TestRun);
     errdefer self.gpa.destroy(ran);
     ran.arena = .init(self.gpa);
     errdefer ran.arena.deinit();
     const kept = ran.arena.allocator();
-    const root = try kept.dupe(u8, folder.open.root);
+    const root = try kept.dupe(u8, package);
     self.tickets += 1;
     ran.ticket = self.tickets;
-    ran.id = try kept.dupe(u8, pending.id);
+    ran.id = try kept.dupe(u8, id);
     ran.asked = .{
         // Its strings are the options' and literals (`compiling.command`).
         .argv = try kept.dupe([]const u8, argv),
         .root = root,
         .cache = try sessionCache(kept, root),
-        .file = try kept.dupe(u8, self.workspace.path(file)),
-        .name = try kept.dupe(u8, wanted_test.@"test"),
+        .file = try kept.dupe(u8, file),
+        .name = try kept.dupe(u8, test_name),
     };
     ran.task = try self.io.concurrent(runTest, .{ self, ran });
-    self.testing_now = ran;
+    return ran;
 }
 
 /// The test's task: its build and its run, then word to the dispatcher.
