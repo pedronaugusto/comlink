@@ -3,6 +3,7 @@
 //! (`std.zig.Server`, `--listen=-`), is asked for the one test. Nothing else of the build is run.
 const std = @import("std");
 const builtin = @import("builtin");
+const aegis = @import("aegis");
 const building = @import("building.zig");
 const faults = @import("faults.zig");
 const Ast = std.zig.Ast;
@@ -244,7 +245,7 @@ fn environment(a: std.mem.Allocator, c: *const C, how: *const C.Step.Run) std.me
 /// The name the compiler gives the test `name` of `file` in a program whose root file is in `base`:
 /// after its file's path from there, without its extension, each separator a `.`.
 fn fullName(a: std.mem.Allocator, base: []const u8, file: []const u8, name: []const u8) std.mem.Allocator.Error![]const u8 {
-    std.debug.assert(building.below(base, file));
+    aegis.assert.invariant(building.below(base, file), "a program is a candidate only where the file is below its base");
     const within = file[base.len + 1 ..];
     const stem = if (std.mem.endsWith(u8, within, ".zig")) within[0 .. within.len - ".zig".len] else within;
     const full = try std.mem.concat(a, u8, &.{ stem, ".", name });
@@ -260,13 +261,13 @@ fn ask(gpa: std.mem.Allocator, a: std.mem.Allocator, io: std.Io, how: Candidate,
     const argv = [_][]const u8{ binary, try a.print("--cache-dir={s}", .{cache}), "--listen=-" };
     try program.start(gpa, io, .{ .argv = &argv, .root = how.cwd, .environ = how.environ });
     defer program.end();
-    const found = converse(a, &program, name) catch |err| switch (err) {
+    const found = (converse(a, &program, name) catch |err| switch (err) {
         // It ended before it answered, or before it was asked: a panic, a crash, an exit.
         error.EndOfStream, error.BrokenPipe => return .{ .failed = .{ .why = "ended its program", .wrote = try readable(a, try program.said()) } },
         // Its runner answers on the output it wrote to.
         error.UnexpectedTestMessage, error.MalformedTestMessage => return .{ .failed = .{ .why = "wrote to its standard output, which its runner answers on", .wrote = "" } },
         else => |other| return other,
-    } orelse {
+    }) orelse {
         try program.finish();
         return null;
     };

@@ -447,7 +447,7 @@ test "a build script the compiler refuses has its errors shown in it" {
 const Building = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
-    root: []const u8,
+    root: [:0]const u8,
     cache: []const u8,
     environ: std.process.Environ.Map,
     storage: [16]compiling.Update,

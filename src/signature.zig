@@ -168,11 +168,11 @@ fn asked(workspace: *Workspace, a: std.mem.Allocator, text: []const u8) !?Help {
 const declared =
     \\const Point = struct {
     \\    x: i32,
+    \\    hook: ?*const fn (u8, [:0]const u8) void,
     \\    /// Both, and `by`.
     \\    fn sum(p: Point, by: i32) !i32 {
     \\        return p.x + by;
     \\    }
-    \\    hook: ?*const fn (u8, [:0]const u8) void,
     \\};
     \\fn call(
     \\    // Not its text.
