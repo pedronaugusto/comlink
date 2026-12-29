@@ -47,6 +47,8 @@ pub const fixes = @import("fixes.zig");
 pub const importing = @import("importing.zig");
 /// A file's tests, and one of them run.
 pub const testing = @import("testing.zig");
+/// An expression named, and a name written out.
+pub const refactor = @import("refactor.zig");
 /// The dispatcher.
 pub const Server = @import("Server.zig");
 /// The Zig comlink reads `std` from.

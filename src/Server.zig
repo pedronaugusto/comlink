@@ -22,6 +22,7 @@ const tokens = @import("tokens.zig");
 const type_definition = @import("type_definition.zig");
 const hints = @import("hints.zig");
 const highlight = @import("highlight.zig");
+const refactor = @import("refactor.zig");
 const importing = @import("importing.zig");
 const fixes = @import("fixes.zig");
 const action = @import("action.zig");
@@ -254,7 +255,7 @@ pub const Client = struct {
             .selectionRangeProvider = if (client.selections) true else null,
             .codeLensProvider = if (client.lenses) .{} else null,
             .executeCommandProvider = if (client.lenses) .{ .commands = &.{protocol.run_test} } else null,
-            .codeActionProvider = if (client.actions == null) .{} else .{ .codeActionKinds = &.{ "quickfix", "source.organizeImports" } },
+            .codeActionProvider = if (client.actions == null) .{} else .{ .codeActionKinds = &.{ "quickfix", "refactor.extract", "refactor.inline", "source.organizeImports" } },
         };
     }
 };
@@ -2164,6 +2165,8 @@ fn actionsAt(self: *Server, a: std.mem.Allocator, id: Workspace.FileId, given: p
         const edits = try importing.ordered(a, &self.workspace.current(id).?.parse.tree);
         if (edits.len != 0) try made.append(a, .{ .title = "Sort the imports", .kind = .@"source.organizeImports", .edits = edits });
     }
+    if (wanted(given, .@"refactor.extract")) if (try refactor.extract(&self.workspace, a, id, from, to)) |extracted| try made.append(a, extracted);
+    if (wanted(given, .@"refactor.inline")) if (try refactor.inlined(&self.workspace, a, id, from)) |inlined| try made.append(a, inlined);
     if (wanted(given, .quickfix)) try made.insertSlice(a, 0, try fixes.of(&self.workspace, a, id, from, to));
     return made.items;
 }
@@ -3476,4 +3479,31 @@ test "what a failed test wrote is shown by its first lines" {
     try std.testing.expectEqualStrings("", firstLines(""));
     try std.testing.expectEqualStrings("1\n2\n3\n4\n5\n6\n7\n8", firstLines("1\n2\n3\n4\n5\n6\n7\n8\n9"));
     try std.testing.expectEqualStrings("a", firstLines(&("a\n".* ++ @as([2000]u8, @splat('b')))));
+}
+
+test "a refactoring is one edit of the document's version, or the reason it is refused, as the editor takes them" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const a = harness.arena.allocator();
+    const capabilities = "{{\"textDocument\":{{\"codeAction\":{{\"codeActionLiteralSupport\":{{}},\"disabledSupport\":{s}}}}},\"workspace\":{{\"workspaceEdit\":{{\"documentChanges\":true}}}}}}";
+    const asking = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/codeAction\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/r.zig\"},\"range\":{\"start\":{\"line\":1,\"character\":11},\"end\":{\"line\":1,\"character\":16}},\"context\":{\"diagnostics\":[],\"only\":[\"refactor\"]}}}";
+    const open = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/r.zig\",\"languageId\":\"zig\",\"version\":7,\"text\":\"";
+    harness.server.client = .of(try protocol.read(protocol.ClientCapabilities, a, try a.print(capabilities, .{"true"})));
+    try harness.send(open ++ "fn f(n: u8) u8 {\\n    return n + 1;\\n}\\n\"}}}");
+    harness.out.clearRetainingCapacity();
+    try harness.send(asking);
+    try harness.take();
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"title\":\"Extract into the constant `value`\",\"kind\":\"refactor.extract\",\"edit\":{\"documentChanges\":[{\"textDocument\":{\"uri\":\"file:///w/r.zig\",\"version\":7},\"edits\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":4}},\"newText\":\"const value = n + 1;\\n    \"},{\"range\":{\"start\":{\"line\":1,\"character\":11},\"end\":{\"line\":1,\"character\":16}},\"newText\":\"value\"}]}]}}]}"});
+    // `.{1}` has its type from its place.
+    try harness.send(open ++ "fn f() [1]u8 {\\n    return .{1};\\n}\\n\"}}}");
+    harness.out.clearRetainingCapacity();
+    const refused = try std.mem.replaceOwned(u8, a, asking, "\"character\":16", "\"character\":15");
+    try harness.send(refused);
+    try harness.take();
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[{\"title\":\"Extract into a constant\",\"kind\":\"refactor.extract\",\"disabled\":{\"reason\":\"its type comes from where it is written\"}}]}"});
+    harness.server.client = .of(try protocol.read(protocol.ClientCapabilities, a, try a.print(capabilities, .{"false"})));
+    try harness.send(refused);
+    try harness.take();
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[]}"});
 }

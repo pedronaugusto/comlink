@@ -127,7 +127,7 @@ pub const ServerCapabilities = struct {
     /// The document as `zig fmt` writes it.
     documentFormattingProvider: bool = true,
     /// A glint finding's fix as a quick fix.
-    /// To an editor that takes actions of a kind, a fix of a compile error and the imports in order too.
+    /// To an editor that takes actions of a kind, a fix of a compile error, a refactoring and the imports in order too.
     codeActionProvider: struct { codeActionKinds: []const []const u8 = &.{"quickfix"} } = .{},
     documentSymbolProvider: bool = true,
     workspaceSymbolProvider: bool = true,

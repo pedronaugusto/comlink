@@ -32,6 +32,7 @@ own.
 | `textDocument/codeAction`, quick fixes and sorted imports | A name never used or never changed, a discard of a used one, a name declared nowhere; the imports in order | AstGen's errors of the document's own text and its tree (`src/fixes.zig`, `src/importing.zig`); for a missing import the build's modules and the package's files, listed when such a name is asked about |
 | `workspace/didChangeWorkspaceFolders` | A folder opened is read and compiled, one closed takes back what its compile said | each folder's own build (`Server.Folder`) |
 | `textDocument/codeLens`, `workspace/executeCommand` | A document's tests, each with a command that runs it | the document's syntax for the tests; the package's build for the run (`testing`) |
+| `textDocument/codeAction`, `refactor.extract`, `refactor.inline` | The expression selected as a constant before its statement; a local constant's value where it is used | the document's syntax, and glint's facts of what its names are (`refactor`) |
 | `$/cancelRequest` | The request's task is cancelled | `std.Io` cancellation |
 
 ## Data layout
@@ -340,6 +341,17 @@ made. The program runs where the build runs it and with the environment it gives
 arguments or an input, or runs with a runner that does not speak the protocol, is not run, and the
 answer says so. The build reads files, so a document with edits not saved is refused rather than its
 older text tested. One test runs at a time: another asked for, or a cancel, ends it with its build.
+
+**Extract and inline** (`refactor`). Each moves an expression over other code, and is offered as an edit
+only where the text proves the program the same: what lies between the two places does not change what
+the expression reads, the expression does not change what they read, and it is evaluated on the same
+paths and as often. An expression is taken for the most any part of it meets, from a literal to a call
+that may do anything; what a name is comes from its declaration, and a field is part of a value only
+where the value's type is known. One that takes its type from its place, or whose place is used and not
+its value, stays. What is not proved is refused with the reason, which an editor that shows disabled
+actions shows. Both read the document's own text, edits not compiled among them. A function is not
+extracted: its parameters' types would be the compiler's names for them, which the file may have no
+name for.
 
 ## Whole packages
 
