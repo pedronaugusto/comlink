@@ -1,4 +1,5 @@
 {
+  "profile": "strict",
   "paths": ["test/transcripts.zig"],
   "test_support": ["src/testing/**", "test/transcripts.zig"],
   "seams": [

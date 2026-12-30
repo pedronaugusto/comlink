@@ -1,4 +1,5 @@
 {
   "site": {"description": "A Zig language server built on glint and gantry", "category": "development", "license": "MIT"},
+  "policy": "family",
   "test_dependencies": ["shakedown"]
 }
