@@ -330,9 +330,11 @@ test "a Zig tree is a directory with build.zig, one below such a directory, or o
 
 /// Asks `isZigTree` on a task that is canceled, and has yet to end for it.
 fn askedCanceled(io: std.Io, dir: []const u8) std.Io.Cancelable!bool {
-    if (io.sleep(.fromSeconds(600), .awake)) |_| {} else |err| switch (err) {
+    // Nothing sets it: the wait ends by the cancel alone.
+    var never: std.Io.Event = .unset;
+    never.wait(io) catch |err| switch (err) {
         error.Canceled => io.recancel(),
-    }
+    };
     return isZigTree(io, dir);
 }
 

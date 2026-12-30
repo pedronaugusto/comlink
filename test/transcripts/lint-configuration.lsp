@@ -5,7 +5,7 @@
 > {"jsonrpc":"2.0","method":"initialized","params":{}}
 > {"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"$ROOT/misconfigured/src/root.zig","languageId":"zig","version":1,"text":"pub const answer = 42;\n"}}}
 < {"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"$ROOT/misconfigured/src/root.zig","version":1,"diagnostics":[]}}
-< {"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"$ROOT/misconfigured/glint.json","diagnostics":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"severity":1,"source":"glint","message":"`Q999` is not a rule this run has"}]}}
+< {"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"$ROOT/misconfigured/glint.json","diagnostics":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},"severity":1,"source":"glint","message":"`Q999` is neither a rule this run has nor a package in it that declares a ban"}]}}
 < {"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"$ROOT/misconfigured/build.zig.zon","diagnostics":[]}}
 < {"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"$ROOT/misconfigured/src/root.zig","version":1,"diagnostics":[]}}
 > {"jsonrpc":"2.0","id":2,"method":"shutdown"}
