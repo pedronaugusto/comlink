@@ -9,6 +9,7 @@
 //! errors back in the form of the Edit diagnostics. A hook that cannot check says so in one
 //! line, never nothing.
 const std = @import("std");
+const aegis = @import("aegis");
 const strand = @import("strand");
 const Workspace = @import("Workspace.zig");
 const Server = @import("Server.zig");
@@ -330,11 +331,10 @@ test "a Zig tree is a directory with build.zig, one below such a directory, or o
 
 /// Asks `isZigTree` on a task that is canceled, and has yet to end for it.
 fn askedCanceled(io: std.Io, dir: []const u8) std.Io.Cancelable!bool {
-    // Nothing sets it: the wait ends by the cancel alone.
-    var never: std.Io.Event = .unset;
-    never.wait(io) catch |err| switch (err) {
+    const past: aegis.units.Duration(.millisecond, u32) = .fromRaw(600_000);
+    if (io.sleep(past.toIoDuration(), .awake)) |_| {} else |err| switch (err) {
         error.Canceled => io.recancel(),
-    };
+    }
     return isZigTree(io, dir);
 }
 
