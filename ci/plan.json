@@ -87,9 +87,9 @@
           "work": "fb8731df4233459276d2837984dc4ba386fdac5d0dfb0fa9285dfde8a14092a0"
         },
         {
-          "name": "test (ubuntu-latest, ReleaseSafe)",
+          "name": "Linux release legs (ReleaseSafe, hardened)",
           "os": "ubuntu-latest",
-          "work": "aacfad74221beb38d623539bca03a543db7354c91b16f83bdedff72068de260c"
+          "work": "c79ddd8029dfd7e324bd6d54a41fa4fc458d407427ec6e3820150b2188a6d19f"
         },
         {
           "name": "test (ubuntu-latest, ReleaseFast)",
@@ -122,7 +122,7 @@
       "name": "nightly",
       "dispatch": true,
       "at_once": {
-        "jobs": 11,
+        "jobs": 13,
         "macos": 1
       },
       "jobs": [
@@ -132,9 +132,9 @@
           "work": "bb956ba26ace3b10e9bd2e9c0b8a90d1b35bac2e2e673760e9a8607bfc500138"
         },
         {
-          "name": "test (ubuntu-latest, ReleaseSafe)",
+          "name": "Linux release legs (ReleaseSafe, hardened)",
           "os": "ubuntu-latest",
-          "work": "aacfad74221beb38d623539bca03a543db7354c91b16f83bdedff72068de260c"
+          "work": "c79ddd8029dfd7e324bd6d54a41fa4fc458d407427ec6e3820150b2188a6d19f"
         },
         {
           "name": "Linux release legs (ReleaseFast, coverage)",
@@ -175,6 +175,16 @@
           "name": "test (x86_64-freebsd on its kernel under KVM, Debug)",
           "os": "ubuntu-latest",
           "work": "ad31057f6a3b9c85524560ccce3bd038fc98888bd42d7326ce8c24d080f2e693"
+        },
+        {
+          "name": "hardened-tsan",
+          "os": "ubuntu-latest",
+          "work": "8b30f5093fdefe068ca4871522294d2fdb55fd8a4d20c74e97bab43edbbff63f"
+        },
+        {
+          "name": "hardened-fuzz",
+          "os": "ubuntu-latest",
+          "work": "0adbeb10971ecf1ee8823b009bc0260d06928d65e0fd7440874128cd442beb1b"
         },
         {
           "name": "fuzz",
