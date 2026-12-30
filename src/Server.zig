@@ -412,7 +412,7 @@ pub fn deinit(self: *Server) void {
 
 /// Reads and answers messages until `exit`, and returns the status the process ends with: 0
 /// after a `shutdown`, else 1. A stream that ends without `exit` ends as an `exit` would.
-pub fn run(self: *Server, input: *std.Io.Reader) !u8 {
+pub fn run(self: *Server, input: aegis.io.ReadEnd) !u8 {
     var storage: [64]Event = undefined;
     self.events = .init(&storage);
     var reading = try self.io.concurrent(readMessages, .{ self, input });
@@ -609,11 +609,16 @@ fn abandon(self: *Server) void {
 }
 
 /// The reader task: each message from `input`, framed and bounded, to the dispatcher.
-fn readMessages(self: *Server, input: *std.Io.Reader) void {
+fn readMessages(self: *Server, input: aegis.io.ReadEnd) void {
     while (true) {
-        const body = rpc.read(input, self.gpa) catch |err| {
+        const body = rpc.read(input.reader(), self.gpa) catch |err| {
             const why: ?anyerror = switch (err) {
-                error.EndOfStream, error.Truncated, error.ReadFailed => null,
+                error.EndOfStream, error.Truncated => null,
+                error.ReadFailed => |failed| switch (input.settle(failed)) {
+                    // The session has ended, and takes no event more: one put in a full queue would wait for good.
+                    error.Canceled => return,
+                    error.ReadFailed => null,
+                },
                 else => err,
             };
             self.events.putOne(self.io, .{ .ended = why }) catch |closed|
@@ -2863,6 +2868,28 @@ test "a session canceled while it waits for a message ends canceled, not as its 
     server.events = .init(&storage);
     var serving = try Harness.io.concurrent(serve, .{&server});
     try std.testing.expectError(error.Canceled, serving.cancel(Harness.io));
+}
+
+test "a read of the messages that is canceled puts nothing, and one that fails ends the input" {
+    const cause = struct {
+        fn canceled(_: *const anyopaque) ?anyerror {
+            return error.Canceled;
+        }
+    };
+    var out: std.Io.Writer.Allocating = .init(Harness.gpa);
+    defer out.deinit();
+    var server: Server = undefined;
+    try server.init(Harness.gpa, Harness.io, &out.writer, .{});
+    defer server.deinit();
+    var storage: [1]Event = undefined;
+    server.events = .init(&storage);
+    var input: std.Io.Reader = .failing;
+    var taken: [1]Event = undefined;
+    server.readMessages(.init(&input, &input, cause.canceled));
+    try std.testing.expectEqual(@as(usize, 0), try server.events.get(Harness.io, &taken, 0));
+    server.readMessages(.causeless(&input));
+    try std.testing.expectEqual(@as(usize, 1), try server.events.get(Harness.io, &taken, 0));
+    try std.testing.expectEqual(@as(?anyerror, null), taken[0].ended);
 }
 
 test "a session canceled as it looks for a folder's build is told so" {

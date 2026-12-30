@@ -15,6 +15,8 @@ For Zig code that imports the `comlink` module; an editor or Claude Code changes
   ended. `Watch.held` has a member more, private to the watcher.
 - `Server.serve` and `Server.run` return `error.Canceled` when they are canceled while they wait for a
   message, where they returned the status of a session that ended without `exit`.
+- `Server.run` takes an `aegis.io.ReadEnd`, where it took a `*std.Io.Reader`: write `.fromFile(&reader)` for a file's
+  reader, or `.causeless(&reader)` for one that says nothing of why it fails.
 
 ### Added
 
@@ -55,13 +57,14 @@ For Zig code that imports the `comlink` module; an editor or Claude Code changes
 - `Watch.init` and `Watch.answer` return `error.Canceled` when they are canceled while they look at a
   tree's files for the first time.
 - A canceled `Server` does not take the `build.zig` it was looking for as one that cannot be read.
+- A server whose session ends with its queue of events full ends too. The canceled read of its input was taken for the
+  input's end, and waited for good for room to say so.
 - `Watch.serve` ends when it is canceled while it takes an old socket away or waits for a hook's
   question, and takes its files away then too.
 - A session's watcher that hears of no new files any more, as its events ended, looks through the
   trees at each question, so the new `.zig` files a Bash command makes are checked all the same.
-### Fixed
-
-- A file the editor or an `@import` names by a name longer than the file system's names may be is one that cannot be read, whatever the build mode.
+- A file the editor or an `@import` names by a name longer than the file system's
+  names may be is one that cannot be read, whatever the build mode.
 
 ## [0.4.0] - 2026-12-27
 

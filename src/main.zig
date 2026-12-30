@@ -95,7 +95,7 @@ pub fn main(init: std.process.Init) !void {
     var server: comlink.Server = undefined;
     try server.init(gpa, io, &output.interface, .{ .version = options.version, .zig_lib = zig_lib, .zig = cli.zig, .bay = cli.bay, .answer_stack = answer_stack });
     defer server.deinit();
-    const status = try server.run(&input.interface);
+    const status = try server.run(.fromFile(&input));
     std.process.exit(status);
 }
 
