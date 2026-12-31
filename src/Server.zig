@@ -501,7 +501,8 @@ fn numbered(self: *Server, number: u32) ?*Folder {
     return null;
 }
 
-/// The innermost folder that holds the file at `path`; null for one in none.
+/// The innermost folder that holds the file at `path`, as the workspace spells it (`Workspace.path`);
+/// null for one in none.
 fn folderOf(self: *Server, path: []const u8) ?*Folder {
     const open = self.workspace.folderOf(path) orelse return null;
     const folder: *Folder = @alignCast(@fieldParentPtr("open", open));
@@ -2489,7 +2490,7 @@ const Harness = struct {
     const io = std.testing.io;
     const text = "const x = 1;\nconst y = x;\n";
 
-    /// Initialized, with a.zig open; `gated`: every query waits on the gate, which no test opens.
+    /// Initialized, with a.zig open; `gated`: every query waits on the gate until the test opens it (`open`).
     fn init(self: *Harness, gated: bool) !void {
         return self.initAt(gated, null);
     }
@@ -2518,6 +2519,12 @@ const Harness = struct {
         self.server.deinit();
         self.out.deinit();
         self.arena.deinit();
+    }
+
+    /// Opens the gate, once: the queries at it go on and later ones pass. The server's own pointer to
+    /// it stays, as a query's task reads that.
+    fn open(self: *Harness) void {
+        aegis.assert.invariant(self.gate.set(io, {}), "a test opens its gate once");
     }
 
     fn send(self: *Harness, body: []const u8) !void {
@@ -2835,7 +2842,7 @@ test "an edit cancels the running query and refuses the waiting ones as ContentM
     });
     try std.testing.expectEqualStrings("const z = 1;\n", harness.server.workspace.current((try harness.server.workspace.find("/w/a.zig")).?).?.parse.source);
     // A query asked after the edit runs on the new text.
-    harness.server.gate = null;
+    harness.open();
     try harness.define("3");
     try harness.take();
     try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":null}"});
@@ -3062,14 +3069,12 @@ test "a lint gives way to a request and runs again after it; an edit cancels it;
     try harness.send(try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{\"uri\":\"{s}\",\"version\":2}},\"contentChanges\":[{{\"text\":\"pub const x = 1;\\n\"}}]}}}}", .{file_uri}));
     try harness.expect(&.{try arena.allocator().print("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{s}\",\"version\":2,\"diagnostics\":[]}}}}", .{file_uri})});
     try std.testing.expect(harness.server.running.?.pending.query == .lint);
-    // Ungated, a request makes it give way once more; answered, the lints finish: the
-    // harness's a.zig, outside the package, with nothing to write, then this one: the
+    // A request makes it give way once more. The gate opened, that is answered and the lints
+    // finish: the harness's a.zig, outside the package, with nothing to write, then this one: the
     // problems of glint.json and of the manifest (none), then the document's diagnostics for the
-    // version it read. How many events that takes is the scheduler's (a lint that ran past the
-    // gate before it was taken away ends with an event the dispatcher drops as stale): each is
-    // taken until nothing runs, as a running task always ends with one.
-    harness.server.gate = null;
+    // version it read. Each event is taken until nothing runs, as a running task always ends with one.
     try harness.define("2");
+    harness.open();
     while (harness.server.running != null) try harness.take();
     try harness.expect(&.{
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":*",
@@ -3281,12 +3286,12 @@ test "a document's findings have the severity the gate gives them: glint.json an
 }
 
 /// What a build gives: `types` binaries no query of the test reads (none for no types), and `errors`
-/// in the one file at `path`, whose text was `text`.
+/// in the one file at `path`, spelled as a compile spells it (`Workspace.canonical`), whose text was `text`.
 fn madeBuild(types: usize, path: []const u8, text: []const u8, errors: []const faults.Shown) !compiling.Update {
     var made: compiling.Built = .{ .compilation = null, .errors = .{ .arena = .init(Harness.gpa) } };
     errdefer made.discard();
     const a = made.errors.arena.allocator();
-    if (errors.len != 0) made.errors.files = try a.dupe(faults.File, &.{.{ .path = path, .text = text, .shown = errors }});
+    if (errors.len != 0) made.errors.files = try a.dupe(faults.File, &.{.{ .path = try Workspace.canonical(a, path), .text = text, .shown = errors }});
     if (types != 0) {
         const compilation = try Harness.gpa.create(compiling.Compilation);
         compilation.* = .{ .gpa = Harness.gpa, .loaded = try Harness.gpa.alloc(compiling.Binary, 0), .roots = try Harness.gpa.alloc(*const glint.Compiled, types) };
@@ -3507,9 +3512,9 @@ test "each folder open has its own build and types, and one closed takes back wh
     try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{\"event\":{\"added\":[{\"uri\":\"file:///w/in\",\"name\":\"in\"},{\"uri\":\"file:///w/\",\"name\":\"w\"}],\"removed\":[]}}}");
     try std.testing.expectEqual(2, server.folders.items.len);
     const inner = server.folders.items[1];
-    try std.testing.expectEqual(outer, server.folderOf("/w/a.zig").?);
-    try std.testing.expectEqual(inner, server.folderOf("/w/in/a.zig").?);
-    try std.testing.expectEqual(null, server.folderOf("/v/a.zig"));
+    try std.testing.expectEqual(outer, server.folderOf(try Workspace.canonical(a, "/w/a.zig")).?);
+    try std.testing.expectEqual(inner, server.folderOf(try Workspace.canonical(a, "/w/in/a.zig")).?);
+    try std.testing.expectEqual(null, server.folderOf(try Workspace.canonical(a, "/v/a.zig")));
 
     // Both builds have modules: a name leads where its own folder's build says.
     for ([_]*Folder{ outer, inner }, [_][]const u8{ "/w/root.zig", "/w/in/root.zig" }, [_][]const u8{ "/w/dep.zig", "/w/in/dep.zig" }) |folder, root, dep| {
@@ -3519,14 +3524,14 @@ test "each folder open has its own build and types, and one closed takes back wh
         const modules = try made.arena.allocator().alloc(std.meta.Elem(@TypeOf(made.modules)), 2);
         const imports = try made.arena.allocator().alloc(std.meta.Elem(@TypeOf(modules[0].imports)), 1);
         imports[0] = .{ .name = "dep", .module = 1 };
-        modules[0] = .{ .root = root, .imports = imports };
-        modules[1] = .{ .root = dep, .imports = &.{} };
+        modules[0] = .{ .root = try Workspace.canonical(made.arena.allocator(), root), .imports = imports };
+        modules[1] = .{ .root = try Workspace.canonical(made.arena.allocator(), dep), .imports = &.{} };
         made.modules = modules;
         _ = try server.step(a, .{ .configured = .{ .folder = folder.number, .result = made } });
     }
     for ([_][]const u8{ "/w/root.zig", "/w/in/root.zig" }, [_][]const u8{ "/w/dep.zig", "/w/in/dep.zig" }) |root, dep| {
         const imports = server.workspace.current(try server.workspace.file(root)).?.imports;
-        try std.testing.expectEqualStrings(dep, server.workspace.path(imports[0].target.?));
+        try std.testing.expectEqualStrings(try Workspace.canonical(a, dep), server.workspace.path(imports[0].target.?));
     }
 
     // An error of the inner's compile, gone with it; what its tasks still say after changes nothing.
@@ -3541,7 +3546,7 @@ test "each folder open has its own build and types, and one closed takes back wh
     try harness.expect(&.{published_of ++ "]}}"});
     _ = try server.step(a, .{ .compile = .{ .folder = number, .update = try madeBuild(1, "", "", &.{}) } });
     try harness.expect(&.{});
-    try std.testing.expectEqual(outer, server.folderOf("/w/in/a.zig").?);
+    try std.testing.expectEqual(outer, server.folderOf(try Workspace.canonical(a, "/w/in/a.zig")).?);
 }
 
 test "each test has a command over it that runs it, or the sentence that says why it does not" {

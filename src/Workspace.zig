@@ -296,7 +296,8 @@ pub fn closeFolder(self: *Workspace, folder: *Folder) void {
     folder.* = undefined;
 }
 
-/// The innermost folder open that holds the file at `file_path`; null for one in none.
+/// The innermost folder open that holds the file at `file_path`, which is canonical (`path`); null for
+/// one in none.
 pub fn folderOf(self: *const Workspace, file_path: []const u8) ?*Folder {
     var found: ?*Folder = null;
     for (self.folders.items) |each| {
