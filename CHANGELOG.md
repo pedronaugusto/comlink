@@ -49,6 +49,7 @@ For Zig code that imports the `comlink` module; an editor or Claude Code changes
 - A save made while the package compiles ends that compile and begins the next, where it waited
   for it to end.
 - A document's address whose `%` is not followed by two hex digits names no document: `%+1` as well.
+- Pins aegis 0.7.0 and preflight 0.28.0.
 
 ### Fixed
 
