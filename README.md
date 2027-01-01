@@ -48,7 +48,8 @@ It answers today:
 - `textDocument/documentHighlight`: the places of the document that name what the cursor is on;
 - `textDocument/foldingRange` and `textDocument/selectionRange`;
 - in completion also builtins, keywords, primitive types, snippets, and a call with a place for each
-  argument; hover and signature help of builtins from the installed Zig's language reference;
+  argument; and from its second letter on, a name another file of the package or one of its modules
+  declares, written with its `@import`; hover and signature help of builtins from the installed Zig's language reference;
 - `textDocument/codeAction` also for compile errors: an unused name discarded, a `var` never changed
   made a `const`, a missing `@import` added; and the imports sorted (`source.organizeImports`);
 - several workspace folders, opened and closed as the editor says;

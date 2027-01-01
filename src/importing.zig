@@ -22,13 +22,7 @@ pub fn missing(workspace: *Workspace, a: std.mem.Allocator, id: Workspace.FileId
         break :spelled try a.dupe(u8, tree.tokenSlice(token));
     };
     const name = try a.dupe(u8, try Workspace.identifierText(a, spelled));
-    // A package too large, or with a file not to be read, offers what is read of it.
-    workspace.readPackage(a, id) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return error.Canceled,
-        error.PackageTooLarge, error.RootTooLarge, error.PackageFileNotRead => {},
-        else => |other| return other,
-    };
+    try readAround(workspace, a, id);
     // The text the edits are counted in is the one asked about.
     const now = workspace.current(id) orelse return &.{};
     if (!std.mem.eql(u8, now.parse.source, text)) return &.{};
@@ -71,6 +65,138 @@ pub fn missing(workspace: *Workspace, a: std.mem.Allocator, id: Workspace.FileId
         .preferred = offered.len == 1,
     };
     return out;
+}
+
+/// The fewest letters of a name that bring the names of other files, and the most of these offered.
+const least_letters = 2;
+const max_names = 64;
+
+/// A name another file declares, or a module's or a file's: what its declaration here would be, and the
+/// edit that adds it.
+pub const Offer = struct {
+    name: []const u8,
+    kind: Workspace.Completion.Kind,
+    /// `const name = @import("shape.zig").name;`
+    declared: []const u8,
+    edit: action.Edit,
+    /// As `Completion.parameters`.
+    parameters: ?[]const []const u8 = null,
+};
+
+/// `more`: a letter more may bring names that are not among these.
+pub const Offers = struct { items: []const Offer = &.{}, more: bool = false };
+
+/// The names that begin as the one written up to byte `at` does, whatever its letters' case, and that an
+/// import would declare in `id`: what `missing` offers for a name written whole. Those the file
+/// declares anywhere are left out, as the import would clash with one. A file's own import of a name is no
+/// declaration of it: where it comes from is offered. Each edit is before the name written: one that
+/// would not be is not offered.
+pub fn completing(workspace: *Workspace, a: std.mem.Allocator, id: Workspace.FileId, found: Workspace.Completions, at: usize) (Workspace.PackageError || Workspace.ViewError || glint.Typed.Error)!Offers {
+    const whole = found.whole orelse return .{};
+    const begun = whole[found.start..@min(@max(at, found.start), found.end)];
+    if (begun.len < least_letters) return .{ .more = true };
+    const text = try a.dupe(u8, workspace.current(id).?.parse.source);
+    try readAround(workspace, a, id);
+    const now = workspace.current(id) orelse return .{};
+    if (!std.mem.eql(u8, now.parse.source, text)) return .{ .more = true };
+    var tree = try Ast.parse(a, whole, .{ .mode = .zig });
+    defer tree.deinit(a);
+    if (tree.errors.len != 0) return .{};
+    var names: Names = .{ .a = a, .begun = begun };
+    for ([_][]const u8{ "std", "builtin" }) |each| try names.add(each, .module, try a.print("@import(\"{s}\")", .{each}), null);
+    const own = workspace.record(id).module;
+    if (own) |module| for (workspace.modules[module].imports) |binding| {
+        const called = try a.dupe(u8, binding.name);
+        std.mem.replaceScalar(u8, called, '-', '_');
+        try names.add(called, .module, try a.print("@import(\"{s}\")", .{binding.name}), null);
+    };
+    var files = workspace.paths.valueIterator();
+    while (files.next()) |each| {
+        try workspace.io.checkCancel();
+        const spelling = try importable(workspace, a, id, each.*) orelse continue;
+        const file = std.mem.endsWith(u8, spelling, ".zig");
+        if (file) try names.add(try a.dupe(u8, std.Io.Dir.path.stem(workspace.path(each.*))), .module, try a.print("@import(\"{s}\")", .{spelling}), null);
+        const generation = workspace.current(each.*) orelse continue;
+        const other = &generation.parse.tree;
+        if (other.mode != .zig or other.errors.len != 0) continue;
+        for (other.rootDecls()) |node| {
+            const token = publicName(other, node) orelse continue;
+            const name = other.tokenSlice(token);
+            if (!names.begins(name) or (file and importOf(other, node) != null)) continue;
+            const function = other.fullVarDecl(node) == null;
+            try names.add(try a.dupe(u8, name), if (function) .function else Workspace.variableKind(other, node), try a.print("@import(\"{s}\").{s}", .{ spelling, name }), if (function) try Workspace.parameterNames(a, other, node) else null);
+        }
+    }
+    std.mem.sort(Names.Found, names.found.items, {}, Names.Found.less);
+    var declared: std.StringHashMapUnmanaged(void) = .empty;
+    for (0..tree.tokens.len) |index| {
+        const token: Ast.TokenIndex = @intCast(index); // safe: a source is under 4 GiB, and so its tokens
+        if (declaresHere(&tree, token)) try declared.put(a, tree.tokenSlice(token), {});
+    }
+    var out: std.ArrayList(Offer) = .empty;
+    for (names.found.items) |each| {
+        if (declared.contains(each.name)) continue;
+        const edit = try added(a, &tree, each.name, each.value);
+        if (edit.end >= found.start) continue;
+        if (out.items.len == max_names) return .{ .items = out.items, .more = true };
+        try out.append(a, .{ .name = each.name, .kind = each.kind, .declared = try a.print("const {s} = {s};", .{ each.name, each.value }), .edit = edit, .parameters = each.parameters });
+    }
+    return .{ .items = out.items };
+}
+
+/// The names that begin as `begun` does.
+const Names = struct {
+    a: std.mem.Allocator,
+    begun: []const u8,
+    found: std.ArrayList(Found) = .empty,
+
+    const Found = struct {
+        name: []const u8,
+        kind: Workspace.Completion.Kind,
+        value: []const u8,
+        parameters: ?[]const []const u8,
+
+        /// By name, one name's by what is shortest written.
+        fn less(_: void, left: Found, right: Found) bool {
+            return switch (std.mem.order(u8, left.name, right.name)) {
+                .lt => true,
+                .gt => false,
+                .eq => left.value.len < right.value.len or (left.value.len == right.value.len and std.mem.order(u8, left.value, right.value) == .lt),
+            };
+        }
+    };
+
+    /// Whether `name` is written as it is, with no `@""`, and begins as `begun` does.
+    fn begins(names: Names, name: []const u8) bool {
+        return std.ascii.startsWithIgnoreCase(name, names.begun) and std.zig.isValidId(name);
+    }
+
+    fn add(names: *Names, name: []const u8, kind: Workspace.Completion.Kind, value: []const u8, parameters: ?[]const []const u8) std.mem.Allocator.Error!void {
+        if (names.begins(name)) try names.found.append(names.a, .{ .name = name, .kind = kind, .value = value, .parameters = parameters });
+    }
+};
+
+/// Whether `token` is a name being declared: after `const`, `var` or `fn`, between bars, or before a
+/// colon, which takes fields and labels too.
+fn declaresHere(tree: *const Ast, token: Ast.TokenIndex) bool {
+    if (tree.tokenTag(token) != .identifier) return false;
+    if (token > 0) switch (tree.tokenTag(token - 1)) {
+        .keyword_const, .keyword_var, .keyword_fn, .pipe => return true,
+        else => {},
+    };
+    return token + 1 < tree.tokens.len and switch (tree.tokenTag(token + 1)) {
+        .colon, .pipe => true,
+        else => false,
+    };
+}
+
+/// Reads the package `id` is in. One too large, or with a file not to be read, offers what is read
+/// of it.
+fn readAround(workspace: *Workspace, a: std.mem.Allocator, id: Workspace.FileId) Workspace.PackageError!void {
+    workspace.readPackage(a, id) catch |err| switch (err) {
+        error.PackageTooLarge, error.RootTooLarge, error.PackageFileNotRead => {},
+        else => |other| return other,
+    };
 }
 
 /// What `from` spells `target` as in an `@import`: a module's name for its root, a path from its own
@@ -128,14 +254,7 @@ fn declaring(workspace: *Workspace, a: std.mem.Allocator, name: []const u8) (std
 /// Whether `tree`'s file declares `name` publicly, at its top.
 fn declares(a: std.mem.Allocator, tree: *const Ast, name: []const u8) std.mem.Allocator.Error!bool {
     for (tree.rootDecls()) |node| {
-        var buffer: [1]Ast.Node.Index = undefined;
-        const visible, const token = if (tree.fullVarDecl(node)) |variable|
-            .{ variable.visib_token != null, variable.ast.mut_token + 1 }
-        else if (tree.fullFnProto(&buffer, node)) |function|
-            .{ function.visib_token != null, function.name_token orelse continue }
-        else
-            continue;
-        if (!visible) continue;
+        const token = publicName(tree, node) orelse continue;
         const declared = Workspace.identifierText(a, tree.tokenSlice(token)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidIdentifier => continue, // It names nothing.
@@ -143,6 +262,15 @@ fn declares(a: std.mem.Allocator, tree: *const Ast, name: []const u8) std.mem.Al
         if (std.mem.eql(u8, declared, name)) return true;
     }
     return false;
+}
+
+/// The name the declaration `node` gives publicly; null for one that is not public, or no `const`, `var`
+/// or function.
+fn publicName(tree: *const Ast, node: Ast.Node.Index) ?Ast.TokenIndex {
+    var buffer: [1]Ast.Node.Index = undefined;
+    if (tree.fullVarDecl(node)) |variable| return if (variable.visib_token == null) null else variable.ast.mut_token + 1;
+    const function = tree.fullFnProto(&buffer, node) orelse return null;
+    return if (function.visib_token == null) null else function.name_token;
 }
 
 /// `const name = value;` as a line of its own: among the first imports, before the first one that is
@@ -334,6 +462,43 @@ test "a name declared nowhere is offered as the module, the file or the public d
             try std.mem.concat(a, u8, &.{ "//! Said.\n\n", line, "\n\n/// Of f.\n" }),
             (try action.applied(a, text, each.edits))[0 .. "//! Said.\n\n".len + line.len + "\n\n/// Of f.\n".len],
         );
+    }
+}
+
+test "a name begun is offered from the files that declare it, from where it comes, and not where the file has one" {
+    var workspace: Workspace = undefined;
+    try workspace.init(t.allocator, t.io);
+    defer workspace.deinit();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try workspace.update(try workspace.file("/w/shape.zig"), "pub const Point = struct {};\npub fn polygon(sides: u8) void {}\nconst Polar = 1;\npub const poll = 1;\n");
+    try workspace.update(try workspace.file("/w/all.zig"), "pub const Point = @import(\"shape.zig\").Point;\n");
+    try workspace.update(try workspace.file("/w/pool.zig"), "pub const @\"po po\" = 1;\n");
+    // Not beneath the file: nothing says a module holds both.
+    try workspace.update(try workspace.file("/v/other.zig"), "pub const Port = 1;\n");
+    const id = try workspace.file("/w/a.zig");
+    for ([_]struct { text: []const u8, at: []const u8, offered: []const []const u8, more: bool = false }{
+        .{ .text = "const std = 1;\nfn f(poll: u8) void {\n    _ = poll;\n    po\n}\n", .at = "    po\n", .offered = &.{
+            "const Point = @import(\"shape.zig\").Point;",
+            "const polygon = @import(\"shape.zig\").polygon;",
+            "const pool = @import(\"pool.zig\");",
+        } },
+        .{ .text = "const n = 1;\nfn f() void {\n    st\n}\n", .at = "    st\n", .offered = &.{"const std = @import(\"std\");"} },
+        // One letter says too little.
+        .{ .text = "const n = 1;\nfn f() void {\n    p\n}\n", .at = "    p\n", .offered = &.{}, .more = true },
+    }) |case| {
+        try workspace.update(id, case.text);
+        const at = std.mem.find(u8, case.text, case.at).? + case.at.len - 1;
+        const found = (try workspace.completion(a, id, at)).?;
+        const got = try completing(&workspace, a, id, found, at);
+        errdefer for (got.items) |each| std.debug.print("{s}\n", .{each.declared});
+        try t.expectEqual(case.offered.len, got.items.len);
+        try t.expectEqual(case.more, got.more);
+        for (case.offered, got.items) |line, each| {
+            try t.expectEqualStrings(line, each.declared);
+            try t.expect(std.mem.find(u8, try action.applied(a, case.text, &.{each.edit}), line) != null);
+        }
     }
 }
 

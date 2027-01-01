@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Completion offers, from a name's second letter on, what the package's other files and its modules declare
+  publicly, and writes the `@import` with the name chosen.
+
 ## [0.5.0] - 2027-01-01
 
 ### Breaking

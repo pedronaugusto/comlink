@@ -2083,28 +2083,58 @@ fn completion(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentP
         const names: ?[]const []const u8 = if (self.client.snippets and !found.called) offered.parameters else null;
         items.appendAssumeCapacity(.{
             .label = offered.label,
-            .kind = switch (offered.kind) {
-                .function => 3,
-                .field => 5,
-                .variable => 6,
-                .module => 9,
-                .file => 17,
-                .enum_member => 20,
-                .constant => 21,
-                .type => 22,
-            },
+            .kind = kindNumber(offered.kind),
             .detail = offered.detail,
             .documentation = if (offered.documentation) |text_of| .{ .value = text_of } else null,
             .insertTextFormat = if (names == null) null else 2,
             .textEdit = .{ .range = range, .newText = if (names) |each| try words.call(a, offered.label, each) else offered.label },
         });
     }
+    var more = false;
     switch (found.words) {
         .none => {},
-        .everywhere => try self.offerWords(a, range, &items),
+        .everywhere => {
+            try self.offerWords(a, range, &items);
+            more = try self.offerImports(a, id, found, at, range, &items);
+        },
         .builtins => try self.offerBuiltins(a, range, found.called, &items),
     }
-    return .{ .items = items.items, .writtenType = found.written };
+    return .{ .isIncomplete = more, .items = items.items, .writtenType = found.written };
+}
+
+/// Adds the names other files declare that begin as the one written does, after everything that needs
+/// no import, each with the edit that imports it; whether a letter more may bring others.
+fn offerImports(self: *Server, a: std.mem.Allocator, id: Workspace.FileId, found: Workspace.Completions, at: usize, range: protocol.Range, items: *std.ArrayList(protocol.CompletionItem)) !bool {
+    const offers = try importing.completing(&self.workspace, a, id, found, at);
+    const text = self.workspace.current(id).?.parse.source;
+    for (offers.items) |offer| {
+        const names: ?[]const []const u8 = if (self.client.snippets and !found.called) offer.parameters else null;
+        const start = position.position(text, offer.edit.start, self.encoding);
+        try items.append(a, .{
+            .label = offer.name,
+            .kind = kindNumber(offer.kind),
+            .detail = offer.declared,
+            .sortText = try std.mem.concat(a, u8, &.{ "~~", offer.name }),
+            .insertTextFormat = if (names == null) null else 2,
+            .textEdit = .{ .range = range, .newText = if (names) |each| try words.call(a, offer.name, each) else offer.name },
+            .additionalTextEdits = try a.dupe(protocol.TextEdit, &.{.{ .range = .{ .start = start, .end = start }, .newText = offer.edit.text }}),
+        });
+    }
+    return offers.more;
+}
+
+/// LSP's CompletionItemKind of what a name is.
+fn kindNumber(kind: Workspace.Completion.Kind) u8 {
+    return switch (kind) {
+        .function => 3,
+        .field => 5,
+        .variable => 6,
+        .module => 9,
+        .file => 17,
+        .enum_member => 20,
+        .constant => 21,
+        .type => 22,
+    };
 }
 
 /// Adds the language's words, after every name the program declares, and the shapes of code to an
@@ -3474,6 +3504,40 @@ test "a function completes as a snippet to an editor that takes one, and as its 
         }
         try std.testing.expectEqual(snippets, shaped);
     }
+}
+
+test "a name another file declares completes with its import, after the names in scope, and only once it is begun" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const server = &harness.server;
+    const a = harness.arena.allocator();
+    const id = try server.workspace.file("/w/s.zig");
+    try server.workspace.update(try server.workspace.file("/w/shape.zig"), "pub fn measure(width: u8) void {}\nfn mean() void {}\n");
+    try server.workspace.update(id, "const std = @import(\"std\");\n\nfn use() void {\n    me\n}\n");
+    const at: protocol.TextDocumentPositionParams = .{ .textDocument = .{ .uri = "file:///w/s.zig" }, .position = .{ .line = 3, .character = 6 } };
+    for ([_]bool{ false, true }) |snippets| {
+        server.client.snippets = snippets;
+        const list = (try server.completion(a, at)).?;
+        try std.testing.expect(!list.isIncomplete);
+        const item = for (list.items) |item| {
+            if (std.mem.eql(u8, item.label, "measure")) break item;
+        } else return error.NotOffered;
+        try std.testing.expectEqualStrings("const measure = @import(\"shape.zig\").measure;", item.detail.?);
+        try std.testing.expectEqualStrings(if (snippets) "measure(${1:width})$0" else "measure", item.textEdit.newText);
+        try std.testing.expectEqualStrings("~~measure", item.sortText.?);
+        try std.testing.expectEqual(1, item.additionalTextEdits.?.len);
+        const added = item.additionalTextEdits.?[0];
+        try std.testing.expectEqualStrings("\nconst measure = @import(\"shape.zig\").measure;", added.newText);
+        try std.testing.expectEqual(protocol.Range{ .start = .{ .line = 0, .character = 27 }, .end = .{ .line = 0, .character = 27 } }, added.range);
+        for (list.items) |each| try std.testing.expect(!std.mem.eql(u8, each.label, "mean"));
+    }
+    // One letter says too little: the editor asks again at the next.
+    var earlier = at;
+    earlier.position.character = 5;
+    const begun = (try server.completion(a, earlier)).?;
+    try std.testing.expect(begun.isIncomplete);
+    for (begun.items) |each| try std.testing.expectEqual(null, each.additionalTextEdits);
 }
 
 test "a compile error's fix carries its diagnostic back, versioned to an editor that takes that" {

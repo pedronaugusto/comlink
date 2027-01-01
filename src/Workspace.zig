@@ -1535,6 +1535,9 @@ pub const Completions = struct {
     words: Words = .none,
     /// Whether a call's arguments follow already.
     called: bool = false,
+    /// The text the names were read of, which parses: the document's, or that completed at `end`,
+    /// alike up to it. Given with `Words.everywhere` alone.
+    whole: ?[:0]const u8 = null,
 
     /// The language's words that may be written there too: any, beside a name in scope, or a
     /// builtin alone, the span from its `@` on.
@@ -1593,7 +1596,7 @@ pub fn completion(self: *Workspace, a: std.mem.Allocator, id: FileId, at: usize)
             }
         }
     } else try offered.inScope(reading.model(), tree, token);
-    return .{ .start = @intCast(start), .end = @intCast(end), .items = offered.items.items, .written = types.written_reads != before, .words = if (member) .none else .everywhere, .called = called };
+    return .{ .start = @intCast(start), .end = @intCast(end), .items = offered.items.items, .written = types.written_reads != before, .words = if (member) .none else .everywhere, .called = called, .whole = if (member) null else try a.dupeSentinel(u8, tree.source, 0) };
 }
 
 /// Whether the `@` at byte `at` starts a builtin's name, written or not: not one in a string, in a
@@ -1769,18 +1772,23 @@ const Offered = struct {
 
     /// The names of a function's parameters, `bound` without the first; empty for one with no name.
     fn parametersOf(offered: *Offered, decl: glint.binding.Decl, bound: bool) std.mem.Allocator.Error![]const []const u8 {
-        const tree = &offered.project.at(decl.file).file.tree;
-        var buffer: [1]std.zig.Ast.Node.Index = undefined;
-        const proto = tree.fullFnProto(&buffer, offered.declaration(decl).node) orelse return &.{};
-        var out: std.ArrayList([]const u8) = .empty;
-        var each = proto.iterate(tree);
-        while (each.next()) |parameter| {
-            if (parameter.anytype_ellipsis3) |token| if (tree.tokenTag(token) == .ellipsis3) break;
-            try out.append(offered.a, if (parameter.name_token) |token| try offered.a.dupe(u8, tree.tokenSlice(token)) else "");
-        }
-        return if (bound and out.items.len != 0) out.items[1..] else out.items;
+        const names = try parameterNames(offered.a, &offered.project.at(decl.file).file.tree, offered.declaration(decl).node);
+        return if (bound and names.len != 0) names[1..] else names;
     }
 };
+
+/// The names of the parameters of the function `node` declares, empty for one with no name.
+pub fn parameterNames(a: std.mem.Allocator, tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) std.mem.Allocator.Error![]const []const u8 {
+    var buffer: [1]std.zig.Ast.Node.Index = undefined;
+    const proto = tree.fullFnProto(&buffer, node) orelse return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    var each = proto.iterate(tree);
+    while (each.next()) |parameter| {
+        if (parameter.anytype_ellipsis3) |token| if (tree.tokenTag(token) == .ellipsis3) break;
+        try out.append(a, if (parameter.name_token) |token| try a.dupe(u8, tree.tokenSlice(token)) else "");
+    }
+    return out.items;
+}
 
 /// What a declaration is as an editor names it: a `const` of a container a type, of an
 /// `@import` a module.
@@ -1792,9 +1800,13 @@ fn completionKind(project: *const glint.Project, decl: glint.binding.Decl) Compl
         .function => return .function,
         .field => return .field,
         .parameter, .capture => return .variable,
-        .variable => {},
+        .variable => return variableKind(tree, declared.node),
     }
-    const variable = tree.fullVarDecl(declared.node) orelse return .constant;
+}
+
+/// `completionKind` of the `const` or `var` that `node` declares.
+pub fn variableKind(tree: *const std.zig.Ast, node: std.zig.Ast.Node.Index) Completion.Kind {
+    const variable = tree.fullVarDecl(node) orelse return .constant;
     if (tree.tokenTag(variable.ast.mut_token) == .keyword_var) return .variable;
     const value = variable.ast.init_node.unwrap() orelse return .constant;
     var buffer: [2]std.zig.Ast.Node.Index = undefined;

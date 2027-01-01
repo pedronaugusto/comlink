@@ -313,6 +313,13 @@ no signature is made up. Keywords and types come after every name the program de
 completed with a place for each argument only to an editor with `snippetSupport`, and not where
 its arguments are written already. None of it depends on a compile.
 
+**A name with its import** (`importing.completing`). From its second letter on, a name completes also to
+the modules the file may import, the files of its package and what they and the modules' roots declare
+publicly, after everything in scope, with the import it needs as an edit beside it. The import goes
+where the quick fix for a missing one puts it. A name the file declares anywhere is left out, as the
+two would clash, and a name a file only imports is offered from where it is declared. The package's
+files are listed when a name of two letters is asked for; past 64 names the editor is told to ask again.
+
 **What may be done about a place** (`src/action.zig`). Whatever offers a change makes one thing: the
 edits of one document, or the sentence that says why it cannot be made, which an editor with
 `disabledSupport` shows. The edits go out with the version they were counted in where the editor

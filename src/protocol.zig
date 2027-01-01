@@ -468,6 +468,7 @@ pub const TextEdit = struct { range: Range, newText: []const u8 };
 /// being written (`textEdit`). `writtenType` as a `Location`'s: a holder's type came from what
 /// the source writes, not the compilation.
 pub const CompletionList = struct {
+    /// Whether a letter more may bring names this answer has not.
     isIncomplete: bool = false,
     items: []const CompletionItem,
     writtenType: bool = false,
@@ -488,7 +489,9 @@ pub const CompletionItem = struct {
     /// 2: the edit's text is a snippet (`${1:name}`); none: it is text.
     insertTextFormat: ?u8 = null,
     textEdit: TextEdit,
-    pub const strand = .{ .fields = .{ .detail = .{ .omit = .null_value }, .documentation = .{ .omit = .null_value }, .sortText = .{ .omit = .null_value }, .insertTextFormat = .{ .omit = .null_value } } };
+    /// What else is written with it: the import of a name another file declares.
+    additionalTextEdits: ?[]const TextEdit = null,
+    pub const strand = .{ .fields = .{ .additionalTextEdits = .{ .omit = .null_value }, .detail = .{ .omit = .null_value }, .documentation = .{ .omit = .null_value }, .sortText = .{ .omit = .null_value }, .insertTextFormat = .{ .omit = .null_value } } };
 };
 
 pub const Diagnostic = struct {
