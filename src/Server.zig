@@ -621,7 +621,13 @@ fn readMessages(self: *Server, input: aegis.io.ReadEnd) void {
     while (true) {
         const body = rpc.read(input.reader(), self.gpa) catch |err| {
             // Passed over whole: the next message begins where it ended.
-            if (err == error.MessageTooLarge) if (self.events.putOne(self.io, .{ .lost = err })) continue else |_| return;
+            if (err == error.MessageTooLarge) {
+                self.events.putOne(self.io, .{ .lost = err }) catch |closed| {
+                    log.debug("a message was passed over after the session ended: {s}", .{@errorName(closed)});
+                    return;
+                };
+                continue;
+            }
             const why: ?anyerror = switch (err) {
                 error.EndOfStream, error.Truncated => null,
                 error.ReadFailed => |failed| switch (input.settle(failed)) {

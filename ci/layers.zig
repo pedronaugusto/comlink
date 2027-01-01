@@ -37,6 +37,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/type_definition.zig",
     } },
     .{ .name = "changes to a document", .patterns = &.{
+        "src/changes.zig",
         "src/filling.zig",
         "src/fixes.zig",
         "src/importing.zig",
