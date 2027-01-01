@@ -20,6 +20,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const lookout = @import("lookout");
 const aegis = @import("aegis");
+const conduit = @import("conduit");
 const input = @import("input.zig");
 const Watch = @This();
 const log = std.log.scoped(.watch);
@@ -116,9 +117,13 @@ pub fn alive(pid: Pid) bool {
     return true;
 }
 
-/// A process for a test to stand in for the session's claude: `sleep`, until the test kills it.
-pub fn standIn(io: std.Io) !std.process.Child {
-    return std.process.spawn(io, .{ .argv = &.{ "sleep", "600" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+/// A process for a test to stand in for the session's claude: `sleep`, until its `deinit`.
+pub fn standIn(gpa: std.mem.Allocator, io: std.Io) !conduit.Child {
+    return conduit.Child.spawn(gpa, io, .{
+        .argv = &.{ "sleep", "600" },
+        .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .ignore, .stderr = .ignore } },
+        .descendants = .contain,
+    });
 }
 
 gpa: std.mem.Allocator,
@@ -650,10 +655,12 @@ test "a request reads back as written, and text no hook writes reads as none" {
 test "a process that runs is alive, and one that ended is not" {
     if (!supported) return error.SkipZigTest;
     const io = std.testing.io;
-    var claude = try standIn(io);
-    const pid = claude.id.?;
-    try std.testing.expect(alive(pid));
-    claude.kill(io);
+    var claude = try standIn(std.testing.allocator, io);
+    const pid = claude.processId().?;
+    {
+        defer claude.deinit(io);
+        try std.testing.expect(alive(pid));
+    }
     try std.testing.expect(!alive(pid));
 }
 

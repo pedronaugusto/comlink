@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+For Zig code that imports the `comlink` module; an editor or Claude Code changes nothing.
+
+- `hook.Start.run` takes an allocator before its `std.Io`, as does `Watch.standIn`, which returns a `conduit.Child`:
+  write `deinit` where its `kill` was.
+- comlink is on strand 0.21, conduit 0.15, reactor 0.14 and lookout 0.13: a program that uses one of them beside it
+  moves to it.
+
 ### Added
 
 - Completion offers, from a name's second letter on, what the package's other files and its modules declare

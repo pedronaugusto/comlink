@@ -10,6 +10,7 @@
 //! line, never nothing.
 const std = @import("std");
 const aegis = @import("aegis");
+const conduit = @import("conduit");
 const strand = @import("strand");
 const Workspace = @import("Workspace.zig");
 const Server = @import("Server.zig");
@@ -221,7 +222,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, event: Even
     switch (event) {
         .@"session-start" => {
             if (!zig) return "";
-            if (try Watch.ask(io, a, path, .present) == null) try start.run(io, pid, root);
+            if (try Watch.ask(io, a, path, .present) == null) try start.run(gpa, io, pid, root);
             return guidance;
         },
         .edit => {
@@ -235,7 +236,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, a: std.mem.Allocator, event: Even
             const from = if (zig and std.mem.findScalar(u8, root, '\n') == null) root else "";
             const answer = try Watch.ask(io, a, path, .{ .changes = from }) orelse {
                 if (!zig) return "";
-                try start.run(io, pid, root);
+                try start.run(gpa, io, pid, root);
                 return "comlink: the session's watcher was not running, so this command's .zig edits were not checked; it is started, and checks the commands after this one.";
             };
             const paths = switch (answer) {
@@ -265,14 +266,20 @@ pub const Start = struct {
     /// The comlink program to run; null starts nothing (tests).
     program: ?[]const u8,
 
-    pub fn run(start: Start, io: std.Io, claude: Watch.Pid, root: []const u8) !void {
-        // The spawn below is POSIX's (`.pgid` is a process group): where there is no watcher,
-        // Windows among them, it is never compiled.
+    pub fn run(start: Start, gpa: std.mem.Allocator, io: std.Io, claude: Watch.Pid, root: []const u8) !void {
+        // On Windows, which has no watcher, a child let go of before it ended is ended.
         if (comptime !Watch.supported) return;
         const program = start.program orelse return;
         var pid_text: [16]u8 = undefined;
         const argv = [_][]const u8{ program, "watch", "--claude", try std.mem.print((&pid_text), "{d}", .{claude}), "--root", root };
-        _ = try std.process.spawn(io, .{ .argv = &argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0, .cwd = .{ .path = root } });
+        var watcher = try conduit.Child.spawn(gpa, io, .{
+            .argv = &argv,
+            .cwd = root,
+            .stdio = .{ .streams = .{ .stdin = .ignore, .stdout = .ignore, .stderr = .ignore } },
+            .detach = true,
+        });
+        // Lets go of it: it runs on, and the system reaps it once this hook has ended.
+        watcher.deinit(io);
     }
 };
 
@@ -435,15 +442,15 @@ test "a session has one watcher: one started while the first is only starting le
     defer tmp.deinit(io);
     var dir = try tmp.open(io);
     defer dir.close(io);
-    var claude = try Watch.standIn(io);
-    defer claude.kill(io);
+    var claude = try Watch.standIn(std.testing.allocator, io);
+    defer claude.deinit(io);
     var path_buffer: [Watch.max_path]u8 = undefined;
-    const path = Watch.socketPath(&path_buffer, tmp.where(), claude.id.?).?;
+    const path = Watch.socketPath(&path_buffer, tmp.where(), claude.processId().?).?;
     // The first has the lock, and no socket yet.
     var name_buffer: [64]u8 = undefined;
-    const lock = try dir.createFile(io, try std.mem.print(&name_buffer, "{d}.sock.lock", .{claude.id.?}), .{ .lock = .exclusive });
+    const lock = try dir.createFile(io, try std.mem.print(&name_buffer, "{d}.sock.lock", .{claude.processId().?}), .{ .lock = .exclusive });
     defer lock.close(io);
-    try Watch.serve(std.testing.allocator, io, path, tmp.where(), claude.id.?);
+    try Watch.serve(std.testing.allocator, io, path, tmp.where(), claude.processId().?);
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, path, .{}));
 }
 
@@ -464,9 +471,9 @@ test "a Bash command's changed files come back with their errors, through the se
     defer own.deinit(io);
     const sockets = own.where();
     // A `sleep` stands for the session's claude: the watcher serves while it runs.
-    var claude = try Watch.standIn(io);
-    defer claude.kill(io);
-    const self = claude.id.?;
+    var claude = try Watch.standIn(std.testing.allocator, io);
+    defer claude.deinit(io);
+    const self = claude.processId().?;
     var path_buffer: [Watch.max_path]u8 = undefined;
     const path = Watch.socketPath(&path_buffer, sockets, self).?;
     // Held when the watcher starts, so a change to it is named at the next question.
