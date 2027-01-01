@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2027-01-01
+
 ### Breaking
 
 For Zig code that imports the `comlink` module; an editor or Claude Code changes nothing.
