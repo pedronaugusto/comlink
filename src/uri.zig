@@ -19,16 +19,18 @@ fn toPathIn(style: Style, a: std.mem.Allocator, uri: []const u8) std.mem.Allocat
     const prefix = "file://";
     if (!std.mem.startsWith(u8, uri, prefix)) return null;
     var rest = uri[prefix.len..];
-    // `file://host/path`: only the local host's files are read.
+    var share = false;
+    // `file://host/path`: another host's files are read where the system names them, as Windows does
+    // those a server shares (`\\server\share`).
     if (rest.len == 0 or rest[0] != '/') {
         const slash = std.mem.findScalar(u8, rest, '/') orelse return null;
-        if (!std.mem.eql(u8, rest[0..slash], "localhost")) return null;
-        rest = rest[slash..];
+        if (std.mem.eql(u8, rest[0..slash], "localhost")) rest = rest[slash..] else if (style == .windows) share = true else return null;
     }
     // `file:///C:/x` on Windows: the drive is the path's start.
-    if (style == .windows and rest.len >= 3 and rest[0] == '/' and std.ascii.isAlphabetic(rest[1]) and (rest[2] == ':' or (rest.len >= 5 and std.mem.eql(u8, rest[2..5], "%3A")))) rest = rest[1..];
-    var out: std.ArrayList(u8) = try .initCapacity(a, rest.len);
+    if (style == .windows and rest.len >= 3 and rest[0] == '/' and std.ascii.isAlphabetic(rest[1]) and (rest[2] == ':' or (rest.len >= 5 and std.ascii.eqlIgnoreCase(rest[2..5], "%3A")))) rest = rest[1..];
+    var out: std.ArrayList(u8) = try .initCapacity(a, rest.len + 2);
     errdefer out.deinit(a);
+    if (share) out.appendSliceAssumeCapacity("//");
     var index: usize = 0;
     while (index < rest.len) : (index += 1) {
         const byte = rest[index];
@@ -65,7 +67,9 @@ fn fromPathIn(style: Style, a: std.mem.Allocator, path: []const u8) std.mem.Allo
     // A Windows path (`C:\x`) is written `file:///C:/x`.
     const drive = style == .windows and path.len >= 2 and path[1] == ':';
     if (drive) try out.append(a, '/');
-    for (path, 0..) |byte, index| {
+    // One on a share (`\\server\share\x`) is written `file://server/share/x`.
+    const from: usize = if (style == .windows and onShare(path)) 2 else 0;
+    for (path[from..], from..) |byte, index| {
         const kept = std.ascii.isAlphanumeric(byte) or byte == '/' or byte == '-' or byte == '.' or byte == '_' or byte == '~';
         if (kept) {
             try out.append(a, byte);
@@ -78,6 +82,17 @@ fn fromPathIn(style: Style, a: std.mem.Allocator, path: []const u8) std.mem.Allo
         }
     }
     return out.toOwnedSlice(a);
+}
+
+/// Whether a Windows path names a file a server shares: `\\server\`, the server no device's `?` or `.`,
+/// nor `localhost`, which a URI writes for the files that are no share's.
+fn onShare(path: []const u8) bool {
+    if (path.len < 3 or std.mem.findNone(u8, path[0..2], "\\/") != null) return false;
+    const end = std.mem.findAnyPos(u8, path, 2, "\\/") orelse return false;
+    const server = path[2..end];
+    return for ([_][]const u8{ "", "?", ".", "localhost" }) |none| {
+        if (std.mem.eql(u8, server, none)) break false;
+    } else true;
 }
 
 test "a file URI names its path, escapes read" {

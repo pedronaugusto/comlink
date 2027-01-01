@@ -4,7 +4,7 @@ const std = @import("std");
 const shakedown = @import("shakedown");
 const position = @import("position.zig");
 const protocol = @import("protocol.zig");
-const applyChanges = @import("Server.zig").applyChanges;
+const applyChanges = @import("changes.zig").applied;
 const t = std.testing;
 
 const Change = protocol.DidChangeParams.Change;

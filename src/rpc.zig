@@ -13,7 +13,7 @@ pub const ReadError = error{
     MissingContentLength,
     /// A header line without `: `, or longer than any header of the protocol.
     InvalidHeader,
-    /// A body past `max_body`.
+    /// A body past `max_body`, passed over: the next read takes the message after it.
     MessageTooLarge,
     /// The stream ended between messages: the editor closed it.
     EndOfStream,
@@ -43,7 +43,13 @@ pub fn read(reader: *std.Io.Reader, a: std.mem.Allocator) ReadError![]u8 {
         }
     }
     const size = length orelse return error.MissingContentLength;
-    if (size > max_body) return error.MessageTooLarge;
+    if (size > max_body) {
+        reader.discardAll(size) catch |err| switch (err) {
+            error.EndOfStream => return error.Truncated,
+            else => |other| return other,
+        };
+        return error.MessageTooLarge;
+    }
     const body = try a.alloc(u8, size);
     errdefer a.free(body);
     reader.readSliceAll(body) catch |err| switch (err) {
@@ -81,7 +87,7 @@ test "a header part with no length, a short body and a header with no colon are 
     var bad: std.Io.Reader = .fixed("Content-Length 2\r\n\r\n{}");
     try std.testing.expectError(error.InvalidHeader, read(&bad, a));
     var large: std.Io.Reader = .fixed("Content-Length: 999999999999\r\n\r\n");
-    try std.testing.expectError(error.MessageTooLarge, read(&large, a));
+    try std.testing.expectError(error.Truncated, read(&large, a));
 }
 
 test "a written message is read back whole" {

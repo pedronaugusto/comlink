@@ -11,6 +11,7 @@ const protocol = @import("protocol.zig");
 const rpc = @import("rpc.zig");
 const outline = @import("outline.zig");
 const position = @import("position.zig");
+const applied = @import("changes.zig").applied;
 const uri = @import("uri.zig");
 const name = @import("name.zig").name;
 const Workspace = @import("Workspace.zig");
@@ -71,6 +72,8 @@ pub const Configuration = anyerror!configured.Configured;
 pub const Event = union(enum) {
     /// A message's body, on the server's allocator.
     message: []u8,
+    /// A message went by unread (why): which, and so which document it was of, is not known.
+    lost: anyerror,
     /// The stream ended, or its framing was lost (the error).
     ended: ?anyerror,
     configured: struct { folder: u32, result: Configuration },
@@ -445,6 +448,10 @@ pub fn step(self: *Server, a: std.mem.Allocator, event: Event) !?u8 {
             defer self.gpa.free(body);
             return self.handle(a, body);
         },
+        .lost => |why| {
+            try self.unread(a, why, @errorName(why));
+            return null;
+        },
         .ended => |why| {
             // The stream's framing is lost: nothing after it can be read as a message.
             if (why) |err| try self.fail(a, .null, .parse_error, @errorName(err));
@@ -613,6 +620,8 @@ fn abandon(self: *Server) void {
 fn readMessages(self: *Server, input: aegis.io.ReadEnd) void {
     while (true) {
         const body = rpc.read(input.reader(), self.gpa) catch |err| {
+            // Passed over whole: the next message begins where it ended.
+            if (err == error.MessageTooLarge) if (self.events.putOne(self.io, .{ .lost = err })) continue else |_| return;
             const why: ?anyerror = switch (err) {
                 error.EndOfStream, error.Truncated => null,
                 error.ReadFailed => |failed| switch (input.settle(failed)) {
@@ -645,7 +654,7 @@ pub fn drain(self: *Server) void {
         if (taken == 0) break;
         for (batch[0..taken]) |event| switch (event) {
             .message => |body| self.gpa.free(body),
-            .ended, .answered, .tested => {},
+            .lost, .ended, .answered, .tested => {},
             .configured => |read| release(read.result),
             .compile => |given| given.update.discard(),
         };
@@ -936,8 +945,9 @@ fn exitStatus(self: *const Server) u8 {
 
 /// Answers one message; the process's status once it is `exit`.
 pub fn handle(self: *Server, a: std.mem.Allocator, body: []const u8) !?u8 {
-    const envelope = protocol.read(protocol.Envelope, a, body) catch {
-        try self.fail(a, .null, .parse_error, "the message is not a JSON-RPC message");
+    const envelope = protocol.read(protocol.Envelope, a, body) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try self.unread(a, err, "the message is not a JSON-RPC message");
         return null;
     };
     const method = envelope.method orelse return null; // A reply to nothing comlink asked.
@@ -960,6 +970,16 @@ pub fn handle(self: *Server, a: std.mem.Allocator, body: []const u8) !?u8 {
     // What the notification stopped or queued runs now, however it ended.
     try self.next(a);
     return null;
+}
+
+/// Refuses a message comlink could not read, `reason` said. It may have been an edit of any document:
+/// none keeps the text it had (`loseDocuments`).
+fn unread(self: *Server, a: std.mem.Allocator, why: anyerror, reason: []const u8) !void {
+    try self.fail(a, .null, .parse_error, reason);
+    if (self.state != .running) return;
+    try self.settle(a, .content_modified);
+    try self.loseDocuments(a, why);
+    try self.next(a);
 }
 
 fn request(self: *Server, a: std.mem.Allocator, id: strand.json.Raw, method: []const u8, params: strand.json.Raw) !void {
@@ -1662,14 +1682,15 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
     if (std.mem.eql(u8, method, "textDocument/didChange")) {
         const given = protocol.read(protocol.DidChangeParams, a, params.bytes) catch |err| return self.unreadable(a, params, .changed, err);
         const id = try self.document(a, given.textDocument.uri) orelse return;
-        if (self.workspace.record(id).version == null) return; // Not opened: nothing to change.
-        const before = self.workspace.textGiven(id) orelse whole: {
+        // One not open whose edits come was opened by a message that could not be read.
+        const held = if (self.workspace.record(id).version == null) null else self.workspace.textGiven(id);
+        const before = held orelse whole: {
             // The text these were counted in was never read: only one given whole says what is there now.
             for (given.contentChanges) |change| if (change.range == null) break :whole "";
             self.workspace.giveUnread(id, given.textDocument.version);
             return self.untaken(a, id, given.textDocument.uri, error.TextBeforeNotRead);
         };
-        const text = try applyChanges(a, before, given.contentChanges, self.encoding);
+        const text = try applied(a, before, given.contentChanges, self.encoding);
         self.workspace.give(id, text, given.textDocument.version) catch |err| return self.untaken(a, id, given.textDocument.uri, err);
         return self.publish(a, id, given.textDocument.uri);
     }
@@ -1697,14 +1718,31 @@ fn notification(self: *Server, a: std.mem.Allocator, method: []const u8, params:
 
 /// Takes a document's text comlink could not read off the notification: the document has none from
 /// here on, until the editor gives it whole, as an edit counted in the text before would land in
-/// another place. A notification that names no document changes nothing.
+/// another place. An edit that names no document may be any's.
 fn unreadable(self: *Server, a: std.mem.Allocator, params: strand.json.Raw, how: enum { opened, changed }, err: anyerror) !void {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    const named = try protocol.read(protocol.DocumentNamed, a, params.bytes);
+    const named = protocol.read(protocol.DocumentNamed, a, params.bytes) catch named: {
+        // Its version may be what cannot be read.
+        const given = protocol.read(protocol.DidCloseParams, a, params.bytes) catch |unnamed| {
+            if (unnamed == error.OutOfMemory) return error.OutOfMemory;
+            return if (how == .changed) self.loseDocuments(a, err);
+        };
+        break :named protocol.DocumentNamed{ .textDocument = .{ .uri = given.textDocument.uri } };
+    };
     const id = try self.document(a, named.textDocument.uri) orelse return;
-    if (how == .changed and self.workspace.record(id).version == null) return; // Not opened: nothing to change.
     self.workspace.giveUnread(id, named.textDocument.version);
     return self.untaken(a, id, named.textDocument.uri, err);
+}
+
+/// Takes the text from every open document, as an edit of any of them may have been lost, `why` said
+/// in each one's diagnostics: it has none until the editor gives it whole.
+fn loseDocuments(self: *Server, a: std.mem.Allocator, why: anyerror) !void {
+    var files = self.workspace.paths.valueIterator();
+    while (files.next()) |id| {
+        if (self.workspace.record(id.*).version == null) continue;
+        self.workspace.giveUnread(id.*, null);
+        try self.untaken(a, id.*, try uri.fromPath(a, self.workspace.path(id.*)), why);
+    }
 }
 
 /// Takes the document's lint out of line, if it is in it.
@@ -1737,23 +1775,6 @@ fn untaken(self: *Server, a: std.mem.Allocator, id: Workspace.FileId, document_u
 fn document(self: *Server, a: std.mem.Allocator, document_uri: []const u8) !?Workspace.FileId {
     const path = try uri.toPath(a, document_uri) orelse return null;
     return try self.workspace.file(path);
-}
-
-/// `before` with each change applied in order, a range counted in the session's encoding.
-pub fn applyChanges(a: std.mem.Allocator, before: []const u8, changes: []const protocol.DidChangeParams.Change, encoding: position.Encoding) ![]const u8 {
-    var text: std.ArrayList(u8) = .empty;
-    try text.appendSlice(a, before);
-    for (changes) |change| {
-        const range = change.range orelse {
-            text.clearRetainingCapacity();
-            try text.appendSlice(a, change.text);
-            continue;
-        };
-        const start = position.offset(text.items, range.start, encoding);
-        const end = @max(start, position.offset(text.items, range.end, encoding));
-        try text.replaceRange(a, start, end - start, change.text);
-    }
-    return text.items;
 }
 
 fn definition(self: *Server, a: std.mem.Allocator, given: protocol.TextDocumentPositionParams) !?protocol.Location {
@@ -2499,12 +2520,12 @@ test "changes apply in order, a range in the session's units, a change without o
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const text = try applyChanges(a, "const a = 1;\nconst b = 2;\n", &.{
+    const text = try applied(a, "const a = 1;\nconst b = 2;\n", &.{
         .{ .range = .{ .start = .{ .line = 1, .character = 6 }, .end = .{ .line = 1, .character = 7 } }, .text = "c" },
         .{ .range = .{ .start = .{ .line = 0, .character = 12 }, .end = .{ .line = 0, .character = 12 } }, .text = " // one" },
     }, .@"utf-16");
     try std.testing.expectEqualStrings("const a = 1; // one\nconst c = 2;\n", text);
-    try std.testing.expectEqualStrings("x", try applyChanges(a, "abc", &.{.{ .text = "x" }}, .@"utf-8"));
+    try std.testing.expectEqualStrings("x", try applied(a, "abc", &.{.{ .text = "x" }}, .@"utf-8"));
 }
 
 /// A server driven one message and one event at a time, its output kept: no reader task, so a

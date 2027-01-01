@@ -14,11 +14,28 @@ For Zig code that imports the `comlink` module; an editor or Claude Code changes
   write `deinit` where its `kill` was.
 - comlink is on strand 0.21, conduit 0.15, reactor 0.14 and lookout 0.13: a program that uses one of them beside it
   moves to it.
+- `Server.applyChanges` is gone: the server alone applied an editor's changes with it. `Server.Event` has a
+  member more, `lost`, for a message that could not be read: name it in a `switch` over all of them.
+- `rpc.read` reads past a body larger than `rpc.max_body` before it returns `error.MessageTooLarge`, so the next
+  read takes the message after it; a stream that ends within such a body is `error.Truncated`.
 
 ### Added
 
 - Completion offers, from a name's second letter on, what the package's other files and its modules declare
   publicly, and writes the `@import` with the name chosen.
+
+### Fixed
+
+- An edit that begins or ends between the two UTF-16 units of one character leaves the line as long as the editor
+  counts it, so the edits after it land where the editor made them.
+- A message that cannot be read, or is longer than 64 MiB, no longer leaves a document with the text from before it: as
+  it may have been an edit of any, every open document says in its diagnostics that comlink has no text of it, until
+  the editor gives it whole. A message too long no longer ends the session.
+- A change to a document whose opening could not be read is no longer answered from the file on disk.
+- Many edits in one message, as a replace-all in a long file sends, take time by their number, not by the length of
+  the file for each.
+- On Windows, a file on a share is read and named by the URI editors give it, `file://server/share/…`, and a drive's
+  colon escaped as `%3a` is read as `%3A` is.
 
 ## [0.5.0] - 2027-01-01
 

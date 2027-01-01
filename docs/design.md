@@ -459,9 +459,13 @@ comlink doesn't write (another server's) is passed over.
   `strand.json.Raw`.
 - **Positions** are counted in UTF-8 where the editor offers it (3.17's
   `positionEncodings`), else in UTF-16. They are converted at the edge.
-- **Document sync** is incremental: change ranges apply to a new generation's buffer. A change
-  that can't be read leaves the document with no text, and says so in its diagnostics, until the
-  editor gives it whole: the edits after it are counted in a text comlink never had.
+- **Document sync** is incremental: a message's changes are made on a balanced tree of the text's
+  pieces (`changes.zig`), each subtree knowing its units and lines, and joined once into the next
+  generation's buffer. An edit that cuts a surrogate pair leaves U+FFFD for the half it keeps, one
+  unit as the editor's half is. A change that can't be read leaves the document with no text, and
+  says so in its diagnostics, until the editor gives it whole: the edits after it are counted in a
+  text comlink never had. A message that can't be read at all, or is past `rpc.max_body`, leaves
+  every open document so, as it may have been an edit of any.
 - **Lifecycle:**
   - before `initialize`, every request is refused (-32002);
   - after `shutdown`, every request but `exit` is refused;
