@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
   "toolchain": {
-    "tag": "v0.28.0",
+    "tag": "v0.29.0",
     "hashes": {
-      "linux-zig-0.17.1": "N-V-__8AAHAGBgaariTd4epuhTNNs57vuiBxaFtf-MCX6-oH",
-      "linux-arm-zig-0.17.1": "N-V-__8AALAD3QU8QrQa3lAgAw7rFs6kaPSVu8Q7gcsK06Pf",
-      "macos-zig-0.17.1": "N-V-__8AAFhJ7QCZWj2riumRJvB2qm0WXCOx_7hPQCuSWdOM",
-      "windows-zig-0.17.1": "N-V-__8AAACG_wAIQhLGVInPkuQH21u5kMPzbj7yggE6l8Ql",
-      "windows-arm-zig-0.17.1": "N-V-__8AAADI2QAj84D463A0WNnLZZ7DYUeR_McnhzUIrshI"
+      "linux-zig-0.17.1": "N-V-__8AAAjZJAalSUBE5F_8-dtIeOeaivPNUmxBMKObQyib",
+      "linux-arm-zig-0.17.1": "N-V-__8AABib-AXmWq89s_bYfiQwfGwrEccxiJQGPJylvM-E",
+      "macos-zig-0.17.1": "N-V-__8AAKgR8wCzE2cThqiR0NRWdtKaSe3oDnEBAfly-jYW",
+      "windows-zig-0.17.1": "N-V-__8AAAC-BQGTZHvxKR2IpfmXyqhuu_CdMiOKX5YUsVq5",
+      "windows-arm-zig-0.17.1": "N-V-__8AAACg3gDhSbk9DvcJ_QnF7zuY8HmX9ocMj2xBU0F2"
     }
   },
   "measured": {

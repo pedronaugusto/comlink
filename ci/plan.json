@@ -54,12 +54,12 @@
         {
           "name": "source checks",
           "os": "ubuntu-latest",
-          "work": "536f60a4e00d06d2fa7bc07d1418ad24a80aedcc6fc99b0fa22022d6391c089c"
+          "work": "54b226002282af9b4b381b19cea480aa7ab249bdca088ea12a1b2578e172d219"
         },
         {
           "name": "documented snippets",
           "os": "ubuntu-latest",
-          "work": "06c0f92b42e161450557ef04cb058438e9aa87a3b3a0176c11e893df9c88ee78"
+          "work": "9fa2c01252404511e589e5e5a6a8947c47a6182d978c9f0549419d02ba67d74d"
         },
         {
           "name": "test (ubuntu-latest, Debug)",

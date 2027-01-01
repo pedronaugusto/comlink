@@ -6,14 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
 ### Breaking
 
 For Zig code that imports the `comlink` module; an editor or Claude Code changes nothing.
 
 - `hook.Start.run` takes an allocator before its `std.Io`, as does `Watch.standIn`, which returns a `conduit.Child`:
   write `deinit` where its `kill` was.
-- comlink is on strand 0.21, conduit 0.15, reactor 0.14 and lookout 0.13: a program that uses one of them beside it
-  moves to it.
+- comlink is on glint 0.17, strand 0.21, conduit 0.16, reactor 0.14 and lookout 0.13: a program that uses one of
+  them beside it moves to it.
 - `Server.applyChanges` is gone: the server alone applied an editor's changes with it. `Server.Event` has a
   member more, `lost`, for a message that could not be read: name it in a `switch` over all of them.
 - `rpc.read` reads past a body larger than `rpc.max_body` before it returns `error.MessageTooLarge`, so the next
@@ -23,6 +25,10 @@ For Zig code that imports the `comlink` module; an editor or Claude Code changes
 
 - Completion offers, from a name's second letter on, what the package's other files and its modules declare
   publicly, and writes the `@import` with the name chosen.
+
+### Changed
+
+- Pins glint 0.17.0 and conduit 0.16.0; developed on preflight 0.29.0.
 
 ### Fixed
 
