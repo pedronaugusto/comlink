@@ -2755,6 +2755,71 @@ test "a change that cannot be read leaves the document without a text, said so, 
     try std.testing.expectEqualStrings("const w = 1;\n", harness.server.workspace.current(file).?.parse.source);
 }
 
+test "a change whose range or version does not read, and a message that is no JSON, leave no document with the text before" {
+    const change = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/a.zig\",\"version\":";
+    const ranged = change ++ "2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":";
+    const cases = [_][]const u8{
+        ranged ++ "-1},\"end\":{\"line\":0,\"character\":0}},\"text\":\"a\"}]}}",
+        ranged ++ "0.5},\"end\":{\"line\":0,\"character\":0}},\"text\":\"a\"}]}}",
+        ranged ++ "0},\"end\":{\"line\":4294967296,\"character\":0}},\"text\":\"a\"}]}}",
+        ranged ++ "0}},\"text\":\"a\"}]}}",
+        change ++ "4294967296},\"contentChanges\":[{\"text\":\"a\"}]}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"version\":2},\"contentChanges\":[{\"text\":\"a\"}]}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{",
+    };
+    for (cases) |body| {
+        errdefer std.log.err("after {s}", .{body});
+        var harness: Harness = undefined;
+        try harness.init(false);
+        defer harness.deinit();
+        const file = (try harness.server.workspace.find("/w/a.zig")).?;
+        try harness.send(body);
+        try std.testing.expect(harness.server.workspace.current(file) == null);
+        // Counted in the text that was not read: it is not applied to the one before it.
+        try harness.send(change ++ "3},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"text\":\"a\"}]}}");
+        try std.testing.expect(harness.server.workspace.current(file) == null);
+        try harness.send(change ++ "4},\"contentChanges\":[{\"text\":\"const w = 1;\\n\"}]}}");
+        try std.testing.expectEqualStrings("const w = 1;\n", harness.server.workspace.current(file).?.parse.source);
+    }
+}
+
+test "a message past the largest read is passed over, the next one read, and no open document keeps the text before" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const a = harness.arena.allocator();
+    try harness.send("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/b.zig\",\"languageId\":\"zig\",\"version\":1,\"text\":\"const b = 1;\\n\"}}}");
+    const long = try a.alloc(u8, rpc.max_body + 1);
+    @memset(long, ' ');
+    var stream: std.Io.Writer.Allocating = .init(a);
+    try rpc.write(&stream.writer, long);
+    try rpc.write(&stream.writer, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/b.zig\",\"version\":3},\"contentChanges\":[{\"text\":\"const c = 1;\\n\"}]}}");
+    var input: std.Io.Reader = .fixed(stream.written());
+    harness.server.readMessages(.causeless(&input));
+    while (true) {
+        const event = try harness.server.events.getOne(Harness.io);
+        if (event == .ended) break;
+        _ = try harness.server.step(a, event);
+    }
+    const first = (try harness.server.workspace.find("/w/a.zig")).?;
+    const second = (try harness.server.workspace.find("/w/b.zig")).?;
+    try std.testing.expect(harness.server.workspace.current(first) == null);
+    try std.testing.expectEqualStrings("const c = 1;\n", harness.server.workspace.current(second).?.parse.source);
+}
+
+test "a change to a document whose opening was lost leaves it without a text, never the file's on disk, until one is given whole" {
+    var harness: Harness = undefined;
+    try harness.init(false);
+    defer harness.deinit();
+    const change = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/b.zig\",\"version\":";
+    try harness.send(change ++ "2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"text\":\"a\"}]}}");
+    try harness.expect(&.{"{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///w/b.zig\",\"version\":2,*"});
+    const file = (try harness.server.workspace.find("/w/b.zig")).?;
+    try std.testing.expect(!try harness.server.workspace.ensureRead(file));
+    try harness.send(change ++ "3},\"contentChanges\":[{\"text\":\"const w = 1;\\n\"}]}}");
+    try std.testing.expectEqualStrings("const w = 1;\n", harness.server.workspace.current(file).?.parse.source);
+}
+
 /// A build's one module, generated whole as `contents`, as `configured.read` gives it.
 fn generatedModule(contents: []const u8) !configured.Configured {
     var arena: std.heap.ArenaAllocator = .init(Harness.gpa);

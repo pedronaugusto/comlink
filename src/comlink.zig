@@ -64,6 +64,7 @@ pub const hook = @import("hook.zig");
 
 test {
     std.testing.refAllDecls(@This());
+    _ = @import("changes_test.zig");
     _ = @import("dispatch_test.zig");
     _ = @import("index_test.zig");
     _ = @import("request_fuzz_test.zig");

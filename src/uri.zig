@@ -89,7 +89,7 @@ test "a file URI names its path, escapes read" {
     defer a.free(local);
     try std.testing.expectEqualStrings("/x.zig", local);
     try std.testing.expect(try toPath(a, "untitled:Untitled-1") == null);
-    try std.testing.expect(try toPath(a, "file://other/x.zig") == null);
+    try std.testing.expect(try toPathIn(.posix, a, "file://other/x.zig") == null);
     try std.testing.expect(try toPath(a, "file:///a%2") == null);
     try std.testing.expect(try toPath(a, "file:///a%+1b") == null);
     try std.testing.expect(try toPath(a, "file:///a%-0b") == null);
@@ -109,6 +109,10 @@ test "a drive and `\\` are Windows's: elsewhere they are bytes of a name" {
     const a = std.testing.allocator;
     const cases = [_]struct { style: Style, path: []const u8, uri: []const u8, back: []const u8 }{
         .{ .style = .windows, .path = "C:\\src\\a.zig", .uri = "file:///C:/src/a.zig", .back = "C:/src/a.zig" },
+        .{ .style = .windows, .path = "\\\\server\\share\\a b.zig", .uri = "file://server/share/a%20b.zig", .back = "//server/share/a b.zig" },
+        .{ .style = .windows, .path = "//wsl.localhost/Ubuntu/a.zig", .uri = "file://wsl.localhost/Ubuntu/a.zig", .back = "//wsl.localhost/Ubuntu/a.zig" },
+        // A device's path names no server.
+        .{ .style = .windows, .path = "\\\\?\\C:\\a.zig", .uri = "file:////%3F/C%3A/a.zig", .back = "//?/C:/a.zig" },
         .{ .style = .posix, .path = "/w/a\\b.zig", .uri = "file:///w/a%5Cb.zig", .back = "/w/a\\b.zig" },
         .{ .style = .posix, .path = "/c:/x.zig", .uri = "file:///c%3A/x.zig", .back = "/c:/x.zig" },
     };
@@ -120,7 +124,9 @@ test "a drive and `\\` are Windows's: elsewhere they are bytes of a name" {
         defer a.free(back);
         try std.testing.expectEqualStrings(case.back, back);
     }
-    const escaped = (try toPathIn(.windows, a, "file:///C%3A/src/a.zig")).?;
-    defer a.free(escaped);
-    try std.testing.expectEqualStrings("C:/src/a.zig", escaped);
+    for ([_][]const u8{ "file:///C%3A/src/a.zig", "file:///C%3a/src/a.zig", "file://localhost/C:/src/a.zig" }) |given| {
+        const escaped = (try toPathIn(.windows, a, given)).?;
+        defer a.free(escaped);
+        try std.testing.expectEqualStrings("C:/src/a.zig", escaped);
+    }
 }
